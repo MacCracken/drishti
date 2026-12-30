@@ -1,0 +1,241 @@
+# @public — drishti VP9: intra prediction (8.5.1; 0.11.2): a transform's square of samples from the row above it and the
+# column on its left, by one of ten modes.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_copy). Every symbol carries the
+# vp9_ prefix.
+#
+# WHAT IS NOT THERE. Without a row above, that row is 2^(BitDepth-1) - 1, the corner with it; without a column on the
+# left, that is 2^(BitDepth-1) + 1, and the corner with it where there is a row. A DC takes the average of what there
+# is. Past the frame's right edge, in whole 8x8 of luma, the row repeats its last sample, and past its lower edge the
+# column does. The samples above on the right are the picture's for a transform of 4x4 alone that is not the last of its
+# block across; for every other, the last sample above it.
+#
+# A SLANTED MODE is a line of samples made once: each row of the square is that line from one, two or half a sample
+# further on. For the three that lean over the corner, the line lies along both edges, from the lowest sample on the
+# left to the last one above (U below).
+
+enum Vp9IntraMode {
+    VP9I_DC = 0; VP9I_V; VP9I_H; VP9I_D45; VP9I_D135; VP9I_D117; VP9I_D153; VP9I_D207; VP9I_D63; VP9I_TM;
+}
+enum Vp9IntraConst {
+    VP9I_FOUR  = 0x0001000100010001;
+    VP9I_ABOVE = 0x37B;    # by the mode, a bit each: whether it asks for the row above (DC does),
+    VP9I_LEFT  = 0x2F5;    # and for the column on the left
+    VP9I_RIGHT = 0x108;    # and for what is above on the right
+}
+
+# n samples v from p on, n a multiple of 4
+fn vp9_set4(p, n, v): i64 {
+    v = v * VP9I_FOUR;
+    var end = p + (n * 2);
+    while (p < end) { store64(p, v); p = p + 8; }
+    return 0;
+}
+# n x n samples, each row the line at `line` from `first` samples on, and `on` samples further with every row
+fn vp9_slant(p, stride, n, line, first, on): i64 {
+    line = line + (first * 2);
+    on = on * 2;
+    var r = 0;
+    while (r < n) {
+        store64(p, load64(line));
+        if (n > 4) {
+            var x = 8;
+            while (x < (n * 2)) { store64(p + x, load64(line + x)); x = x + 8; }
+        }
+        p = p + stride;
+        line = line + on;
+        r = r + 1;
+    }
+    return 0;
+}
+# Round2( a + 2 * b + c, 2 ) of three samples in a row, the first at p
+#inline
+fn vp9_avg3(p): i64 { return (load16(p) + (2 * load16(p + 2)) + load16(p + 4) + 2) >> 2; }
+#inline
+fn vp9_avg2(p): i64 { return (load16(p) + load16(p + 2) + 1) >> 1; }
+
+# The average of what there is of n samples at a and n at l
+fn vp9_intra_dc(p, stride, n, a, l, up, left, depth): i64 {
+    var sum = 0;
+    var i = 0;
+    while (i < (n * 2)) {
+        if (up != 0) { sum = sum + load16(a + i); }
+        if (left != 0) { sum = sum + load16(l + i); }
+        i = i + 2;
+    }
+    var log = 2;
+    while ((1 << log) < n) { log = log + 1; }
+    log = log + ((up != 0) && (left != 0));
+    sum = (sum + (1 << (log - 1))) >> log;
+    if ((up == 0) && (left == 0)) { sum = 1 << (depth - 1); }
+    i = 0;
+    while (i < n) { vp9_set4(p, n, sum); p = p + stride; i = i + 1; }
+    return 0;
+}
+# The modes that lean over the corner: D135, D117, D153. a: the row above, l: the column on the left, n of each
+fn vp9_intra_corner(p, stride, n, mode, a, l): i64 {
+    var u[136];     # bytes: U, 2 * n + 1 samples: the left from below, the corner, above
+    var line[200];  # bytes: 3 * n samples
+    var i = 0;
+    while (i < n) { store16(&u + (i * 2), load16(l + ((n - 1 - i) * 2))); i = i + 1; }
+    dr_copy(&u + (n * 2), a - 2, (n + 1) * 2);
+    if (mode == VP9I_D135) {   # pred[ i ][ j ]: three samples about U[ n + j - i ]
+        i = 1;
+        while (i < (2 * n)) { store16(&line + (i * 2), vp9_avg3(&u + ((i - 1) * 2))); i = i + 1; }
+        return vp9_slant(p, stride, n, &line, n, 0 - 1);
+    }
+    if (mode == VP9I_D153) {   # every second sample of a line of twos and of threes, up the left; then above, of threes
+        i = 0;
+        while (i < n) {
+            store16(&line + (i * 4), vp9_avg2(&u + (i * 2)));
+            store16(&line + (i * 4) + 2, vp9_avg3(&u + (i * 2)));
+            i = i + 1;
+        }
+        while (i < ((2 * n) - 2)) { store16(&line + ((n + i) * 2), vp9_avg3(&u + (i * 2))); i = i + 1; }
+        return vp9_slant(p, stride, n, &line, 2 * (n - 1), 0 - 2);
+    }
+    # D117: the even rows are a line, and the odd ones another, and what comes in on the left is of threes for both
+    var half = n >> 1;
+    var way = 0;
+    while (way < 2) {
+        i = 1;
+        while (i < half) {
+            store16(&line + ((half - i) * 2), vp9_avg3(&u + ((n - (2 * i) - way) * 2)));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < n) {
+            var at = &u + ((n + i) * 2);
+            var v = 0;
+            if (way == 0) { v = vp9_avg2(at); } else { v = vp9_avg3(at - 2); }
+            store16(&line + ((half + i) * 2), v);
+            i = i + 1;
+        }
+        var r = 0;
+        while (r < half) {
+            var x = 0;
+            while (x < (n * 2)) {
+                store64(p + (((2 * r) + way) * stride) + x, load64(&line + ((half - r) * 2) + x));
+                x = x + 8;
+            }
+            r = r + 1;
+        }
+        way = way + 1;
+    }
+    return 0;
+}
+# D45 and D63, from the 2 * n samples above
+fn vp9_intra_over(p, stride, n, mode, a): i64 {
+    var line[128];   # bytes: 2 * n samples
+    var i = 0;
+    if (mode == VP9I_D45) {
+        while (i < ((2 * n) - 2)) { store16(&line + (i * 2), vp9_avg3(a + (i * 2))); i = i + 1; }
+        store16(&line + (i * 2), load16(a + (i * 2) + 2));
+        return vp9_slant(p, stride, n, &line, 0, 1);
+    }
+    var most = n + (n >> 1) - 1;
+    while (i < most) { store16(&line + (i * 2), vp9_avg2(a + (i * 2))); i = i + 1; }
+    var r = 0;
+    while (r < 2) {
+        i = 0;
+        while (i < (n >> 1)) {
+            var x = 0;
+            while (x < (n * 2)) {
+                store64(p + (((2 * i) + r) * stride) + x, load64(&line + (i * 2) + x));
+                x = x + 8;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < most) { store16(&line + (i * 2), vp9_avg3(a + (i * 2))); i = i + 1; }
+        r = r + 1;
+    }
+    return 0;
+}
+# D207, from the n samples on the left
+fn vp9_intra_under(p, stride, n, l): i64 {
+    var line[200];   # bytes: 3 * n samples
+    var last = load16(l + ((n - 1) * 2));
+    var i = 0;
+    while (i < (n - 2)) {
+        store16(&line + (i * 4), vp9_avg2(l + (i * 2)));
+        store16(&line + (i * 4) + 2, vp9_avg3(l + (i * 2)));
+        i = i + 1;
+    }
+    store16(&line + (i * 4), vp9_avg2(l + (i * 2)));
+    store16(&line + (i * 4) + 2, (load16(l + (i * 2)) + (3 * last) + 2) >> 2);
+    i = 2 * (n - 1);
+    while (i < (3 * n)) { store16(&line + (i * 2), last); i = i + 1; }
+    return vp9_slant(p, stride, n, &line, 0, 2);
+}
+# TM_PRED
+fn vp9_intra_tm(p, stride, n, a, l, depth): i64 {
+    var corner = load16(a - 2);
+    var top = (1 << depth) - 1;
+    var i = 0;
+    while (i < n) {
+        var d = load16(l + (i * 2)) - corner;
+        var x = 0;
+        while (x < (n * 2)) {
+            var v = load16(a + x) + d;
+            if (v < 0) { v = 0; }
+            if (v > top) { v = top; }
+            store16(p + x, v);
+            x = x + 2;
+        }
+        p = p + stride;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The n x n samples at p, `stride` bytes from a row to the next, by `mode`. up, left: haveAbove, haveLeft; right: 1
+# where what is above on the right is the picture's (notOnRight and a transform of 4x4); cols, rows: how many samples
+# there are in the frame from the first of the square on, across and down, four at least
+fn vp9_intra(p, stride, mode, n, up, left, right, cols, rows, depth): i64 {
+    var edge[144];   # bytes: the corner in the 8th, then 2 * n samples above
+    var col[64];     # bytes: n samples on the left
+    var a = &edge + 8;
+    var l = &col;
+    var base = 1 << (depth - 1);
+    var i = 0;
+    var need = n << ((VP9I_RIGHT >> mode) & 1);
+    if (((VP9I_ABOVE >> mode) & 1) != 0) {
+        if (up == 0) {
+            store16(a - 2, base - 1);
+            vp9_set4(a, need, base - 1);
+        } else {
+            var from = p - stride;
+            store16(a - 2, base + 1);
+            if (left != 0) { store16(a - 2, load16(from - 2)); }
+            var some = n;                    # of the picture's (fours of them: there is no less in it)
+            if (right != 0) { some = need; }
+            if (some > cols) { some = cols; }
+            while (i < some) { store64(a + (i * 2), load64(from + (i * 2))); i = i + 4; }
+            if (some < need) { vp9_set4(a + (some * 2), need - some, load16(from + ((some - 1) * 2))); }
+        }
+    }
+    if (((VP9I_LEFT >> mode) & 1) != 0) {
+        if (left == 0) { vp9_set4(l, n, base + 1); }
+        else {
+            var q = p - 2;
+            i = 0;
+            while (i < n) {
+                store16(l + (i * 2), load16(q));
+                i = i + 1;
+                if (i < rows) { q = q + stride; }
+            }
+        }
+    }
+    if (mode == VP9I_DC) { return vp9_intra_dc(p, stride, n, a, l, up, left, depth); }
+    if (mode == VP9I_TM) { return vp9_intra_tm(p, stride, n, a, l, depth); }
+    if (mode == VP9I_V) { return vp9_slant(p, stride, n, a, 0, 0); }
+    if (mode == VP9I_H) {
+        i = 0;
+        while (i < n) { vp9_set4(p, n, load16(l + (i * 2))); p = p + stride; i = i + 1; }
+        return 0;
+    }
+    if (mode == VP9I_D207) { return vp9_intra_under(p, stride, n, l); }
+    if ((mode == VP9I_D45) || (mode == VP9I_D63)) { return vp9_intra_over(p, stride, n, mode, a); }
+    return vp9_intra_corner(p, stride, n, mode, a, l);
+}

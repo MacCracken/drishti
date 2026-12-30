@@ -875,6 +875,118 @@ fn test_chunks() {
     return 0;
 }
 
+# whether every sample of the picture that is there now, w x h of luma, is v
+fn all_of(v, w, h): i64 {
+    var f = vp9_dec_picture(D);
+    if (f == 0) { return 0; }
+    if ((dr_frame_width(f) != w) || (dr_frame_height(f) != h)) { return 0; }
+    var c = 0;
+    var off = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, c)) { off = off + (dr_frame_get(f, c, x, y) != v); x = x + 1; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return off == 0;
+}
+fn test_pictures() {
+    test_group("pictures");
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_picture(D), 0, "none at first");
+    assert_eq(vp9_dec_picture(0), 0, "nor without a decoder");
+    fields(0);
+    again();
+    assert_eq(all_of(128, 8, 8), 1, "a key frame of a block that averages nothing and has no residue is 128");
+    var key = vp9_dec_picture(D);
+    assert_eq(dr_frame_bit_depth(key), 8, "of 8 bits");
+    fields(2);
+    F_Refresh = 2;                              # slot 1
+    again();
+    assert_eq(vp9_dec_picture(D), 0, "an inter frame has none yet");
+    fields(3);
+    again();
+    assert_eq(vp9_dec_picture(D), key, "the key frame's again");
+    F_Slots = 1;
+    again();
+    assert_eq(vp9_dec_err(D), DR_OK, "the inter frame again");
+    assert_eq(vp9_dec_picture(D), 0, "has none");
+    fields(1);                                  # an intra-only frame into slot 2, and none after it
+    F_Refresh = 4; F_W = 7;
+    again();
+    var second = vp9_dec_picture(D);
+    assert_eq((second != 0) && (second != key), 1, "an intra-only frame has one of its own");
+    assert_eq(all_of(128, 7, 8), 1, "as wide as it says");
+    F_Refresh = 0;
+    again();
+    var loose = vp9_dec_picture(D);
+    assert_eq((loose != 0) && (loose != key) && (loose != second), 1, "and so has one that no slot keeps");
+    again();
+    assert_eq(vp9_dec_picture(D), loose, "whose place the next one takes");
+    # all eight slots by themselves, and a ninth
+    var i = 0;
+    var held[64];   # bytes: 8 pointers
+    while (i < 8) {
+        F_Refresh = 1 << i;
+        again();
+        store64(&held + (i * 8), vp9_dec_picture(D));
+        i = i + 1;
+    }
+    F_Refresh = 0;
+    again();
+    var same = 0;
+    i = 0;
+    while (i < 8) {
+        var k = 0;
+        while (k < i) { same = same + (load64(&held + (i * 8)) == load64(&held + (k * 8))); k = k + 1; }
+        same = same + (load64(&held + (i * 8)) == vp9_dec_picture(D));
+        fields(3);
+        i = i + 1;
+    }
+    assert_eq(same, 0, "nine frames, nine pictures");
+    i = 0;
+    while (i < 8) {
+        F_Slots = i;
+        again();
+        same = same + (vp9_dec_picture(D) != load64(&held + (i * 8)));
+        i = i + 1;
+    }
+    assert_eq(same, 0, "each slot's comes back");
+    assert_eq(dr_frame_pool_count(load64(D + VP9D_POOL)) < 12, 1, "and there are no more than are held, and two");
+    # an error leaves none, and a reset none to show again
+    fields(0);
+    frame();
+    assert_eq(vp9_dec_read(D, Buf, HeadLen + CompLen), DR_ERR_TRUNCATED, "a key frame that is cut");
+    assert_eq(vp9_dec_picture(D), 0, "has no picture");
+    vp9_dec_reset(D);
+    again();
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_picture(D), 0, "nor is there one behind a reset");
+    # formats: 4:4:4, 4:4:0, 4:2:2, 10 and 12 bits
+    i = 0;
+    while (i < 8) {
+        fields(0);
+        F_Profile = 1 + (2 * (i > 2));
+        F_Ssx = i % 3 == 2;
+        F_Ssy = i % 3 == 1;
+        F_Twelve = i > 5;
+        if (i > 5) { F_Ssx = i & 1; F_Ssy = 0; }
+        vp9_dec_reset(D);
+        assert_eq(again(), DR_OK, "a format");
+        var f = vp9_dec_picture(D);
+        var depth = 8 + (2 * (i > 2)) + (2 * (i > 5));
+        assert_eq(all_of(1 << (depth - 1), 8, 8), 1, "half of what there is");
+        assert_eq((dr_frame_subx(f) * 100) + (dr_frame_suby(f) * 1000) + dr_frame_bit_depth(f), (F_Ssx * 100) +
+          (F_Ssy * 1000) + depth, "and says so");
+        i = i + 1;
+    }
+    vp9_dec_reset(D);
+    return 0;
+}
+
 fn sizes(): i64 {
     var k = 0;
     while (k < 12) {
@@ -989,6 +1101,7 @@ fn main() {
     test_limits();
     test_counts();
     test_chunks();
+    test_pictures();
     test_memory();
     test_oom();
     return assert_summary();

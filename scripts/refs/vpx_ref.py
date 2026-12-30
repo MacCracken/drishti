@@ -35,6 +35,9 @@ THE TRACE of VP9, x and the frame's number as above:
   c P0 P1 P2 P3               x over each of the four saved contexts, in the order of vp9_context
 or, for one that shows a frame which is there (show_existing_frame),
   X N SLOT
+and behind either
+  p Y U V                     x over the samples of each plane of its picture by rows, in whole 8x8 of luma, so also what is cut off for
+                              display
 VPX_BOOLS=OUT: the words themselves, 32 bits, the lowest byte first, a frame's decoders one behind the other: bit 0 the bool,
 bits 1 to 8 its probability, from 9 on I. A frame begins with all ones."""
 import hashlib
@@ -262,6 +265,22 @@ static void vp9_says_segments(FILE *o, const struct segmentation *s) {
   }
   fprintf(o, "\n");
 }
+/* each plane of the picture by its samples, in whole 8x8 of luma: more than is shown, and what prediction and the loop
+   filter may ask for */
+static void vp9_picture(FILE *o, const YV12_BUFFER_CONFIG *b) {
+  const uint8_t *const at[3] = { b->y_buffer, b->u_buffer, b->v_buffer };
+  int i, r, c;
+  fprintf(o, "p");
+  for (i = 0; i < 3; i++) {
+    const int w = i ? b->uv_width : b->y_width, h = i ? b->uv_height : b->y_height, stride = i ? b->uv_stride : b->y_stride;
+    const int high = (b->flags & YV12_FLAG_HIGHBITDEPTH) != 0;
+    uint64_t x = 7;
+    for (r = 0; r < h; r++) for (c = 0; c < w; c++)
+      x = dr_x(x, high ? CONVERT_TO_SHORTPTR(at[i])[(ptrdiff_t)r * stride + c] : at[i][(ptrdiff_t)r * stride + c]);
+    fprintf(o, " %016llx", (unsigned long long)x);
+  }
+  fprintf(o, "\n");
+}
 static void dr_trace_vp9(const VP9Decoder *pbi) {
   const VP9_COMMON *cm = &pbi->common;
   FILE *o = dr_trace_end();
@@ -279,6 +298,7 @@ static void dr_trace_vp9(const VP9Decoder *pbi) {
     for (i = 0; i < 4; i++) fprintf(o, " %016llx", (unsigned long long)vp9_context(&cm->frame_contexts[i]));
     fprintf(o, "\n");
   }
+  vp9_picture(o, cm->frame_to_show);
   fflush(o);
 }
 #endif

@@ -1,9 +1,9 @@
-# @public — drishti VP9: a frame read: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1).
-# Nothing is made of what is read yet: the pictures are 0.11.2's and 0.11.3's (docs/development/roadmap.md), and so is
-# what a player calls.
+# @public — drishti VP9: a frame decoded: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1;
+# 0.11.1), and the picture of one that refers to no other, a key frame or an intra-only one (0.11.2). An inter frame is
+# read and has no picture yet: that is 0.11.3's (docs/development/roadmap.md), and so is what a player calls.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/vpx_bool.cyr and
-# the whole of VP9 before it. Every symbol carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/frame.cyr (the
+# pictures and their pool), src/vpx_bool.cyr and the whole of VP9 before it. Every symbol carries the vp9_ prefix.
 #
 # WHAT A FRAME IS: one of those vp9_superframe finds in a chunk (src/vp9_hdr.cyr), which is the payload of one IVF
 # frame, or of one WebM or Matroska block.
@@ -25,7 +25,8 @@
 #
 # MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
 # for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
-# has to grow leaves the old one behind, and is made twice as large at least.
+# has to grow leaves the old one behind, and is made twice as large at least. The pictures, two bytes a sample in whole
+# superblocks, come out of a pool: those of the eight slots and the one that is made.
 #
 # HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_dec_set_limit says less.
 
@@ -34,7 +35,7 @@ enum Vp9Dec {
     VP9D_TILE     = 8;      # Vp9Tile
     VP9D_BOOLS    = 16;     # the bool decoder: of the compressed header, then of each tile
     VP9D_ARENA    = 24;     # what one frame's headers take
-    VP9D_WORK     = 32;     # a block's coefficients and TokenCache
+    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform works in
     VP9D_BLOCKS   = 40;     # two grids, two of the records (VP9TL_GRID, _MIS), then two segment maps
     VP9D_BLOCKS_ROOM = 48;  # the bytes that are there
     VP9D_ABOVE    = 56;     # what lies above a row of blocks (VP9TL_ABOVE_NZ and on)
@@ -44,7 +45,9 @@ enum Vp9Dec {
     VP9D_ON       = 88;     # 1 behind the first key or intra-only frame
     VP9D_ERR      = 96;     # what stopped it
     VP9D_LIMIT    = 104;    # vp9_dec_set_limit
-    VP9D_SIZE     = 112;
+    VP9D_POOL     = 112;    # the pictures
+    VP9D_FRAME    = 120;    # that of the frame decoded last, or shown again; 0 where there is none
+    VP9D_SIZE     = 128;
 }
 # With VBOOL_TRACE the words of a tile's bools (src/vpx_bool.cyr) are followed by one with this bit and the tile's
 # number from 1 on, and four more: its bytes, how many coefficients are not 0, and x over them, the low 32 bits first
@@ -65,12 +68,15 @@ fn vp9_dec_new(): i64 {
     store64(d + VP9D_TILE, dr_alloc_keep(VP9TL_BYTES));
     store64(d + VP9D_BOOLS, dr_alloc_keep(VBOOL_SIZE));
     store64(d + VP9D_ARENA, dr_arena_new(4096));
-    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024));
+    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK));
+    store64(d + VP9D_POOL, dr_frame_pool_new());
     var i = 0;
     while (i < 5) {
         if (load64(d + (i * 8)) == 0) { return 0; }
         i = i + 1;
     }
+    if (load64(d + VP9D_POOL) == 0) { return 0; }
+    dr_frame_pool_set_raw(load64(d + VP9D_POOL));   # (a picture is asked for only when all of it is made)
     store64(d + VP9D_LIMIT, VP9_MAX_SAMPLES);
     vp9_state_init(load64(d + VP9D_STATE));
     dr_fill(load64(d + VP9D_WORK), 0, 4096);
@@ -81,6 +87,7 @@ fn vp9_dec_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     vp9_state_init(load64(d + VP9D_STATE));   # (a block's coefficients are gone behind it, whatever stops the tile)
     store64(d + VP9D_ON, 0);
+    store64(d + VP9D_FRAME, 0);
     store64(d + VP9D_ERR, DR_OK);
     return DR_OK;
 }
@@ -95,6 +102,14 @@ fn vp9_dec_set_limit(d, samples): i64 {
 fn vp9_dec_err(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     return load64(d + VP9D_ERR);
+}
+
+# The picture of the frame read last, a DrFrame: of one that was decoded, whether it is to be shown or not, or of the
+# one that it shows again. 0 where there is none: behind an error, or of an inter frame (0.11.3). The next frame that is
+# read may overwrite it.
+fn vp9_dec_picture(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_FRAME);
 }
 
 # What an error is, in words: this family's, and the shared ones
@@ -120,6 +135,36 @@ fn vp9_dec_room(d, at, need): i64 {
     if (p == 0) { return DR_ERR_OOM; }
     store64(d + at, p);
     store64(d + at + 8, need);
+    return DR_OK;
+}
+# A picture for a frame of the size in the state that no slot holds, and where its planes are; none for an inter frame
+fn vp9_dec_frame_take(d): i64 {
+    var s = load64(d + VP9D_STATE);
+    var t = load64(d + VP9D_TILE);
+    dr_fill(t + VP9TL_PLANES, 0, 24);
+    if (load64(s + VP9S_INTRA) == 0) { return DR_OK; }
+    var pool = load64(d + VP9D_POOL);
+    dr_frame_pool_sweep(pool);
+    var i = 0;
+    while (i < 8) {
+        dr_frame_pool_root(pool, load64(s + VP9S_SLOTS + (i * VP9SL_SIZE) + VP9SL_FRAME));
+        i = i + 1;
+    }
+    dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
+    var before = dr_frame_pool_use(pool);
+    var e = 0;
+    var f = dr_frame_new_within(DR_FRAME_WIDE_DIM, load64(s + VP9S_W), load64(s + VP9S_H),
+      ((load64(s + VP9S_COLS) + 7) >> 3) << 6, ((load64(s + VP9S_ROWS) + 7) >> 3) << 6, 3, load64(s + VP9S_SSX),
+      load64(s + VP9S_SSY), load64(s + VP9S_DEPTH), 0, &e);
+    dr_frame_pool_use(before);
+    if (f == 0) { return e; }
+    store64(d + VP9D_FRAME, f);
+    i = 0;
+    while (i < 3) {
+        store64(t + VP9TL_PLANES + (i * 8), dr_frame_plane_ptr(f, i));
+        store64(t + VP9TL_STRIDES + (i * 8), dr_frame_plane_stride(f, i) * 2);
+        i = i + 1;
+    }
     return DR_OK;
 }
 # The memory a frame of the size in the state asks for, and where in it everything is
@@ -156,6 +201,7 @@ fn vp9_dec_place(d): i64 {
     store64(t + VP9TL_ABOVE_PRED, p + (wide * 7));
     store64(t + VP9TL_COEFS, load64(d + VP9D_WORK));
     store64(t + VP9TL_CACHE, load64(d + VP9D_WORK) + 4096);
+    store64(t + VP9TL_WORK, load64(d + VP9D_WORK) + 4096 + 1024);
     store64(t + VP9TL_ERR, DR_OK);
     return DR_OK;
 }
@@ -183,7 +229,7 @@ fn vp9_dec_block(t, r, c, size): i64 {
     if (c > load64(t + VP9TL_COL0)) { store64(t + VP9TL_LEFT, load64(grid - 8)); }
     vp9_read_mode_info(t);
     if (load64(t + VP9TL_ERR) != DR_OK) { return 0; }
-    var total = vp9_read_residual(t);
+    var total = vp9_residual(t);
     if ((total == 0) && (size >= 3) && (load8(m + VP9MI_REF) != 0)) { store8(m + VP9MI_SKIP, 1); }
     var wide = vp9_wide8(size);
     var high = vp9_high8(size);
@@ -321,6 +367,7 @@ fn vp9_begins(buf, len): i64 {
 
 # One frame, buf[ 0..len ), read
 fn vp9_dec_frame(d, buf, len): i64 {
+    store64(d + VP9D_FRAME, 0);
     if ((buf == 0) || (len < 0)) { return DR_ERR_BOUNDS; }
     var s = load64(d + VP9D_STATE);
     if ((load64(d + VP9D_ON) == 0) && (vp9_begins(buf, len) == 0)) { return VP9_ERR_NO_KEY_FRAME; }
@@ -331,6 +378,7 @@ fn vp9_dec_frame(d, buf, len): i64 {
     var p = buf + ((dr_br_bit_pos(br) + 7) >> 3);
     if (load64(s + VP9S_EXISTING) != 0) {   # padding_bit, 6.1: nothing but zeros behind it
         while (p < (buf + len)) { if (load8(p) != 0) { return DR_ERR_FORBIDDEN_BIT; } p = p + 1; }
+        store64(d + VP9D_FRAME, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_FRAME));
         return DR_OK;
     }
     e = vp9_dec_place(d);
@@ -352,11 +400,16 @@ fn vp9_dec_frame(d, buf, len): i64 {
     vp9_read_compressed(s, b);
     if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
     if (vbool_dec_rest_is_zero(b) == 0) { return VP9_ERR_BAD_BOOLS; }
-    vp9_make_factors(load64(d + VP9D_TILE));
-    e = vp9_dec_tiles(d, p + size, buf + len);
+    e = vp9_dec_frame_take(d);
     if (e != DR_OK) { return e; }
+    var t = load64(d + VP9D_TILE);
+    vp9_make_factors(t);
+    e = vp9_dec_tiles(d, p + size, buf + len);
+    if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }
+    var f = load64(d + VP9D_FRAME);
+    if (f != 0) { vp9_loop_picture(s, f, load64(t + VP9TL_GRID)); }
     vp9_refresh_probs(s);
-    vp9_refresh_slots(s);
+    vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
     if (load64(s + VP9S_SEG_MAP) != 0) { store64(d + VP9D_MAP_TURN, 1 - load64(d + VP9D_MAP_TURN)); }
     store64(d + VP9D_ON, 1);

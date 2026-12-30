@@ -2387,6 +2387,7 @@ fn dr_ivf_writer_finish(w, out_len): i64 {
 # The AV1 decoder pads 32; nothing in drishti uses more.
 enum DrFrameLimits {
     DR_FRAME_MAX_DIM = 16384;
+    DR_FRAME_WIDE_DIM = 65536;   # what dr_frame_new_within may be asked for
     DR_FRAME_MAX_BORDER = 256;
 }
 
@@ -2462,7 +2463,16 @@ fn dr_frame_new(width, height, num_planes, subx, suby, bit_depth, border, out_er
 # DR_ERR_BOUNDS if alloc_w/alloc_h are smaller than the visible dimensions.
 fn dr_frame_new_ext(width, height, alloc_w, alloc_h, num_planes, subx, suby, bit_depth,
   border, out_err): i64 {
+    return dr_frame_new_within(DR_FRAME_MAX_DIM, width, height, alloc_w, alloc_h, num_planes, subx, suby, bit_depth,
+      border, out_err);
+}
+# The same with `most` samples a side in place of DR_FRAME_MAX_DIM, at most DR_FRAME_WIDE_DIM: for VP9, which codes 16
+# bits of each (6.2.3), and whose decoder bounds the samples of a picture itself (0.11.2). Neither a size nor a sum
+# below wraps: a plane needs at most (65536 + 512)^2 * 2 bytes.
+fn dr_frame_new_within(most, width, height, alloc_w, alloc_h, num_planes, subx, suby, bit_depth,
+  border, out_err): i64 {
     store64(out_err, DR_OK);
+    if (most > DR_FRAME_WIDE_DIM) { most = DR_FRAME_WIDE_DIM; }
     if ((width <= 0) || (height <= 0) || (border < 0) || (border > DR_FRAME_MAX_BORDER)) {
         store64(out_err, DR_ERR_BOUNDS);
         return 0;
@@ -2470,11 +2480,11 @@ fn dr_frame_new_ext(width, height, alloc_w, alloc_h, num_planes, subx, suby, bit
     # The dimension-bomb check comes FIRST, on the VISIBLE dims: an oversize frame must report
     # DR_ERR_OVERSIZE whatever allocation extent the caller derived from it, rather than being
     # masked as a BOUNDS complaint about the two disagreeing.
-    if ((width > DR_FRAME_MAX_DIM) || (height > DR_FRAME_MAX_DIM)) {
+    if ((width > most) || (height > most)) {
         store64(out_err, DR_ERR_OVERSIZE);
         return 0;
     }
-    if ((alloc_w > DR_FRAME_MAX_DIM) || (alloc_h > DR_FRAME_MAX_DIM)) {
+    if ((alloc_w > most) || (alloc_h > most)) {
         store64(out_err, DR_ERR_OVERSIZE);
         return 0;
     }
@@ -76298,6 +76308,7 @@ enum Vp9Slot {
     VP9SL_W      = 8;    # RefFrameWidth, RefFrameHeight
     VP9SL_H      = 16;
     VP9SL_FORMAT = 24;   # its BitDepth, and bits 8 and 9 its subsampling
+    VP9SL_FRAME  = 32;   # its picture, a DrFrame, or 0 where none was made
     VP9SL_SIZE   = 40;
 }
 
@@ -76731,8 +76742,8 @@ fn vp9_refresh_probs(s): i64 {
     if (load64(s + VP9S_REFRESH_CTX) != 0) { dr_copy(saved, p, VP9P_SIZE); }
     return 0;
 }
-# 8.10: the slots that the frame goes into
-fn vp9_refresh_slots(s): i64 {
+# 8.10: the slots that the frame goes into; f: its picture
+fn vp9_refresh_slots(s, f): i64 {
     var i = 0;
     while (i < 8) {
         if (((load64(s + VP9S_REFRESH) >> i) & 1) != 0) {
@@ -76741,6 +76752,7 @@ fn vp9_refresh_slots(s): i64 {
             store64(r + VP9SL_W, load64(s + VP9S_W));
             store64(r + VP9SL_H, load64(s + VP9S_H));
             store64(r + VP9SL_FORMAT, vp9_format(s));
+            store64(r + VP9SL_FRAME, f);
         }
         i = i + 1;
     }
@@ -76815,7 +76827,11 @@ enum Vp9Tile {
     VP9TL_ERR       = 368;   # what is wrong with the tile
     VP9TL_COEF_N    = 376;   # with VBOOL_TRACE, as scripts/refs/vpx_ref.py's line t: how many coefficients are not 0,
     VP9TL_COEF_SUM  = 384;   # and x over them
-    VP9TL_BYTES     = 392;
+    VP9TL_MOST      = 392;   # of the transform read last, the bits that its coefficients' places have between them
+    VP9TL_PLANES    = 400;   # the picture that is made [ 3 ]: where each plane begins, 0 where none is,
+    VP9TL_STRIDES   = 424;   # [ 3 ] and its bytes from a row to the next
+    VP9TL_WORK      = 448;   # room for a transform (VP9X_WORK)
+    VP9TL_BYTES     = 456;
 }
 
 # The block sizes' sides in 8x8, a digit of 4 bits each from the smallest on: num_8x8_blocks_wide_lookup, _high (10.2)
@@ -77508,8 +77524,8 @@ fn vp9_read_mode_info(t): i64 {
 
 # --- vp9_token.cyr ---
 
-# @public — drishti VP9: the coefficients of a block (residual( ) and tokens( ), 6.4.21 to 6.4.26, with the contexts
-# of 9.3.2 and the factors of 8.6.1; 0.11.1).
+# @public — drishti VP9: the coefficients of a transform (tokens( ), 6.4.24 to 6.4.26, with the contexts of 9.3.2 and
+# the factors of 8.6.1; 0.11.1).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/frame.cyr (dr_clip3),
 # src/vpx_bool.cyr, src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile)
@@ -77599,9 +77615,10 @@ fn vp9_read_extra(b, cat, depth): i64 {
 }
 
 # tokens( ), 6.4.24: the coefficients of a transform into the 32 bits each at coefs, by their positions; those that
-# are 0 are not written. scan: its words (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by
-# its size, whether it is chroma, whether the block is inter; ctx: how many of what is above and on the left have
-# some; f: the factors, dc then ac. How many places the block has a token for, or 0
+# are 0 are not written, and the bits that the places of the others have between them go to VP9TL_MOST. scan: its words
+# (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma, whether
+# the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How many
+# places the block has a token for, or 0
 fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
     var b = load64(t + VP9TL_BOOLS);
     var s = load64(t + VP9TL_STATE);
@@ -77612,6 +77629,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
     var half = n == 1024;                    # dqDenom
     var factor = load32(f);
     var c = 0;
+    var most = 0;
     var i = ctx;                             # band and context
     while (c < n) {
         var w = load64(scan + (c * 8));
@@ -77621,6 +77639,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         store32(mores + (i * 4), load32(mores + (i * 4)) + 1);
         if (vbool_dec_bool(b, load8(probs + (i * 4))) == 0) {   # more_coefs
             vp9_count(counts + (i * 16), 3);
+            store64(t + VP9TL_MOST, most);
             return c;
         }
         while (vbool_dec_bool(b, load8(probs + (i * 4) + 1)) == 0) {   # ZERO_TOKEN: no more_coefs behind it
@@ -77628,7 +77647,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
             store8(cache + (w & 65535), 0);
             factor = load32(f + 4);
             c = c + 1;
-            if (c == n) { return n; }
+            if (c == n) { store64(t + VP9TL_MOST, most); return n; }
             w = load64(scan + (c * 8));
             i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
         }
@@ -77658,6 +77677,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         v = (v * factor) >> half;
         if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }   # sign_bit
         store32(coefs + ((w & 65535) * 4), v);
+        most = most | (w & 65535);
         #ifdef VBOOL_TRACE
         store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
         v = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
@@ -77666,6 +77686,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         factor = load32(f + 4);
         c = c + 1;
     }
+    store64(t + VP9TL_MOST, most);
     return n;
 }
 
@@ -77695,8 +77716,800 @@ fn vp9_set_nz(p, tx, v, room): i64 {
     return 0;
 }
 
-# residual( ), 6.4.21: the coefficients of every transform of the block. How many of them have any (EobTotal)
-fn vp9_read_residual(t): i64 {
+# --- vp9_itx.cyr ---
+
+# @public — drishti VP9: the inverse transforms (8.7; 0.11.2): a block's coefficients made residue and added to the
+# prediction (8.6.2).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on nothing. Every symbol carries the vp9_ prefix.
+#
+# THE STANDARD writes a transform as butterflies on an array and rounds behind each turn; what comes out depends on
+# where that is done, so the turns here are the standard's, each with its own two roundings. Unrolled, the cosine
+# transform of a size is that of half the size over the even coefficients, and the turns of the odd ones, whose outputs
+# the two halves add and subtract. The numbers are 16384 times cosines: 11585 is that of 45 degrees.
+#
+# WHAT IS 0 is not looked at: the coefficients come with the bits their places have between them, and rows and columns
+# past those are none. A cosine transform of the first coefficient alone is one value all over.
+#
+# HOW LARGE. A stream that keeps to the standard has no value of more than 8 + BitDepth bits anywhere in a transform
+# (8.6.2, 8.7.1.1). What one that does not keep to it gives is not defined, and is something else in each decoder;
+# here nothing overflows: from 32 bits in, both passes stay below 2^62.
+
+enum Vp9Transform {
+    VP9X_DCT  = 0;         # TxType: DCT_DCT, ADST_DCT (its columns' is the sine transform), DCT_ADST, ADST_ADST
+    VP9X_WHT  = 4;         # ...or, in a lossless frame, this
+    VP9X_WORK = 8704;      # bytes to work in: 32 x 32 i64, and a line of 32 in and one out
+}
+
+# Round2( x, 14 )
+#inline
+fn vp9_r14(x): i64 { return (x + 8192) >>> 14; }
+
+# The inverse cosine transforms (8.7.1.2, 8.7.1.3) of the i64 at x, `step` bytes apart, into y
+fn vp9_idct4(x, step, y): i64 {
+    var x0 = load64(x);
+    var x1 = load64(x + step);
+    var x2 = load64(x + (2 * step));
+    var x3 = load64(x + (3 * step));
+    var a = vp9_r14((x0 + x2) * 11585);
+    var b = vp9_r14((x0 - x2) * 11585);
+    var c = vp9_r14((x1 * 6270) - (x3 * 15137));
+    var d = vp9_r14((x1 * 15137) + (x3 * 6270));
+    store64(y, a + d);
+    store64(y + 8, b + c);
+    store64(y + 16, b - c);
+    store64(y + 24, a - d);
+    return 0;
+}
+fn vp9_idct8(x, step, y): i64 {
+    vp9_idct4(x, step * 2, y);
+    var x1 = load64(x + step);
+    var x3 = load64(x + (3 * step));
+    var x5 = load64(x + (5 * step));
+    var x7 = load64(x + (7 * step));
+    var a = vp9_r14((x1 * 3196) - (x7 * 16069));
+    var d = vp9_r14((x1 * 16069) + (x7 * 3196));
+    var b = vp9_r14((x5 * 13623) - (x3 * 9102));
+    var c = vp9_r14((x5 * 9102) + (x3 * 13623));
+    var o3 = a + b;
+    var o0 = d + c;
+    a = a - b;
+    d = d - c;
+    var o1 = vp9_r14((d + a) * 11585);
+    var o2 = vp9_r14((d - a) * 11585);
+    var e = load64(y);
+    store64(y, e + o0);
+    store64(y + 56, e - o0);
+    e = load64(y + 8);
+    store64(y + 8, e + o1);
+    store64(y + 48, e - o1);
+    e = load64(y + 16);
+    store64(y + 16, e + o2);
+    store64(y + 40, e - o2);
+    e = load64(y + 24);
+    store64(y + 24, e + o3);
+    store64(y + 32, e - o3);
+    return 0;
+}
+# y[ i ] and y[ n - 1 - i ] of a transform whose half has given y[ i ]: with what the odd coefficients add, v
+#inline
+fn vp9_two(y, i, last, v): i64 {
+    var e = load64(y + (i * 8));
+    store64(y + (i * 8), e + v);
+    store64(y + ((last - i) * 8), e - v);
+    return 0;
+}
+fn vp9_idct16(x, step, y): i64 {
+    vp9_idct8(x, step * 2, y);
+    var p = load64(x + step);
+    var q = load64(x + (15 * step));
+    var a0 = vp9_r14((p * 1606) - (q * 16305));
+    var a7 = vp9_r14((p * 16305) + (q * 1606));
+    p = load64(x + (9 * step));
+    q = load64(x + (7 * step));
+    var a1 = vp9_r14((p * 12665) - (q * 10394));
+    var a6 = vp9_r14((p * 10394) + (q * 12665));
+    p = load64(x + (5 * step));
+    q = load64(x + (11 * step));
+    var a2 = vp9_r14((p * 7723) - (q * 14449));
+    var a5 = vp9_r14((p * 14449) + (q * 7723));
+    p = load64(x + (13 * step));
+    q = load64(x + (3 * step));
+    var a3 = vp9_r14((p * 15679) - (q * 4756));
+    var a4 = vp9_r14((p * 4756) + (q * 15679));
+    var b0 = a0 + a1;
+    var b1 = a0 - a1;
+    var b2 = a3 - a2;
+    var b3 = a3 + a2;
+    var b4 = a4 + a5;
+    var b5 = a4 - a5;
+    var b6 = a7 - a6;
+    var b7 = a7 + a6;
+    a1 = vp9_r14((b6 * 6270) - (b1 * 15137));
+    a6 = vp9_r14((b6 * 15137) + (b1 * 6270));
+    a2 = 0 - ((b2 * 6270) + (b5 * 15137));
+    a5 = (b5 * 6270) - (b2 * 15137);
+    a2 = vp9_r14(a2);
+    a5 = vp9_r14(a5);
+    vp9_two(y, 7, 15, b0 + b3);
+    vp9_two(y, 0, 15, b7 + b4);
+    vp9_two(y, 6, 15, a1 + a2);
+    vp9_two(y, 1, 15, a6 + a5);
+    p = b0 - b3;
+    q = b7 - b4;
+    vp9_two(y, 3, 15, vp9_r14((q + p) * 11585));
+    vp9_two(y, 4, 15, vp9_r14((q - p) * 11585));
+    p = a1 - a2;
+    q = a6 - a5;
+    vp9_two(y, 2, 15, vp9_r14((q + p) * 11585));
+    vp9_two(y, 5, 15, vp9_r14((q - p) * 11585));
+    return 0;
+}
+fn vp9_idct32(x, step, y): i64 {
+    vp9_idct16(x, step * 2, y);
+    var p = load64(x + step);
+    var q = load64(x + (31 * step));
+    var a0 = vp9_r14((p * 804) - (q * 16364));
+    var a15 = vp9_r14((p * 16364) + (q * 804));
+    p = load64(x + (17 * step));
+    q = load64(x + (15 * step));
+    var a1 = vp9_r14((p * 12140) - (q * 11003));
+    var a14 = vp9_r14((p * 11003) + (q * 12140));
+    p = load64(x + (9 * step));
+    q = load64(x + (23 * step));
+    var a2 = vp9_r14((p * 7005) - (q * 14811));
+    var a13 = vp9_r14((p * 14811) + (q * 7005));
+    p = load64(x + (25 * step));
+    q = load64(x + (7 * step));
+    var a3 = vp9_r14((p * 15426) - (q * 5520));
+    var a12 = vp9_r14((p * 5520) + (q * 15426));
+    p = load64(x + (5 * step));
+    q = load64(x + (27 * step));
+    var a4 = vp9_r14((p * 3981) - (q * 15893));
+    var a11 = vp9_r14((p * 15893) + (q * 3981));
+    p = load64(x + (21 * step));
+    q = load64(x + (11 * step));
+    var a5 = vp9_r14((p * 14053) - (q * 8423));
+    var a10 = vp9_r14((p * 8423) + (q * 14053));
+    p = load64(x + (13 * step));
+    q = load64(x + (19 * step));
+    var a6 = vp9_r14((p * 9760) - (q * 13160));
+    var a9 = vp9_r14((p * 13160) + (q * 9760));
+    p = load64(x + (29 * step));
+    q = load64(x + (3 * step));
+    var a7 = vp9_r14((p * 16207) - (q * 2404));
+    var a8 = vp9_r14((p * 2404) + (q * 16207));
+    # sums and differences of neighbours, and the turns of the differences
+    var b0 = a0 + a1;
+    var b1 = a0 - a1;
+    var b2 = a3 - a2;
+    var b3 = a3 + a2;
+    var b4 = a4 + a5;
+    var b5 = a4 - a5;
+    var b6 = a7 - a6;
+    var b7 = a7 + a6;
+    var b8 = a8 + a9;
+    var b9 = a8 - a9;
+    var b10 = a11 - a10;
+    var b11 = a11 + a10;
+    var b12 = a12 + a13;
+    var b13 = a12 - a13;
+    var b14 = a15 - a14;
+    var b15 = a15 + a14;
+    a1 = vp9_r14((b14 * 3196) - (b1 * 16069));
+    a14 = vp9_r14((b14 * 16069) + (b1 * 3196));
+    a2 = vp9_r14(0 - ((b2 * 3196) + (b13 * 16069)));
+    a13 = vp9_r14((b13 * 3196) - (b2 * 16069));
+    a5 = vp9_r14((b10 * 13623) - (b5 * 9102));
+    a10 = vp9_r14((b10 * 9102) + (b5 * 13623));
+    a6 = vp9_r14(0 - ((b6 * 13623) + (b9 * 9102)));
+    a9 = vp9_r14((b9 * 13623) - (b6 * 9102));
+    # ...of twos
+    a0 = b0 + b3;
+    a3 = b0 - b3;
+    a4 = b7 - b4;
+    a7 = b7 + b4;
+    a8 = b8 + b11;
+    a11 = b8 - b11;
+    a12 = b15 - b12;
+    a15 = b15 + b12;
+    b1 = a1 + a2;
+    b2 = a1 - a2;
+    b5 = a6 - a5;
+    b6 = a6 + a5;
+    b9 = a9 + a10;
+    b10 = a9 - a10;
+    b13 = a14 - a13;
+    b14 = a14 + a13;
+    a2 = vp9_r14((b13 * 6270) - (b2 * 15137));
+    a13 = vp9_r14((b13 * 15137) + (b2 * 6270));
+    b3 = vp9_r14((a12 * 6270) - (a3 * 15137));
+    b12 = vp9_r14((a12 * 15137) + (a3 * 6270));
+    a5 = vp9_r14(0 - ((b5 * 6270) + (b10 * 15137)));
+    a10 = vp9_r14((b10 * 6270) - (b5 * 15137));
+    b4 = vp9_r14(0 - ((a4 * 6270) + (a11 * 15137)));
+    b11 = vp9_r14((a11 * 6270) - (a4 * 15137));
+    # ...of fours
+    vp9_two(y, 15, 31, a0 + a7);
+    vp9_two(y, 0, 31, a15 + a8);
+    vp9_two(y, 14, 31, b1 + b6);
+    vp9_two(y, 1, 31, b14 + b9);
+    vp9_two(y, 13, 31, a2 + a5);
+    vp9_two(y, 2, 31, a13 + a10);
+    vp9_two(y, 12, 31, b3 + b4);
+    vp9_two(y, 3, 31, b12 + b11);
+    p = b3 - b4;
+    q = b12 - b11;
+    vp9_two(y, 4, 31, vp9_r14((q + p) * 11585));
+    vp9_two(y, 11, 31, vp9_r14((q - p) * 11585));
+    p = a2 - a5;
+    q = a13 - a10;
+    vp9_two(y, 5, 31, vp9_r14((q + p) * 11585));
+    vp9_two(y, 10, 31, vp9_r14((q - p) * 11585));
+    p = b1 - b6;
+    q = b14 - b9;
+    vp9_two(y, 6, 31, vp9_r14((q + p) * 11585));
+    vp9_two(y, 9, 31, vp9_r14((q - p) * 11585));
+    p = a0 - a7;
+    q = a15 - a8;
+    vp9_two(y, 7, 31, vp9_r14((q + p) * 11585));
+    vp9_two(y, 8, 31, vp9_r14((q - p) * 11585));
+    return 0;
+}
+
+# The inverse sine transforms (8.7.1.4 to 8.7.1.8) of the i64 at x, one behind the other, into y
+fn vp9_iadst4(x, y): i64 {
+    var x0 = load64(x);
+    var x1 = load64(x + 8) * 13377;          # SINPI_3_9
+    var x2 = load64(x + 16);
+    var x3 = load64(x + 24);
+    var a = (x0 * 5283) + (x2 * 15212) + (x3 * 9929);
+    var b = (x0 * 9929) - (x2 * 5283) - (x3 * 15212);
+    store64(y, vp9_r14(a + x1));
+    store64(y + 8, vp9_r14(b + x1));
+    store64(y + 16, vp9_r14((x0 - x2 + x3) * 13377));
+    store64(y + 24, vp9_r14(a + b - x1));
+    return 0;
+}
+fn vp9_iadst8(x, y): i64 {
+    var p = load64(x + 56);
+    var q = load64(x);
+    var s0 = (p * 16305) + (q * 1606);
+    var s1 = (p * 1606) - (q * 16305);
+    p = load64(x + 40);
+    q = load64(x + 16);
+    var s2 = (p * 14449) + (q * 7723);
+    var s3 = (p * 7723) - (q * 14449);
+    p = load64(x + 24);
+    q = load64(x + 32);
+    var s4 = (p * 10394) + (q * 12665);
+    var s5 = (p * 12665) - (q * 10394);
+    p = load64(x + 8);
+    q = load64(x + 48);
+    var s6 = (p * 4756) + (q * 15679);
+    var s7 = (p * 15679) - (q * 4756);
+    var a0 = vp9_r14(s0 + s4);
+    var a1 = vp9_r14(s1 + s5);
+    var a2 = vp9_r14(s2 + s6);
+    var a3 = vp9_r14(s3 + s7);
+    var a4 = vp9_r14(s0 - s4);
+    var a5 = vp9_r14(s1 - s5);
+    var a6 = vp9_r14(s2 - s6);
+    var a7 = vp9_r14(s3 - s7);
+    s4 = (a4 * 15137) + (a5 * 6270);
+    s5 = (a4 * 6270) - (a5 * 15137);
+    s6 = (a7 * 15137) - (a6 * 6270);
+    s7 = (a7 * 6270) + (a6 * 15137);
+    a4 = vp9_r14(s4 - s6);
+    a5 = vp9_r14(s5 - s7);
+    store64(y, a0 + a2);
+    store64(y + 8, 0 - vp9_r14(s4 + s6));
+    store64(y + 16, vp9_r14((a4 + a5) * 11585));
+    a0 = a0 - a2;
+    a2 = a1 - a3;
+    store64(y + 24, 0 - vp9_r14((a0 + a2) * 11585));
+    store64(y + 32, vp9_r14((a0 - a2) * 11585));
+    store64(y + 40, 0 - vp9_r14((a4 - a5) * 11585));
+    store64(y + 48, vp9_r14(s5 + s7));
+    store64(y + 56, 0 - (a1 + a3));
+    return 0;
+}
+fn vp9_iadst16(x, y): i64 {
+    var p = load64(x + 120);
+    var q = load64(x);
+    var s0 = (p * 16364) + (q * 804);
+    var s1 = (p * 804) - (q * 16364);
+    p = load64(x + 104);
+    q = load64(x + 16);
+    var s2 = (p * 15893) + (q * 3981);
+    var s3 = (p * 3981) - (q * 15893);
+    p = load64(x + 88);
+    q = load64(x + 32);
+    var s4 = (p * 14811) + (q * 7005);
+    var s5 = (p * 7005) - (q * 14811);
+    p = load64(x + 72);
+    q = load64(x + 48);
+    var s6 = (p * 13160) + (q * 9760);
+    var s7 = (p * 9760) - (q * 13160);
+    p = load64(x + 56);
+    q = load64(x + 64);
+    var s8 = (p * 11003) + (q * 12140);
+    var s9 = (p * 12140) - (q * 11003);
+    p = load64(x + 40);
+    q = load64(x + 80);
+    var s10 = (p * 8423) + (q * 14053);
+    var s11 = (p * 14053) - (q * 8423);
+    p = load64(x + 24);
+    q = load64(x + 96);
+    var s12 = (p * 5520) + (q * 15426);
+    var s13 = (p * 15426) - (q * 5520);
+    p = load64(x + 8);
+    q = load64(x + 112);
+    var s14 = (p * 2404) + (q * 16207);
+    var s15 = (p * 16207) - (q * 2404);
+    # halves
+    var a0 = vp9_r14(s0 + s8);
+    var a1 = vp9_r14(s1 + s9);
+    var a2 = vp9_r14(s2 + s10);
+    var a3 = vp9_r14(s3 + s11);
+    var a4 = vp9_r14(s4 + s12);
+    var a5 = vp9_r14(s5 + s13);
+    var a6 = vp9_r14(s6 + s14);
+    var a7 = vp9_r14(s7 + s15);
+    var a8 = vp9_r14(s0 - s8);
+    var a9 = vp9_r14(s1 - s9);
+    var a10 = vp9_r14(s2 - s10);
+    var a11 = vp9_r14(s3 - s11);
+    var a12 = vp9_r14(s4 - s12);
+    var a13 = vp9_r14(s5 - s13);
+    var a14 = vp9_r14(s6 - s14);
+    var a15 = vp9_r14(s7 - s15);
+    s8 = (a8 * 16069) + (a9 * 3196);
+    s9 = (a8 * 3196) - (a9 * 16069);
+    s10 = (a10 * 9102) + (a11 * 13623);
+    s11 = (a10 * 13623) - (a11 * 9102);
+    s12 = (a13 * 16069) - (a12 * 3196);
+    s13 = (a12 * 16069) + (a13 * 3196);
+    s14 = (a15 * 9102) - (a14 * 13623);
+    s15 = (a14 * 9102) + (a15 * 13623);
+    a8 = vp9_r14(s8 + s12);
+    a9 = vp9_r14(s9 + s13);
+    a10 = vp9_r14(s10 + s14);
+    a11 = vp9_r14(s11 + s15);
+    a12 = vp9_r14(s8 - s12);
+    a13 = vp9_r14(s9 - s13);
+    a14 = vp9_r14(s10 - s14);
+    a15 = vp9_r14(s11 - s15);
+    # quarters
+    s0 = a0 + a4;
+    s1 = a1 + a5;
+    s2 = a2 + a6;
+    s3 = a3 + a7;
+    a0 = a0 - a4;
+    a1 = a1 - a5;
+    a2 = a2 - a6;
+    a3 = a3 - a7;
+    s4 = (a0 * 15137) + (a1 * 6270);
+    s5 = (a0 * 6270) - (a1 * 15137);
+    s6 = (a3 * 15137) - (a2 * 6270);
+    s7 = (a3 * 6270) + (a2 * 15137);
+    s12 = (a12 * 15137) + (a13 * 6270);
+    s13 = (a12 * 6270) - (a13 * 15137);
+    s14 = (a15 * 15137) - (a14 * 6270);
+    s15 = (a15 * 6270) + (a14 * 15137);
+    # eighths
+    store64(y, s0 + s2);
+    store64(y + 8, 0 - (a8 + a10));
+    store64(y + 16, vp9_r14(s12 + s14));
+    store64(y + 24, 0 - vp9_r14(s4 + s6));
+    store64(y + 96, vp9_r14(s5 + s7));
+    store64(y + 104, 0 - vp9_r14(s13 + s15));
+    store64(y + 112, a9 + a11);
+    store64(y + 120, 0 - (s1 + s3));
+    p = vp9_r14(s4 - s6);
+    q = vp9_r14(s5 - s7);
+    store64(y + 32, vp9_r14((p + q) * 11585));
+    store64(y + 88, vp9_r14((q - p) * 11585));
+    p = vp9_r14(s12 - s14);
+    q = vp9_r14(s13 - s15);
+    store64(y + 40, vp9_r14(0 - ((p + q) * 11585)));
+    store64(y + 80, vp9_r14((p - q) * 11585));
+    p = a8 - a10;
+    q = a9 - a11;
+    store64(y + 48, vp9_r14((p + q) * 11585));
+    store64(y + 72, vp9_r14((q - p) * 11585));
+    p = s0 - s2;
+    q = s1 - s3;
+    store64(y + 56, vp9_r14(0 - ((p + q) * 11585)));
+    store64(y + 64, vp9_r14((p - q) * 11585));
+    return 0;
+}
+# The inverse Walsh-Hadamard transform (8.7.1.10)
+fn vp9_iwht4(x, y, shift): i64 {
+    var a = load64(x) >>> shift;
+    var c = load64(x + 8) >>> shift;
+    var d = load64(x + 16) >>> shift;
+    var b = load64(x + 24) >>> shift;
+    a = a + c;
+    d = d - b;
+    var e = (a - d) >>> 1;
+    b = e - b;
+    c = e - c;
+    store64(y, a - b);
+    store64(y + 8, b);
+    store64(y + 16, c);
+    store64(y + 24, d + c);
+    return 0;
+}
+
+# One line of a block: the i64 at x, 1 << log of them, into y. how: 0 the cosine transform, 1 the sine, 2 and 3 the
+# lossless one, along rows and along columns
+fn vp9_itx_line(x, y, log, how): i64 {
+    if (how > 1) { return vp9_iwht4(x, y, (3 - how) * 2); }
+    if (log == 2) {
+        if (how != 0) { return vp9_iadst4(x, y); }
+        return vp9_idct4(x, 8, y);
+    }
+    if (log == 3) {
+        if (how != 0) { return vp9_iadst8(x, y); }
+        return vp9_idct8(x, 8, y);
+    }
+    if (log == 4) {
+        if (how != 0) { return vp9_iadst16(x, y); }
+        return vp9_idct16(x, 8, y);
+    }
+    return vp9_idct32(x, 8, y);
+}
+# n residues, `v` each, onto the n x n samples at p, `stride` bytes from a row to the next, cut to 0..top
+fn vp9_add_flat(p, stride, n, v, top): i64 {
+    if (v == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var q = p;
+        var end = p + (n * 2);
+        while (q < end) {
+            var s = load16(q) + v;
+            if (s < 0) { s = 0; }
+            if (s > top) { s = top; }
+            store16(q, s);
+            q = q + 2;
+        }
+        p = p + stride;
+        i = i + 1;
+    }
+    return 0;
+}
+# 8.7.2 and the last step of 8.6.2: the coefficients of a transform of 1 << log a side at c, 32 bits each by rows, onto
+# the samples at p, `stride` bytes from a row to the next; they are 0 behind it. most: the bits that the places of
+# those that are not 0 have between them; type: TxType, or VP9X_WHT; w: VP9X_WORK bytes
+fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
+    var n = 1 << log;
+    var top = (1 << depth) - 1;
+    var shift = log + 2;                     # Min( 6, n + 2 ); a lossless one has none
+    if (shift > 6) { shift = 6; }
+    if ((most == 0) && (type == VP9X_DCT)) {
+        var dc = (load32(c) << 32) >>> 32;
+        store32(c, 0);
+        dc = vp9_r14(vp9_r14(dc * 11585) * 11585);
+        return vp9_add_flat(p, stride, n, (dc + (1 << (shift - 1))) >>> shift, top);
+    }
+    var x = w + 8192;
+    var y = w + 8448;
+    var wide = (most & (n - 1)) + 1;
+    var high = (most >> log) + 1;
+    var across = type >> 1;                  # how rows go through,
+    var down = type & 1;                     # and columns
+    var half = 1 << (shift - 1);
+    if (type == VP9X_WHT) { down = 3; shift = 0; half = 0; }
+    var i = wide;
+    while (i < n) { store64(x + (i * 8), 0); i = i + 1; }
+    var r = 0;
+    while (r < high) {
+        i = 0;
+        while (i < wide) {
+            store64(x + (i * 8), (load32(c + (i * 4)) << 32) >>> 32);
+            store32(c + (i * 4), 0);
+            i = i + 1;
+        }
+        vp9_itx_line(x, y, log, across);
+        var to = w + (r * 8);                # (turned over: a column's values one behind the other)
+        i = 0;
+        while (i < n) {
+            store64(to, load64(y + (i * 8)));
+            to = to + (n * 8);
+            i = i + 1;
+        }
+        c = c + (n * 4);
+        r = r + 1;
+    }
+    i = 0;
+    while (i < n) {
+        x = w + (i * n * 8);
+        r = high;
+        while (r < n) { store64(x + (r * 8), 0); r = r + 1; }
+        vp9_itx_line(x, y, log, down);
+        var q = p + (i * 2);
+        r = 0;
+        while (r < n) {
+            var s = load16(q) + ((load64(y + (r * 8)) + half) >>> shift);
+            if (s < 0) { s = 0; }
+            if (s > top) { s = top; }
+            store16(q, s);
+            q = q + stride;
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# --- vp9_intra.cyr ---
+
+# @public — drishti VP9: intra prediction (8.5.1; 0.11.2): a transform's square of samples from the row above it and the
+# column on its left, by one of ten modes.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_copy). Every symbol carries the
+# vp9_ prefix.
+#
+# WHAT IS NOT THERE. Without a row above, that row is 2^(BitDepth-1) - 1, the corner with it; without a column on the
+# left, that is 2^(BitDepth-1) + 1, and the corner with it where there is a row. A DC takes the average of what there
+# is. Past the frame's right edge, in whole 8x8 of luma, the row repeats its last sample, and past its lower edge the
+# column does. The samples above on the right are the picture's for a transform of 4x4 alone that is not the last of its
+# block across; for every other, the last sample above it.
+#
+# A SLANTED MODE is a line of samples made once: each row of the square is that line from one, two or half a sample
+# further on. For the three that lean over the corner, the line lies along both edges, from the lowest sample on the
+# left to the last one above (U below).
+
+enum Vp9IntraMode {
+    VP9I_DC = 0; VP9I_V; VP9I_H; VP9I_D45; VP9I_D135; VP9I_D117; VP9I_D153; VP9I_D207; VP9I_D63; VP9I_TM;
+}
+enum Vp9IntraConst {
+    VP9I_FOUR  = 0x0001000100010001;
+    VP9I_ABOVE = 0x37B;    # by the mode, a bit each: whether it asks for the row above (DC does),
+    VP9I_LEFT  = 0x2F5;    # and for the column on the left
+    VP9I_RIGHT = 0x108;    # and for what is above on the right
+}
+
+# n samples v from p on, n a multiple of 4
+fn vp9_set4(p, n, v): i64 {
+    v = v * VP9I_FOUR;
+    var end = p + (n * 2);
+    while (p < end) { store64(p, v); p = p + 8; }
+    return 0;
+}
+# n x n samples, each row the line at `line` from `first` samples on, and `on` samples further with every row
+fn vp9_slant(p, stride, n, line, first, on): i64 {
+    line = line + (first * 2);
+    on = on * 2;
+    var r = 0;
+    while (r < n) {
+        store64(p, load64(line));
+        if (n > 4) {
+            var x = 8;
+            while (x < (n * 2)) { store64(p + x, load64(line + x)); x = x + 8; }
+        }
+        p = p + stride;
+        line = line + on;
+        r = r + 1;
+    }
+    return 0;
+}
+# Round2( a + 2 * b + c, 2 ) of three samples in a row, the first at p
+#inline
+fn vp9_avg3(p): i64 { return (load16(p) + (2 * load16(p + 2)) + load16(p + 4) + 2) >> 2; }
+#inline
+fn vp9_avg2(p): i64 { return (load16(p) + load16(p + 2) + 1) >> 1; }
+
+# The average of what there is of n samples at a and n at l
+fn vp9_intra_dc(p, stride, n, a, l, up, left, depth): i64 {
+    var sum = 0;
+    var i = 0;
+    while (i < (n * 2)) {
+        if (up != 0) { sum = sum + load16(a + i); }
+        if (left != 0) { sum = sum + load16(l + i); }
+        i = i + 2;
+    }
+    var log = 2;
+    while ((1 << log) < n) { log = log + 1; }
+    log = log + ((up != 0) && (left != 0));
+    sum = (sum + (1 << (log - 1))) >> log;
+    if ((up == 0) && (left == 0)) { sum = 1 << (depth - 1); }
+    i = 0;
+    while (i < n) { vp9_set4(p, n, sum); p = p + stride; i = i + 1; }
+    return 0;
+}
+# The modes that lean over the corner: D135, D117, D153. a: the row above, l: the column on the left, n of each
+fn vp9_intra_corner(p, stride, n, mode, a, l): i64 {
+    var u[136];     # bytes: U, 2 * n + 1 samples: the left from below, the corner, above
+    var line[200];  # bytes: 3 * n samples
+    var i = 0;
+    while (i < n) { store16(&u + (i * 2), load16(l + ((n - 1 - i) * 2))); i = i + 1; }
+    dr_copy(&u + (n * 2), a - 2, (n + 1) * 2);
+    if (mode == VP9I_D135) {   # pred[ i ][ j ]: three samples about U[ n + j - i ]
+        i = 1;
+        while (i < (2 * n)) { store16(&line + (i * 2), vp9_avg3(&u + ((i - 1) * 2))); i = i + 1; }
+        return vp9_slant(p, stride, n, &line, n, 0 - 1);
+    }
+    if (mode == VP9I_D153) {   # every second sample of a line of twos and of threes, up the left; then above, of threes
+        i = 0;
+        while (i < n) {
+            store16(&line + (i * 4), vp9_avg2(&u + (i * 2)));
+            store16(&line + (i * 4) + 2, vp9_avg3(&u + (i * 2)));
+            i = i + 1;
+        }
+        while (i < ((2 * n) - 2)) { store16(&line + ((n + i) * 2), vp9_avg3(&u + (i * 2))); i = i + 1; }
+        return vp9_slant(p, stride, n, &line, 2 * (n - 1), 0 - 2);
+    }
+    # D117: the even rows are a line, and the odd ones another, and what comes in on the left is of threes for both
+    var half = n >> 1;
+    var way = 0;
+    while (way < 2) {
+        i = 1;
+        while (i < half) {
+            store16(&line + ((half - i) * 2), vp9_avg3(&u + ((n - (2 * i) - way) * 2)));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < n) {
+            var at = &u + ((n + i) * 2);
+            var v = 0;
+            if (way == 0) { v = vp9_avg2(at); } else { v = vp9_avg3(at - 2); }
+            store16(&line + ((half + i) * 2), v);
+            i = i + 1;
+        }
+        var r = 0;
+        while (r < half) {
+            var x = 0;
+            while (x < (n * 2)) {
+                store64(p + (((2 * r) + way) * stride) + x, load64(&line + ((half - r) * 2) + x));
+                x = x + 8;
+            }
+            r = r + 1;
+        }
+        way = way + 1;
+    }
+    return 0;
+}
+# D45 and D63, from the 2 * n samples above
+fn vp9_intra_over(p, stride, n, mode, a): i64 {
+    var line[128];   # bytes: 2 * n samples
+    var i = 0;
+    if (mode == VP9I_D45) {
+        while (i < ((2 * n) - 2)) { store16(&line + (i * 2), vp9_avg3(a + (i * 2))); i = i + 1; }
+        store16(&line + (i * 2), load16(a + (i * 2) + 2));
+        return vp9_slant(p, stride, n, &line, 0, 1);
+    }
+    var most = n + (n >> 1) - 1;
+    while (i < most) { store16(&line + (i * 2), vp9_avg2(a + (i * 2))); i = i + 1; }
+    var r = 0;
+    while (r < 2) {
+        i = 0;
+        while (i < (n >> 1)) {
+            var x = 0;
+            while (x < (n * 2)) {
+                store64(p + (((2 * i) + r) * stride) + x, load64(&line + (i * 2) + x));
+                x = x + 8;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < most) { store16(&line + (i * 2), vp9_avg3(a + (i * 2))); i = i + 1; }
+        r = r + 1;
+    }
+    return 0;
+}
+# D207, from the n samples on the left
+fn vp9_intra_under(p, stride, n, l): i64 {
+    var line[200];   # bytes: 3 * n samples
+    var last = load16(l + ((n - 1) * 2));
+    var i = 0;
+    while (i < (n - 2)) {
+        store16(&line + (i * 4), vp9_avg2(l + (i * 2)));
+        store16(&line + (i * 4) + 2, vp9_avg3(l + (i * 2)));
+        i = i + 1;
+    }
+    store16(&line + (i * 4), vp9_avg2(l + (i * 2)));
+    store16(&line + (i * 4) + 2, (load16(l + (i * 2)) + (3 * last) + 2) >> 2);
+    i = 2 * (n - 1);
+    while (i < (3 * n)) { store16(&line + (i * 2), last); i = i + 1; }
+    return vp9_slant(p, stride, n, &line, 0, 2);
+}
+# TM_PRED
+fn vp9_intra_tm(p, stride, n, a, l, depth): i64 {
+    var corner = load16(a - 2);
+    var top = (1 << depth) - 1;
+    var i = 0;
+    while (i < n) {
+        var d = load16(l + (i * 2)) - corner;
+        var x = 0;
+        while (x < (n * 2)) {
+            var v = load16(a + x) + d;
+            if (v < 0) { v = 0; }
+            if (v > top) { v = top; }
+            store16(p + x, v);
+            x = x + 2;
+        }
+        p = p + stride;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The n x n samples at p, `stride` bytes from a row to the next, by `mode`. up, left: haveAbove, haveLeft; right: 1
+# where what is above on the right is the picture's (notOnRight and a transform of 4x4); cols, rows: how many samples
+# there are in the frame from the first of the square on, across and down, four at least
+fn vp9_intra(p, stride, mode, n, up, left, right, cols, rows, depth): i64 {
+    var edge[144];   # bytes: the corner in the 8th, then 2 * n samples above
+    var col[64];     # bytes: n samples on the left
+    var a = &edge + 8;
+    var l = &col;
+    var base = 1 << (depth - 1);
+    var i = 0;
+    var need = n << ((VP9I_RIGHT >> mode) & 1);
+    if (((VP9I_ABOVE >> mode) & 1) != 0) {
+        if (up == 0) {
+            store16(a - 2, base - 1);
+            vp9_set4(a, need, base - 1);
+        } else {
+            var from = p - stride;
+            store16(a - 2, base + 1);
+            if (left != 0) { store16(a - 2, load16(from - 2)); }
+            var some = n;                    # of the picture's (fours of them: there is no less in it)
+            if (right != 0) { some = need; }
+            if (some > cols) { some = cols; }
+            while (i < some) { store64(a + (i * 2), load64(from + (i * 2))); i = i + 4; }
+            if (some < need) { vp9_set4(a + (some * 2), need - some, load16(from + ((some - 1) * 2))); }
+        }
+    }
+    if (((VP9I_LEFT >> mode) & 1) != 0) {
+        if (left == 0) { vp9_set4(l, n, base + 1); }
+        else {
+            var q = p - 2;
+            i = 0;
+            while (i < n) {
+                store16(l + (i * 2), load16(q));
+                i = i + 1;
+                if (i < rows) { q = q + stride; }
+            }
+        }
+    }
+    if (mode == VP9I_DC) { return vp9_intra_dc(p, stride, n, a, l, up, left, depth); }
+    if (mode == VP9I_TM) { return vp9_intra_tm(p, stride, n, a, l, depth); }
+    if (mode == VP9I_V) { return vp9_slant(p, stride, n, a, 0, 0); }
+    if (mode == VP9I_H) {
+        i = 0;
+        while (i < n) { vp9_set4(p, n, load16(l + (i * 2))); p = p + stride; i = i + 1; }
+        return 0;
+    }
+    if (mode == VP9I_D207) { return vp9_intra_under(p, stride, n, l); }
+    if ((mode == VP9I_D45) || (mode == VP9I_D63)) { return vp9_intra_over(p, stride, n, mode, a); }
+    return vp9_intra_corner(p, stride, n, mode, a, l);
+}
+
+# --- vp9_recon.cyr ---
+
+# @public — drishti VP9: a block's samples (residual( ), 6.4.21, with 8.5.1 and 8.6.2; 0.11.2): transform by transform
+# what is predicted from the picture as far as it is made, the coefficients read, and their residue on top.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/vpx_bool.cyr,
+# src/vp9_tab.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile), src/vp9_token.cyr, src/vp9_itx.cyr
+# and src/vp9_intra.cyr. Every symbol carries the vp9_ prefix.
+#
+# WHERE THERE IS NO PICTURE (VP9TL_PLANES 0) the coefficients are read and dropped: an inter frame has none yet
+# (0.11.3).
+#
+# A TRANSFORM may lie over the frame's lower or right edge, and its samples there are made and never asked for: a
+# picture has room for whole superblocks.
+
+# mode2txfm_map (10.2), by the intra mode 4 bits each: V, D117 and D63 ADST_DCT, H, D153 and D207 DCT_ADST, D135 and
+# TM ADST_ADST, DC and D45 DCT_DCT
+enum Vp9Recon {
+    VP9_TX_TYPES = 0x3122130210;
+}
+
+# residual( ), 6.4.21. How many of the block's transforms have coefficients (EobTotal)
+fn vp9_residual(t): i64 {
     var s = load64(t + VP9TL_STATE);
     var m = load64(t + VP9TL_MI);
     var size = load64(t + VP9TL_SIZE);
@@ -77707,6 +78520,9 @@ fn vp9_read_residual(t): i64 {
     var coefs = load64(t + VP9TL_COEFS);
     var f = t + VP9TL_FACTORS + (load8(m + VP9MI_SEGMENT) * 16);
     var tx = load8(m + VP9MI_TX);
+    var depth = load64(s + VP9S_DEPTH);
+    var none = VP9X_DCT;                     # the type where the mode does not say it
+    if (load64(s + VP9S_LOSSLESS) != 0) { none = VP9X_WHT; }
     var total = 0;
     var plane = 0;
     while (plane < 3) {
@@ -77720,41 +78536,63 @@ fn vp9_read_residual(t): i64 {
         var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
         var w = wide >> ssx;
         var h = high >> ssy;
+        var p = load64(t + VP9TL_PLANES + (plane * 8));
+        var stride = load64(t + VP9TL_STRIDES + (plane * 8));
+        var predicts = (inter == 0) && (p != 0);
         if (skip != 0) {
             dr_fill(above, 0, w);
             dr_fill(left, 0, h);
-            plane = plane + 1;
-            continue;
+            if (predicts == 0) { plane = plane + 1; continue; }
         }
         var step = 1 << tx;
         var n = 16 << (tx * 2);
         var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
-        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame
+        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame, and beyond
         var ys = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
+        var in_w = xs;
+        var in_h = ys;
         if (xs > w) { xs = w; }
         if (ys > h) { ys = h; }
         var scan = vp9_scan(tx, 0);
-        var by_mode = (plane == 0) && (inter == 0) && (tx < 3) && (load64(s + VP9S_LOSSLESS) == 0);
+        var type = none;
+        var by_mode = (plane == 0) && (inter == 0) && (tx < 3) && (none == VP9X_DCT);
+        var mode = load8(m + VP9MI_SUB);
+        if (plane > 0) { mode = load8(m + VP9MI_UVMODE); }
+        var is_up = load64(t + VP9TL_UP) != 0;
+        var is_left = load64(t + VP9TL_LEFT) != 0;
+        if (p != 0) { p = p + (y0 * 4 * stride) + (x0 * 8); }
         var y = 0;
         while (y < ys) {
             var x = 0;
             while (x < xs) {
-                if (by_mode != 0) {   # mode2txfm_map (10.2): V, D117, D63 the row scan, H, D153, D207 the col scan
-                    var mode = load8(m + VP9MI_SUB);
-                    if (tx == 0) { mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1)); }
-                    scan = vp9_scan(tx, (0x0211200120 >> (mode * 4)) & 3);
+                if ((plane == 0) && (tx == 0) && (inter == 0)) {
+                    mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1));
                 }
-                var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
-                var eob = vp9_read_tokens(t, scan, n, at, ctx, f, coefs);
-                var some = eob > 0;
-                vp9_set_nz(above + x, tx, some, xs - x);
-                vp9_set_nz(left + y, tx, some, ys - y);
-                if (some != 0) {
-                    total = total + 1;
-                    dr_fill(coefs, 0, n * 4);
+                if (predicts != 0) {
+                    vp9_intra(p + (x * 8), stride, mode, 4 * step, is_up || (y > 0), is_left || (x > 0),
+                      (tx == 0) && ((x + 1) < w), (in_w - x) * 4, (in_h - y) * 4, depth);
+                }
+                if (skip == 0) {
+                    if (by_mode != 0) {      # the row scan for ADST_DCT, the col scan for DCT_ADST (6.4.25)
+                        type = (VP9_TX_TYPES >> (mode * 4)) & 3;
+                        scan = vp9_scan(tx, (0x0120 >> (type * 4)) & 3);
+                    }
+                    var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
+                    var eob = vp9_read_tokens(t, scan, n, at, ctx, f, coefs);
+                    var some = eob > 0;
+                    vp9_set_nz(above + x, tx, some, xs - x);
+                    vp9_set_nz(left + y, tx, some, ys - y);
+                    if (some != 0) {
+                        total = total + 1;
+                        if (p != 0) {
+                            vp9_itx_add(p + (x * 8), stride, coefs, tx + 2, load64(t + VP9TL_MOST), type, depth,
+                              load64(t + VP9TL_WORK));
+                        } else { dr_fill(coefs, 0, n * 4); }
+                    }
                 }
                 x = x + step;
             }
+            if (p != 0) { p = p + (step * 4 * stride); }
             y = y + step;
         }
         plane = plane + 1;
@@ -77762,14 +78600,266 @@ fn vp9_read_residual(t): i64 {
     return total;
 }
 
+# --- vp9_loop.cyr ---
+
+# @public — drishti VP9: the loop filter (8.8; 0.11.2), over a whole picture once it is made.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp9_hdr.cyr,
+# src/vp9_mv.cyr (Vp9Mi, the grid) and src/vp9_token.cyr (vp9_uv_tx). Every symbol carries the vp9_ prefix.
+#
+# THE ORDER is the standard's: superblock by superblock, in each first the edges across which one goes from left to
+# right, then those from top to bottom. The planes know nothing of each other, so each is filtered by itself.
+#
+# A UNIT here is what the standard asks its questions for: 8x8 samples of a plane, which is an 8x8 of luma, or where
+# chroma is subsampled two or four of them, of which the first speaks. It has an edge on its left and one above, and one
+# through its middle each way where its transforms are 4x4. What the standard says of each sample's place is the same
+# for all of a unit's but where the frame ends within one: then its samples outside are left alone, and so is an edge
+# there.
+#
+# HOW FAR. The samples an edge changes are up to seven on each side, eight are read. A wide filter that would reach over
+# the frame's end in chroma gives way to the next smaller one (8.8.3).
+
+enum Vp9Loop {
+    VP9LF_TABLE = 64;      # bytes: the level [ segment ][ ref_frame ][ 1 for a mode that moves ]
+}
+
+# 8.8.1: the levels, into `table`
+fn vp9_loop_levels(s, table): i64 {
+    var frame = load64(s + VP9S_LEVEL);
+    var shift = frame >> 5;
+    var i = 0;
+    while (i < 64) {
+        var level = frame;
+        if ((load64(s + VP9S_SEG) != 0) && ((load8(s + VP9S_SEG_HAS + (i >> 3)) & 2) != 0)) {   # SEG_LVL_ALT_L
+            level = vp9_feature(s, i >> 3, VP9SF_L);
+            if (load64(s + VP9S_SEG_ABS) == 0) { level = level + frame; }
+            level = dr_clip3(0, 63, level);
+        }
+        if (load64(s + VP9S_DELTA) != 0) {
+            var ref = (i >> 1) & 3;
+            level = level + (load64(s + VP9S_REF_DELTA + (ref * 8)) << shift);
+            if (ref > 0) { level = level + (load64(s + VP9S_MODE_DELTA + ((i & 1) * 8)) << shift); }
+            level = dr_clip3(0, 63, level);
+        }
+        store8(table + i, level);
+        i = i + 1;
+    }
+    return 0;
+}
+
+#inline
+fn vp9_abs(x): i64 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+# 8.8.5: n places along an edge. p: the first sample behind it; step: bytes across it, along: bytes along it; size: the
+# widest filter there may be, 0 four samples, 1 eight, 2 sixteen
+fn vp9_loop_edge(p, step, along, n, size, level, sharp, depth): i64 {
+    # 8.8.4
+    var limit = level;
+    if (sharp > 0) {
+        limit = level >> (1 + (sharp > 4));
+        if (limit > (9 - sharp)) { limit = 9 - sharp; }
+    }
+    if (limit < 1) { limit = 1; }
+    var bd = depth - 8;
+    var blimit = ((2 * (level + 2)) + limit) << bd;
+    limit = limit << bd;
+    var thresh = (level >> 4) << bd;
+    var one = 1 << bd;
+    while (n > 0) {
+        var p0 = load16(p - step);
+        var p1 = load16(p - (2 * step));
+        var p2 = load16(p - (3 * step));
+        var p3 = load16(p - (4 * step));
+        var q0 = load16(p);
+        var q1 = load16(p + step);
+        var q2 = load16(p + (2 * step));
+        var q3 = load16(p + (3 * step));
+        var dp = vp9_abs(p1 - p0);
+        var dq = vp9_abs(q1 - q0);
+        var no = ((vp9_abs(p0 - q0) * 2) + (vp9_abs(p1 - q1) >> 1)) > blimit;
+        no = no || (dp > limit) || (dq > limit) || (vp9_abs(p2 - p1) > limit) || (vp9_abs(q2 - q1) > limit);
+        no = no || (vp9_abs(p3 - p2) > limit) || (vp9_abs(q3 - q2) > limit);
+        if (no == 0) {
+            var flat = (size > 0) && (dp <= one) && (dq <= one) && (vp9_abs(p2 - p0) <= one);
+            flat = flat && (vp9_abs(q2 - q0) <= one) && (vp9_abs(p3 - p0) <= one) && (vp9_abs(q3 - q0) <= one);
+            if (flat == 0) { vp9_loop_narrow(p, step, p1, p0, q0, q1, (dp > thresh) || (dq > thresh), depth); }
+            elif ((size < 2) || (vp9_loop_flat2(p, step, p0, q0, one) == 0)) {
+                # a sum of eight, one of them left behind and one taken in from a place to the next
+                var sum = (3 * p3) + (2 * p2) + p1 + p0 + q0 + 4;
+                store16(p - (3 * step), sum >> 3);
+                sum = sum - p3 - p2 + p1 + q1;
+                store16(p - (2 * step), sum >> 3);
+                sum = sum - p3 - p1 + p0 + q2;
+                store16(p - step, sum >> 3);
+                sum = sum - p3 - p0 + q0 + q3;
+                store16(p, sum >> 3);
+                sum = sum - p2 - q0 + q1 + q3;
+                store16(p + step, sum >> 3);
+                sum = sum - p1 - q1 + q2 + q3;
+                store16(p + (2 * step), sum >> 3);
+            } else { vp9_loop_wide(p, step); }
+        }
+        p = p + along;
+        n = n - 1;
+    }
+    return 0;
+}
+# 8.8.5.1, flatMask2: whether the four samples behind the next four are as the ones at the edge, on both sides
+fn vp9_loop_flat2(p, step, p0, q0, one): i64 {
+    var i = 4;
+    while (i < 8) {
+        if (vp9_abs(load16(p - ((i + 1) * step)) - p0) > one) { return 0; }
+        if (vp9_abs(load16(p + (i * step)) - q0) > one) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# 8.8.5.2. The standard takes 2^(BitDepth-1) off the samples first; the differences are the same without, and a sum so
+# cut and brought back is the sum cut to the samples' range
+fn vp9_loop_narrow(p, step, p1, p0, q0, q1, high, depth): i64 {
+    var low = 0 - (1 << (depth - 1));
+    var top = 0 - low - 1;
+    var most = (1 << depth) - 1;
+    var f = 3 * (q0 - p0);
+    if (high != 0) { f = f + dr_clip3(low, top, p1 - q1); }
+    f = dr_clip3(low, top, f);
+    var a = dr_clip3(low, top, f + 4) >>> 3;
+    var b = dr_clip3(low, top, f + 3) >>> 3;
+    store16(p, dr_clip3(0, most, q0 - a));
+    store16(p - step, dr_clip3(0, most, p0 + b));
+    if (high == 0) {
+        a = (a + 1) >>> 1;
+        store16(p + step, dr_clip3(0, most, q1 - a));
+        store16(p - (2 * step), dr_clip3(0, most, p1 + a));
+    }
+    return 0;
+}
+# 8.8.5.3 with log2Size 4: seven samples on each side, each the average of sixteen about it
+fn vp9_loop_wide(p, step): i64 {
+    var v[128];    # bytes: 16 i64: p7 to p0, q0 to q7
+    var i = 0;
+    var at = p - (8 * step);
+    while (i < 16) { store64(&v + (i * 8), load16(at)); at = at + step; i = i + 1; }
+    var first = load64(&v);
+    var last = load64(&v + 120);
+    var sum = 8 + (9 * first);               # the fifteen about the first of all, and that one again
+    i = 1;
+    while (i < 8) { sum = sum + load64(&v + (i * 8)); i = i + 1; }
+    # (at i: the samples i - 7 to i + 7, those past an end that end's, and i once more)
+    var before = first;
+    at = p - (7 * step);
+    i = 1;
+    while (i < 15) {
+        var new = last;
+        if (i < 9) { new = load64(&v + ((i + 7) * 8)); }
+        var old = first;
+        if (i > 8) { old = load64(&v + ((i - 8) * 8)); }
+        var here = load64(&v + (i * 8));
+        sum = sum + new - old + here - before;
+        store16(at, sum >> 4);
+        before = here;
+        at = at + step;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 8.8.2: the edges of the superblock at `row`, `col` of plane c of the picture f. way 0: from left to right, 1: from
+# top to bottom
+fn vp9_loop_block(s, f, grid, table, row, col, c, way): i64 {
+    var rows = load64(s + VP9S_ROWS);
+    var cols = load64(s + VP9S_COLS);
+    var sharp = load64(s + VP9S_SHARP);
+    var depth = load64(s + VP9S_DEPTH);
+    var ssx = 0;
+    var ssy = 0;
+    if (c > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
+    var stride = dr_frame_plane_stride(f, c) * 2;
+    var base = dr_frame_plane_ptr(f, c);
+    var step = 2;
+    var along = stride;
+    var sub = ssx;                           # of the plane in the direction one goes
+    if (way != 0) { step = stride; along = 2; sub = ssy; }
+    var y = 0;
+    while ((y < 8) && ((row + y) < rows)) {
+        var x = 0;
+        while ((x < 8) && ((col + x) < cols)) {
+            var r = row + y;
+            var k = col + x;
+            var m = load64(grid + (((r * cols) + k) * 8));
+            var ref = load8(m + VP9MI_REF);
+            var mode = load8(m + VP9MI_MODE);
+            var level = load8(table + (load8(m + VP9MI_SEGMENT) * 8) + (ref * 2) + ((mode > 9) && (mode != 12)));
+            if (level != 0) {
+                var size = load8(m + VP9MI_SIZE);
+                var tx = load8(m + VP9MI_TX);
+                if (c > 0) { tx = vp9_uv_tx(size, tx, ssx, ssy); }
+                var p = base + (((r * 8) >> ssy) * stride) + (((k * 8) >> ssx) * 2);
+                var n = 8;                   # places along its edges, and whether it goes on behind its middle
+                var whole = 1;
+                var at = k;
+                var side = vp9_wide8(size);
+                var end = cols;
+                if (way != 0) {
+                    at = r;
+                    side = vp9_high8(size);
+                    end = rows;
+                    if ((ssx != 0) && (k == (cols - 1))) { n = 4; whole = 0; }
+                } elif ((ssy != 0) && (r == (rows - 1))) { n = 4; }
+                if ((sub != 0) && (at == (end - 1))) { whole = 0; }
+                if ((sub != 0) && (side < 2)) { side = 2; }   # (sbSize is 16x16 at least)
+                var inside = (ref == 0) || (load8(m + VP9MI_SKIP) == 0);   # transforms' edges count
+                var unit = (at & 7) >> sub;  # in the superblock, in eights of samples
+                var starts = ((at & (side - 1)) == 0) || ((inside != 0) && ((unit & (((1 << tx) - 1) >> 1)) == 0));
+                if ((at > 0) && (starts != 0)) {
+                    var wide = tx;
+                    if (wide > 2) { wide = 2; }
+                    if ((tx == 0) && ((unit & 3) == 0)) { wide = 1; }
+                    if ((sub != 0) && (wide == 2) && (at == (end - 1))) { wide = 1; }
+                    vp9_loop_edge(p, step, along, n, wide, level, sharp, depth);
+                }
+                if ((tx == 0) && (inside != 0) && (whole != 0)) {
+                    vp9_loop_edge(p + (4 * step), step, along, n, 0, level, sharp, depth);
+                }
+            }
+            x = x + 1 + ssx;
+        }
+        y = y + 1 + ssy;
+    }
+    return 0;
+}
+# The picture f, whose blocks are in `grid` (VP9TL_GRID)
+fn vp9_loop_picture(s, f, grid): i64 {
+    if (load64(s + VP9S_LEVEL) == 0) { return 0; }
+    var table[64];   # bytes: VP9LF_TABLE
+    vp9_loop_levels(s, &table);
+    var c = 0;
+    while (c < 3) {
+        var row = 0;
+        while (row < load64(s + VP9S_ROWS)) {
+            var col = 0;
+            while (col < load64(s + VP9S_COLS)) {
+                vp9_loop_block(s, f, grid, &table, row, col, c, 0);
+                vp9_loop_block(s, f, grid, &table, row, col, c, 1);
+                col = col + 8;
+            }
+            row = row + 8;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+
 # --- vp9_dec.cyr ---
 
-# @public — drishti VP9: a frame read: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1).
-# Nothing is made of what is read yet: the pictures are 0.11.2's and 0.11.3's (docs/development/roadmap.md), and so is
-# what a player calls.
+# @public — drishti VP9: a frame decoded: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1;
+# 0.11.1), and the picture of one that refers to no other, a key frame or an intra-only one (0.11.2). An inter frame is
+# read and has no picture yet: that is 0.11.3's (docs/development/roadmap.md), and so is what a player calls.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/vpx_bool.cyr and
-# the whole of VP9 before it. Every symbol carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/frame.cyr (the
+# pictures and their pool), src/vpx_bool.cyr and the whole of VP9 before it. Every symbol carries the vp9_ prefix.
 #
 # WHAT A FRAME IS: one of those vp9_superframe finds in a chunk (src/vp9_hdr.cyr), which is the payload of one IVF
 # frame, or of one WebM or Matroska block.
@@ -77791,7 +78881,8 @@ fn vp9_read_residual(t): i64 {
 #
 # MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
 # for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
-# has to grow leaves the old one behind, and is made twice as large at least.
+# has to grow leaves the old one behind, and is made twice as large at least. The pictures, two bytes a sample in whole
+# superblocks, come out of a pool: those of the eight slots and the one that is made.
 #
 # HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_dec_set_limit says less.
 
@@ -77800,7 +78891,7 @@ enum Vp9Dec {
     VP9D_TILE     = 8;      # Vp9Tile
     VP9D_BOOLS    = 16;     # the bool decoder: of the compressed header, then of each tile
     VP9D_ARENA    = 24;     # what one frame's headers take
-    VP9D_WORK     = 32;     # a block's coefficients and TokenCache
+    VP9D_WORK     = 32;     # a block's coefficients, TokenCache, and what a transform works in
     VP9D_BLOCKS   = 40;     # two grids, two of the records (VP9TL_GRID, _MIS), then two segment maps
     VP9D_BLOCKS_ROOM = 48;  # the bytes that are there
     VP9D_ABOVE    = 56;     # what lies above a row of blocks (VP9TL_ABOVE_NZ and on)
@@ -77810,7 +78901,9 @@ enum Vp9Dec {
     VP9D_ON       = 88;     # 1 behind the first key or intra-only frame
     VP9D_ERR      = 96;     # what stopped it
     VP9D_LIMIT    = 104;    # vp9_dec_set_limit
-    VP9D_SIZE     = 112;
+    VP9D_POOL     = 112;    # the pictures
+    VP9D_FRAME    = 120;    # that of the frame decoded last, or shown again; 0 where there is none
+    VP9D_SIZE     = 128;
 }
 # With VBOOL_TRACE the words of a tile's bools (src/vpx_bool.cyr) are followed by one with this bit and the tile's
 # number from 1 on, and four more: its bytes, how many coefficients are not 0, and x over them, the low 32 bits first
@@ -77831,12 +78924,15 @@ fn vp9_dec_new(): i64 {
     store64(d + VP9D_TILE, dr_alloc_keep(VP9TL_BYTES));
     store64(d + VP9D_BOOLS, dr_alloc_keep(VBOOL_SIZE));
     store64(d + VP9D_ARENA, dr_arena_new(4096));
-    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024));
+    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024 + VP9X_WORK));
+    store64(d + VP9D_POOL, dr_frame_pool_new());
     var i = 0;
     while (i < 5) {
         if (load64(d + (i * 8)) == 0) { return 0; }
         i = i + 1;
     }
+    if (load64(d + VP9D_POOL) == 0) { return 0; }
+    dr_frame_pool_set_raw(load64(d + VP9D_POOL));   # (a picture is asked for only when all of it is made)
     store64(d + VP9D_LIMIT, VP9_MAX_SAMPLES);
     vp9_state_init(load64(d + VP9D_STATE));
     dr_fill(load64(d + VP9D_WORK), 0, 4096);
@@ -77847,6 +78943,7 @@ fn vp9_dec_reset(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     vp9_state_init(load64(d + VP9D_STATE));   # (a block's coefficients are gone behind it, whatever stops the tile)
     store64(d + VP9D_ON, 0);
+    store64(d + VP9D_FRAME, 0);
     store64(d + VP9D_ERR, DR_OK);
     return DR_OK;
 }
@@ -77861,6 +78958,14 @@ fn vp9_dec_set_limit(d, samples): i64 {
 fn vp9_dec_err(d): i64 {
     if (d == 0) { return DR_ERR_BOUNDS; }
     return load64(d + VP9D_ERR);
+}
+
+# The picture of the frame read last, a DrFrame: of one that was decoded, whether it is to be shown or not, or of the
+# one that it shows again. 0 where there is none: behind an error, or of an inter frame (0.11.3). The next frame that is
+# read may overwrite it.
+fn vp9_dec_picture(d): i64 {
+    if (d == 0) { return 0; }
+    return load64(d + VP9D_FRAME);
 }
 
 # What an error is, in words: this family's, and the shared ones
@@ -77886,6 +78991,36 @@ fn vp9_dec_room(d, at, need): i64 {
     if (p == 0) { return DR_ERR_OOM; }
     store64(d + at, p);
     store64(d + at + 8, need);
+    return DR_OK;
+}
+# A picture for a frame of the size in the state that no slot holds, and where its planes are; none for an inter frame
+fn vp9_dec_frame_take(d): i64 {
+    var s = load64(d + VP9D_STATE);
+    var t = load64(d + VP9D_TILE);
+    dr_fill(t + VP9TL_PLANES, 0, 24);
+    if (load64(s + VP9S_INTRA) == 0) { return DR_OK; }
+    var pool = load64(d + VP9D_POOL);
+    dr_frame_pool_sweep(pool);
+    var i = 0;
+    while (i < 8) {
+        dr_frame_pool_root(pool, load64(s + VP9S_SLOTS + (i * VP9SL_SIZE) + VP9SL_FRAME));
+        i = i + 1;
+    }
+    dr_frame_pool_poison_free(pool);   # (a diagnostic, off but under dr_alloc_set_poison)
+    var before = dr_frame_pool_use(pool);
+    var e = 0;
+    var f = dr_frame_new_within(DR_FRAME_WIDE_DIM, load64(s + VP9S_W), load64(s + VP9S_H),
+      ((load64(s + VP9S_COLS) + 7) >> 3) << 6, ((load64(s + VP9S_ROWS) + 7) >> 3) << 6, 3, load64(s + VP9S_SSX),
+      load64(s + VP9S_SSY), load64(s + VP9S_DEPTH), 0, &e);
+    dr_frame_pool_use(before);
+    if (f == 0) { return e; }
+    store64(d + VP9D_FRAME, f);
+    i = 0;
+    while (i < 3) {
+        store64(t + VP9TL_PLANES + (i * 8), dr_frame_plane_ptr(f, i));
+        store64(t + VP9TL_STRIDES + (i * 8), dr_frame_plane_stride(f, i) * 2);
+        i = i + 1;
+    }
     return DR_OK;
 }
 # The memory a frame of the size in the state asks for, and where in it everything is
@@ -77922,6 +79057,7 @@ fn vp9_dec_place(d): i64 {
     store64(t + VP9TL_ABOVE_PRED, p + (wide * 7));
     store64(t + VP9TL_COEFS, load64(d + VP9D_WORK));
     store64(t + VP9TL_CACHE, load64(d + VP9D_WORK) + 4096);
+    store64(t + VP9TL_WORK, load64(d + VP9D_WORK) + 4096 + 1024);
     store64(t + VP9TL_ERR, DR_OK);
     return DR_OK;
 }
@@ -77949,7 +79085,7 @@ fn vp9_dec_block(t, r, c, size): i64 {
     if (c > load64(t + VP9TL_COL0)) { store64(t + VP9TL_LEFT, load64(grid - 8)); }
     vp9_read_mode_info(t);
     if (load64(t + VP9TL_ERR) != DR_OK) { return 0; }
-    var total = vp9_read_residual(t);
+    var total = vp9_residual(t);
     if ((total == 0) && (size >= 3) && (load8(m + VP9MI_REF) != 0)) { store8(m + VP9MI_SKIP, 1); }
     var wide = vp9_wide8(size);
     var high = vp9_high8(size);
@@ -78087,6 +79223,7 @@ fn vp9_begins(buf, len): i64 {
 
 # One frame, buf[ 0..len ), read
 fn vp9_dec_frame(d, buf, len): i64 {
+    store64(d + VP9D_FRAME, 0);
     if ((buf == 0) || (len < 0)) { return DR_ERR_BOUNDS; }
     var s = load64(d + VP9D_STATE);
     if ((load64(d + VP9D_ON) == 0) && (vp9_begins(buf, len) == 0)) { return VP9_ERR_NO_KEY_FRAME; }
@@ -78097,6 +79234,7 @@ fn vp9_dec_frame(d, buf, len): i64 {
     var p = buf + ((dr_br_bit_pos(br) + 7) >> 3);
     if (load64(s + VP9S_EXISTING) != 0) {   # padding_bit, 6.1: nothing but zeros behind it
         while (p < (buf + len)) { if (load8(p) != 0) { return DR_ERR_FORBIDDEN_BIT; } p = p + 1; }
+        store64(d + VP9D_FRAME, load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE) + VP9SL_FRAME));
         return DR_OK;
     }
     e = vp9_dec_place(d);
@@ -78118,11 +79256,16 @@ fn vp9_dec_frame(d, buf, len): i64 {
     vp9_read_compressed(s, b);
     if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
     if (vbool_dec_rest_is_zero(b) == 0) { return VP9_ERR_BAD_BOOLS; }
-    vp9_make_factors(load64(d + VP9D_TILE));
-    e = vp9_dec_tiles(d, p + size, buf + len);
+    e = vp9_dec_frame_take(d);
     if (e != DR_OK) { return e; }
+    var t = load64(d + VP9D_TILE);
+    vp9_make_factors(t);
+    e = vp9_dec_tiles(d, p + size, buf + len);
+    if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }
+    var f = load64(d + VP9D_FRAME);
+    if (f != 0) { vp9_loop_picture(s, f, load64(t + VP9TL_GRID)); }
     vp9_refresh_probs(s);
-    vp9_refresh_slots(s);
+    vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
     if (load64(s + VP9S_SEG_MAP) != 0) { store64(d + VP9D_MAP_TURN, 1 - load64(d + VP9D_MAP_TURN)); }
     store64(d + VP9D_ON, 1);

@@ -1,5 +1,5 @@
-# @public — drishti VP9: the coefficients of a block (residual( ) and tokens( ), 6.4.21 to 6.4.26, with the contexts
-# of 9.3.2 and the factors of 8.6.1; 0.11.1).
+# @public — drishti VP9: the coefficients of a transform (tokens( ), 6.4.24 to 6.4.26, with the contexts of 9.3.2 and
+# the factors of 8.6.1; 0.11.1).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/frame.cyr (dr_clip3),
 # src/vpx_bool.cyr, src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile)
@@ -89,9 +89,10 @@ fn vp9_read_extra(b, cat, depth): i64 {
 }
 
 # tokens( ), 6.4.24: the coefficients of a transform into the 32 bits each at coefs, by their positions; those that
-# are 0 are not written. scan: its words (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by
-# its size, whether it is chroma, whether the block is inter; ctx: how many of what is above and on the left have
-# some; f: the factors, dc then ac. How many places the block has a token for, or 0
+# are 0 are not written, and the bits that the places of the others have between them go to VP9TL_MOST. scan: its words
+# (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma, whether
+# the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How many
+# places the block has a token for, or 0
 fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
     var b = load64(t + VP9TL_BOOLS);
     var s = load64(t + VP9TL_STATE);
@@ -102,6 +103,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
     var half = n == 1024;                    # dqDenom
     var factor = load32(f);
     var c = 0;
+    var most = 0;
     var i = ctx;                             # band and context
     while (c < n) {
         var w = load64(scan + (c * 8));
@@ -111,6 +113,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         store32(mores + (i * 4), load32(mores + (i * 4)) + 1);
         if (vbool_dec_bool(b, load8(probs + (i * 4))) == 0) {   # more_coefs
             vp9_count(counts + (i * 16), 3);
+            store64(t + VP9TL_MOST, most);
             return c;
         }
         while (vbool_dec_bool(b, load8(probs + (i * 4) + 1)) == 0) {   # ZERO_TOKEN: no more_coefs behind it
@@ -118,7 +121,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
             store8(cache + (w & 65535), 0);
             factor = load32(f + 4);
             c = c + 1;
-            if (c == n) { return n; }
+            if (c == n) { store64(t + VP9TL_MOST, most); return n; }
             w = load64(scan + (c * 8));
             i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
         }
@@ -148,6 +151,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         v = (v * factor) >> half;
         if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }   # sign_bit
         store32(coefs + ((w & 65535) * 4), v);
+        most = most | (w & 65535);
         #ifdef VBOOL_TRACE
         store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
         v = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
@@ -156,6 +160,7 @@ fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
         factor = load32(f + 4);
         c = c + 1;
     }
+    store64(t + VP9TL_MOST, most);
     return n;
 }
 
@@ -183,71 +188,4 @@ fn vp9_set_nz(p, tx, v, room): i64 {
     elif (tx == 2) { store32(p, w); }
     else { store64(p, w); }
     return 0;
-}
-
-# residual( ), 6.4.21: the coefficients of every transform of the block. How many of them have any (EobTotal)
-fn vp9_read_residual(t): i64 {
-    var s = load64(t + VP9TL_STATE);
-    var m = load64(t + VP9TL_MI);
-    var size = load64(t + VP9TL_SIZE);
-    var wide = vp9_wide8(size) * 2;          # in fours of samples
-    var high = vp9_high8(size) * 2;
-    var inter = load8(m + VP9MI_REF) != 0;
-    var skip = load8(m + VP9MI_SKIP);
-    var coefs = load64(t + VP9TL_COEFS);
-    var f = t + VP9TL_FACTORS + (load8(m + VP9MI_SEGMENT) * 16);
-    var tx = load8(m + VP9MI_TX);
-    var total = 0;
-    var plane = 0;
-    while (plane < 3) {
-        var ssx = 0;
-        var ssy = 0;
-        if (plane > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
-        if (plane == 1) { tx = vp9_uv_tx(size, tx, ssx, ssy); f = f + 8; }
-        var x0 = (load64(t + VP9TL_COL) * 2) >> ssx;
-        var y0 = (load64(t + VP9TL_ROW) * 2) >> ssy;
-        var above = load64(t + VP9TL_ABOVE_NZ + (plane * 8)) + x0;
-        var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
-        var w = wide >> ssx;
-        var h = high >> ssy;
-        if (skip != 0) {
-            dr_fill(above, 0, w);
-            dr_fill(left, 0, h);
-            plane = plane + 1;
-            continue;
-        }
-        var step = 1 << tx;
-        var n = 16 << (tx * 2);
-        var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
-        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame
-        var ys = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
-        if (xs > w) { xs = w; }
-        if (ys > h) { ys = h; }
-        var scan = vp9_scan(tx, 0);
-        var by_mode = (plane == 0) && (inter == 0) && (tx < 3) && (load64(s + VP9S_LOSSLESS) == 0);
-        var y = 0;
-        while (y < ys) {
-            var x = 0;
-            while (x < xs) {
-                if (by_mode != 0) {   # mode2txfm_map (10.2): V, D117, D63 the row scan, H, D153, D207 the col scan
-                    var mode = load8(m + VP9MI_SUB);
-                    if (tx == 0) { mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1)); }
-                    scan = vp9_scan(tx, (0x0211200120 >> (mode * 4)) & 3);
-                }
-                var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
-                var eob = vp9_read_tokens(t, scan, n, at, ctx, f, coefs);
-                var some = eob > 0;
-                vp9_set_nz(above + x, tx, some, xs - x);
-                vp9_set_nz(left + y, tx, some, ys - y);
-                if (some != 0) {
-                    total = total + 1;
-                    dr_fill(coefs, 0, n * 4);
-                }
-                x = x + step;
-            }
-            y = y + step;
-        }
-        plane = plane + 1;
-    }
-    return total;
 }

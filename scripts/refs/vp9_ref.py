@@ -7,7 +7,7 @@
   vp9_ref.py leaves           tests/vp9/leaves.cyr: the contexts of the references (9.3.2) for all that can be above and on the left
   vp9_ref.py drawn SEED FILE  a stream drawn at random, which is a valid one: what the port reads is chosen as it asks for it
   vp9_ref.py read FILE        what every frame of a file says, IVF or WebM, in the lines of scripts/refs/vpx_ref.py's trace: that this
-                              port reads as libvpx does
+                              port reads as libvpx does (with the pictures of intra frames: scripts/refs/vp9_pic_ref.py read)
 
   vp9_ref.py text             build/vpx-spec/vp9-spec.txt, which all of these read: the words of the "VP9 Bitstream & Decoding
                               Process Specification" v0.7 of 2017-02-22, out of its PDF beside it, by PyMuPDF
@@ -177,7 +177,8 @@ ALT_Q, ALT_L, REF_FRAME, SKIP = range(4)
 FEATURE_BITS, FEATURE_SIGNED = (8, 6, 2, 0), (1, 1, 0, 0)
 SINGLE, COMPOUND, SELECT = range(3)
 SWITCHABLE = 4
-KIND = ['default', 'row', 'col', 'default', 'default', 'row', 'col', 'col', 'row', 'default'] + ['default'] * 4   # the scan by mode2txfm_map (6.4.25)
+TXFM = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3] + [0] * 4   # mode2txfm_map (10.2): DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST by the mode
+KIND = [('default', 'row', 'col', 'default')[x] for x in TXFM]   # the scan by it (6.4.25)
 CAT = [[], [159], [165, 145], [173, 148, 140], [176, 155, 140, 135], [180, 157, 141, 134, 130],
        [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]]   # 6.4.26
 
@@ -225,15 +226,17 @@ class Block:
 class Slot:
     """what a frame that can be referred to is (8.10)"""
 
-    def __init__(self, w, h, ssx, ssy, depth):
-        self.w, self.h, self.format = w, h, (ssx, ssy, depth)
+    def __init__(self, w, h, ssx, ssy, depth, said=None):
+        self.w, self.h, self.format, self.said = w, h, (ssx, ssy, depth), said   # said: its picture's line p, where one was made
 
 
 class Stream:
-    """the state from frame to frame, and the reading of one (6.1 to 6.5, 8.3, 8.4, 8.10, 9.3)"""
+    """the state from frame to frame, and the reading of one (6.1 to 6.5, 8.3, 8.4, 8.10, 9.3); pictures: vp9_pic_ref.py's module, which
+    makes the pictures of intra frames, or None"""
 
-    def __init__(self, tables):
-        self.t = tables
+    def __init__(self, tables, pictures=None):
+        self.t, self.pictures, self.picture = tables, pictures, None
+        self.limit = None   # who draws a stream says how large a transform's coefficients may be together, as a part of what fits (8.6.2)
         self.slots = [None] * 8
         self.p, self.saved = None, [None] * 4
         self.w = self.h = self.last_show = self.frame_type = 0
@@ -1047,10 +1050,17 @@ class Stream:
             for y in range(y0, y0 + h, step):
                 for x in range(x0, x0 + w, step):
                     nonzero = 0
-                    if x < xs and y < ys and not m.skip:
+                    inside = x < xs and y < ys
+                    if inside and self.picture and not inter:
+                        self.picture.predict(m, plane, 4 * x, 4 * y, self.left is not None or x > x0, self.up is not None or y > y0, x - x0 + step < w, tx, index)
+                    if inside and not m.skip:
                         a = any(above[i] for i in range(x, x + step) if i < xs)
                         v = any(left[i & 15] for i in range(y, y + step) if i < ys)
                         nonzero = self.tokens(m, plane, tx, index, a + v, inter)
+                        if nonzero and self.picture:
+                            self.picture.reconstruct(plane, 4 * x, 4 * y, tx, self.coefs, self.transform)
+                            if self.limit and self.picture.wide:
+                                raise Refused(self.pictures.WIDE)
                         total += nonzero
                         if nonzero and (x + step > xs or y + step > ys):
                             self.saw.add(('over the edge', x + step > xs and x > x0, y + step > ys and y > y0, plane > 0, tx))
@@ -1073,14 +1083,17 @@ class Stream:
 
     def tokens(self, m, plane, tx, index, ctx, inter):
         b, t = self.b, self.t
+        self.coefs = {}
         if plane or tx == 3 or tx == 0 and (self.lossless or inter):   # 6.4.25
-            kind = 'default'
+            self.transform, kind = 0, 'default'
         else:
-            kind = KIND[m.sub[index] if tx == 0 and m.size < B8 else m.mode]
+            mode = m.sub[index] if tx == 0 and m.size < B8 else m.mode
+            self.transform, kind = TXFM[mode], KIND[mode]
         scan, n = t.scans[tx, kind], 4 << tx
         probs, counts, mores = (self.p['coef'][tx][plane > 0][inter], self.count['token'][tx][plane > 0][inter], self.count['more'][tx][plane > 0][inter])
         cache, check, c = {}, True, 0
         dc, ac = self.factors(m, plane)
+        self.room = int(self.limit * (1 << self.depth + 7)) if self.limit else None
         self.saw.add(('coefficients', tx, kind, plane > 0, inter))
         for c, pos in enumerate(scan):
             band = (t.band8 if tx else t.band4)[c]
@@ -1093,6 +1106,7 @@ class Stream:
                     two = (over, over) if i else (before, before)
                 ctx = 1 + cache[two[0]] + cache[two[1]] >> 1
             p = probs[band][ctx]
+            self.factor = (ac if pos else dc) / (1 + (tx == 3))
             if check:
                 more = b.bool(p[0], 'more_coefs' if c else 'more_coefs0')
                 mores[band][ctx][more] += 1
@@ -1106,6 +1120,7 @@ class Stream:
                 cat, extra, v = t.extra[token]
                 bits = [255] * (self.depth - 8) + CAT[6] if cat == 6 else CAT[cat]
                 for k, q in enumerate(bits):
+                    self.with_bit = v + (1 << len(bits) - 1 - k)
                     v += b.bool(q, 'extra') << len(bits) - 1 - k
                 if b.bool(128, 'sign'):
                     v = -v
@@ -1115,6 +1130,9 @@ class Stream:
                     v = int(v / 2) if abs(v) < 1 << 50 else v
                 self.coef_sum = (self.coef_sum * 1000003 ^ (pos | (v & 0xffffffff) << 16)) & MASK
                 self.coef_n += 1
+                self.coefs[pos] = v
+                if self.limit:
+                    self.room -= abs(v)
         else:
             c = len(scan)
             self.saw.add(('to the end', tx, check))
@@ -1150,6 +1168,7 @@ class Stream:
         self.above_part, self.above_pred = [0] * (wide + 8), [0] * (wide + 8)
         self.grid = [[None] * self.cols for _ in range(self.rows)]
         self.segment_ids = [[0] * self.cols for _ in range(self.rows)]
+        self.picture = self.pictures.Picture(self) if self.pictures and self.intra else None
         n, sums = 1 << self.tile_cols + self.tile_rows, [None]
         for i in range(n):
             said.append(bools(i + 1, i == n - 1))
@@ -1158,6 +1177,8 @@ class Stream:
             self.exit(said[-1])
             sums.append('t %d %d %016x' % (i + 1, self.coef_n, self.coef_sum))
         self.said, self.sums, self.lines = said, sums, lines
+        if self.picture:
+            self.picture.loop()
         self.end()
 
     @staticmethod
@@ -1177,12 +1198,12 @@ class Stream:
         self.prev = self.grid
         for i in range(8):
             if self.refresh >> i & 1:
-                self.slots[i] = Slot(self.w, self.h, self.ssx, self.ssy, self.depth)
+                self.slots[i] = Slot(self.w, self.h, self.ssx, self.ssy, self.depth, self.picture and self.picture.told())
 
     def told(self):
         """the frame's lines, as vpx_ref.py's trace has them but for its number"""
         if self.existing:
-            return ['X %d' % self.shown]
+            return ['X %d' % self.shown] + [x for x in (self.slots[self.shown].said,) if x]
         lines = list(self.lines)
         for i, b in enumerate(self.said):
             x = 7
@@ -1204,6 +1225,8 @@ class Stream:
             s = (s * 1000003 ^ v) & MASK
         lines.append('m %016x %016x' % (x, s))
         lines.append('c' + ''.join(' %016x' % context_sum(p) for p in self.saved))
+        if self.picture:
+            lines.append(self.picture.told())
         return lines
 
     def says(self):
@@ -1365,7 +1388,7 @@ class Drawn:
 
     def __init__(self, seed, tables, large=False):
         self.r = r = random.Random(seed)
-        self.s = Stream(tables)
+        self.s = Stream(tables, None if large else load('vp9_pic_ref'))   # (large pictures are for libvpx to judge)
         self.format = self.any_format()
         self.shape = r.choice(('small',) * 9 + ('tiny',) * 3 + ('wide', 'wide', 'high', 'high', 'wider'))
         self.tokens = r.choice(('few', 'few', 'few', 'drawn', 'drawn', 'none', 'half'))
@@ -1484,6 +1507,11 @@ class Drawn:
         r, s = self.r, self.s
         if name == 'marker':
             return 0
+        if name[:10] == 'more_coefs' or name == 'token0':   # (what fits: no more, or 0, or 1)
+            if s.room < s.factor:
+                return 0
+        if name == 'token' and s.room < 80 * s.factor or name == 'extra' and s.room < s.with_bit * s.factor:
+            return 0
         if name[-1] == '?' and name != 'coefs?':
             return int(r.random() < self.updates)
         if name in ('tx_mode', 'tx_select') and self.values.get('q') is None:
@@ -1514,7 +1542,8 @@ class Drawn:
         r, s = self.r, self.s
         format = self.format
         for left in range(80, 0, -1):
-            before = {k: vp8.copy.deepcopy(v) for k, v in vars(s).items() if k not in ('t', 'b', 'said')}
+            before = {k: vp8.copy.deepcopy(v) for k, v in vars(s).items() if k not in ('t', 'b', 'said', 'pictures', 'picture')}
+            s.limit = r.choice((0.1, 0.5, 1, 1, 2, 4)) if left > 60 else 1   # (all in one place is 1: more may fit, or not)
             self.format = format
             self.plan(first)
             self.found_at = 0
@@ -1623,7 +1652,7 @@ def contexts():
 
 BYTES = 900   # of a stream of the suite, at most
 FROM = 2000   # seeds it is chosen among
-TOO = 432     # and this one: that a candidate lies just right of the tile, and is none, changes a vector in it (few have that)
+TOO = 1225     # and this one: that a candidate lies just right of the tile, and is none, changes a vector in it (few have that)
 
 
 def candidate(seed):
@@ -1816,16 +1845,16 @@ def begins(f):
     return key or not show and bool(b.f(1))
 
 
-def outcomes(data, tables):
+def outcomes(data, tables, pictures=None):
     """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: its lines; or ('passed', None) for
     one that needs a frame before it where none was read (an intra-only one too, by a context that no frame saved), or ('refused', why),
     and then the ones up to the next that needs none are passed"""
-    s, on, n = Stream(tables), False, 0
+    s, on, n = Stream(tables, pictures), False, 0
     for chunk in chunks(data):
         frames = superframe(chunk)
         if frames is None:
             yield 'refused', 'index'
-            s, on, n = Stream(tables), False, n + 1
+            s, on, n = Stream(tables, pictures), False, n + 1
             continue
         for f in frames:
             s.most = MOST
@@ -1837,7 +1866,7 @@ def outcomes(data, tables):
                     on = True
                 except Refused as x:
                     yield ('passed', None) if str(x) == NO_PROBS and not on else ('refused', str(x))
-                    s, on = Stream(tables), False
+                    s, on = Stream(tables, pictures), False
             n += 1
 
 

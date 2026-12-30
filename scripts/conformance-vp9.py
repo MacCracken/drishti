@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -P
 """drishti VP9 conformance gate (0.11.1): VP9 streams drishti did NOT produce. What it reads of them is held, every bool with its
 probability, to what libvpx reads, the reference decoder (scripts/refs/vpx_ref.py builds it in ref/), and to a port of the standard's
-text (scripts/refs/vp9_ref.py). There are no pictures yet: they are 0.11.2's and 0.11.3's.
+text (scripts/refs/vp9_ref.py, vp9_pic_ref.py). So are the pictures of key and intra-only frames (0.11.2), and to the MD5 published for
+each that is shown; those of inter frames are 0.11.3's.
 
 The streams are the 314 that libvpx's own suite decodes, in all four profiles, every one in drishti's scope: tests/vp9/vectors.tsv
 pins each (scripts/vpx-manifest.py made it).
@@ -9,16 +10,17 @@ pins each (scripts/vpx-manifest.py made it).
 WHAT IS HELD TO WHAT: the lines of libvpx's trace (vpx_ref.py, THE TRACE of VP9): for each frame every field of its headers; for each
 bool decoder how many bools it gave, and a sum over them and their probabilities; for each tile a sum over the coefficients that are
 not 0, with their factors; for the frame a sum over the size, modes, references, vectors, filter, transform size, segment and skip
-flag of each 8x8, one over the segment map and one over each of the four saved contexts, which is the adaptation (8.4).
+flag of each 8x8, one over the segment map and one over each of the four saved contexts, which is the adaptation (8.4); and for each
+intra frame, shown or not, and each that shows one again, a sum over the samples of each plane.
 
 SECTIONS:
   tables   the tables of src/vp9_tab.cyr are what vp9_ref.py takes from the standard's text.
-  bools    every stream, by a driver that says what it reads (VBOOL_TRACE): every line is libvpx's. And once more in memory full of
-           garbage: the same.
+  bools    every stream, by a driver that says what it reads (VBOOL_TRACE): every line is libvpx's, and every picture there is, as it is
+           shown, has the MD5 published for it. And once more in memory full of garbage: the same.
   random   2,000 streams, fifty a case, drawn by the port for what the 314 do not have. drishti's lines and libvpx's are the
-           port's. One case more counts what the port saw happen in all of them: no more and no less than when the figure was written.
-  large    the same of 16 streams whose frames are up to 65,536 samples wide or high, two a case; there are 32 and 64 columns of tiles in
-           some, and vectors with candidates in every part of what is behind the first 1,024 blocks of eight, across and down.
+           port's, pictures too. One case more counts what the port saw happen in all of them: no more and no less than when the figure was written.
+  large    the same of 18 streams whose frames are up to 65,536 samples wide or high, two a case, but that their pictures are libvpx's word
+           alone (the port would take minutes); there are 32 and 64 columns of tiles in some, and vectors with candidates in every part of what is behind the first 1,024 blocks of eight, across and down.
   damaged  the 16 streams of tests/vp9/seeds, each 50 times with bits turned and frames cut, lost or exchanged. The port says which
            frames are to be refused: drishti refuses those and no other, and has the port's lines of the rest. libvpx has them too up
            to the first that is refused, and refuses that one as well, but where the port says why it does not (LAXER). The code that
@@ -63,15 +65,16 @@ def load(name, *path):
 lib = load('conflib', 'scripts', 'conflib.py')
 gate8 = load('conformance_vp8', 'scripts', 'conformance-vp8.py')   # what a stream of the list is, and the first line that differs
 ref = load('vp9_ref', 'scripts', 'refs', 'vp9_ref.py')
+pic = load('vp9_pic_ref', 'scripts', 'refs', 'vp9_pic_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp9-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 9}
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
-THINGS = 1459    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+THINGS = 1786    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
 # why a frame is refused that libvpx reads: it hardly looks at what is behind the bools of a decoder, nor at whether the sizes of an index
 # are those of what is before it (docs/sources.md)
@@ -95,7 +98,8 @@ def manifest():
 
 
 def driven(wd, stream, poison=False):
-    """drishti's driver over the IVF file: (its lines, the SUMMARY), or (None, what went wrong)"""
+    """drishti's driver over the IVF file: (its lines, the SUMMARY, { a frame's number: the MD5 of its picture as it is shown }), or
+    (None, what went wrong)"""
     build = os.path.join(wd, 'build')
     shutil.rmtree(build, ignore_errors=True)
     os.makedirs(build)
@@ -107,8 +111,18 @@ def driven(wd, stream, poison=False):
     last = r.stdout.decode('latin-1').strip().splitlines()[-1:]
     if r.returncode or not last or not last[0].startswith('SUMMARY used=%d ' % poison):   # (it says which memory it had)
         return None, 'the driver ended with exit %d: %s' % (r.returncode, last)
+    sums = {}
+    with open(os.path.join(build, 'vp9-out.txt')) as f, open(os.path.join(build, 'vp9-out.yuv'), 'rb') as y:
+        for line in f:
+            n, size = map(int, line.split())
+            b = y.read(size)
+            if len(b) != size:
+                return None, 'a picture is cut short'
+            sums[n] = hashlib.md5(b).hexdigest()
+        if y.read(1):
+            return None, 'more pictures than it lists'
     with open(os.path.join(build, 'vp9-frames.txt')) as f:
-        return (f.read().splitlines(), last[0]), None
+        return (f.read().splitlines(), last[0], sums), None
 
 
 def traced(wd, stream):
@@ -121,6 +135,41 @@ def traced(wd, stream):
         return [], code
     with open(out) as f:
         return f.read().splitlines(), code
+
+
+def by_frame(lines):
+    out = []
+    for x in lines:
+        if x[0] in 'FXE':
+            out.append([])
+        out[-1].append(x)
+    return out
+
+
+def intra_alone(lines):
+    """libvpx's lines without the pictures that drishti does not make yet (0.11.3): of inter frames, and of those that show one again"""
+    out, slots = [], [False] * 8
+    for f in by_frame(lines):
+        there = False
+        if f[0][0] == 'X':
+            there = slots[int(f[0].split()[2])]
+        elif f[0][0] == 'F':
+            h = f[1].split()
+            there = f[0].split()[2] == '1' or h[2] == '1'
+            slots = [there if int(h[9]) >> i & 1 else x for i, x in enumerate(slots)]
+        out += [x for x in f if there or x[0] != 'p']
+    return out
+
+
+def shown_of(data, lines):
+    """the numbers of the frames whose pictures a player gets: of each chunk the last that is shown (Annex B)"""
+    n, out = 0, []
+    shows = [f[0][0] == 'X' or f[0].split()[3] == '1' for f in by_frame(lines)]
+    for chunk in ref.chunks(data):
+        k = len(ref.superframe(chunk))
+        out += [i for i in range(n, n + k) if shows[i]][-1:]
+        n += k
+    return out
 
 
 def tables_case(v, wd):
@@ -143,6 +192,10 @@ def bools_case(v, wd):
     theirs, code = traced(wd, files[0])
     if code or not theirs:
         return 'libvpx does not decode it'
+    theirs = intra_alone(theirs)
+    shown, made = shown_of(data, theirs), {i for i, f in enumerate(by_frame(theirs)) if f[-1][0] == 'p'}
+    if len(shown) != len(files[1]):
+        return '%d pictures are shown, and there are %d MD5s' % (len(shown), len(files[1]))
     for poison in (False, True):
         got, why = driven(wd, stream, poison)
         if got is None:
@@ -150,12 +203,16 @@ def bools_case(v, wd):
         bad = gate8.first_difference(got[0], theirs)
         if bad or not got[1].endswith(' passed 0 error 0'):
             return (bad or got[1]) + (', in used memory' if poison else '')
+        there = [(n, md5) for n, md5 in zip(shown, files[1]) if n in made]
+        wrong = [n for n, md5 in there if got[2].get(n) != md5]
+        if wrong:
+            return 'the picture of frame %s is another than was published%s' % (wrong[:1], ', in used memory' if poison else '')
     n = sum(int(x.split()[3]) for x in theirs if x.startswith('b '))
-    return True, '%d frames, %d bools' % (sum(x[0] in 'FX' for x in theirs), n)
+    return True, '%d frames, %d bools, %d intra pictures, %d of them published' % (sum(x[0] in 'FX' for x in theirs), n, sum(x[0] == 'p' for x in theirs), len(there))
 
 
 def random_case(v, wd):
-    tables, frames, seen, sums = ref.Tables(), 0, set(), set()
+    tables, frames, pictures, seen, sums = ref.Tables(), 0, 0, set(), set()
     for seed in v.seeds:
         stream, wrote, saw = ref.drawn(seed, tables, v.kind == 'large')
         want = [x for f in wrote for x in f]
@@ -164,17 +221,21 @@ def random_case(v, wd):
         got, why = driven(wd, stream)
         if got is None:
             return 'seed %d: %s' % (seed, why)
-        bad = gate8.first_difference(got[0], want)
+        mine = got[0]
+        if v.kind == 'large':   # (the port made no pictures)
+            mine = [x for x in mine if x[0] != 'p']
+        bad = gate8.first_difference(mine, want)
         if bad:
             return 'seed %d: drishti and the port, %s' % (seed, bad)
         theirs, code = traced(wd, os.path.join(wd, 'build', 'vp9-input.ivf'))
-        bad = 'it does not decode' if code else gate8.first_difference(theirs, want)
+        bad = 'it does not decode' if code else gate8.first_difference(got[0], intra_alone(theirs))
         if bad:
-            return 'seed %d: libvpx (as "drishti") and the port, %s' % (seed, bad)
+            return 'seed %d: drishti and libvpx, %s' % (seed, bad)
         frames += len(wrote)
+        pictures += sum(x[0] == 'p' for x in got[0])
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `variety`)
         json.dump([sorted(map(repr, seen)), sorted(sums)], f)
-    return True, '%d frames of %d streams' % (frames, len(v.seeds))
+    return True, '%d frames of %d streams, %d intra pictures' % (frames, len(v.seeds), pictures)
 
 
 def variety(cases):
@@ -196,18 +257,18 @@ def variety(cases):
     return 'random', 'random-all', 'MATCHED' if right else 'REGRESSED', got if right else got + ', not %d and %d' % (len(cases) * SEEDS, THINGS)
 
 
-def by_frame(lines):
-    out = []
-    for x in lines:
-        if x[0] in 'FXE':
-            out.append([])
-        out[-1].append(x)
-    return out
+def undefined(want, *others):
+    """the frames of each of the others with the port's `p -` in place of their picture where the standard has none (vp9_pic_ref.py)"""
+    for f, (what, lines) in enumerate(want):
+        if what == 'read' and lines[-1] == 'p -':
+            for o in others:
+                if f < len(o) and o[f][-1][0] == 'p':
+                    o[f][-1] = 'p -'
 
 
 def damaged_case(v, wd):
     tables, did, laxer, whole = ref.Tables(), dict.fromkeys(('read', 'passed', 'refused'), 0), 0, 0
-    others, strays = [], 0
+    others, strays, pictures, vague = [], 0, 0, 0
     for name in sorted(os.listdir(SEEDS_AT)):
         if name.endswith('.ivf'):
             with open(os.path.join(SEEDS_AT, name), 'rb') as f:
@@ -219,7 +280,7 @@ def damaged_case(v, wd):
         r, k = random.Random('%s %d' % (v.name, k)), k + 1
         stream = ref.damaged(seed, others, r)
         try:
-            want = list(ref.outcomes(stream, tables))
+            want = list(ref.outcomes(stream, tables, pic))
         except ref.TooLarge:   # (a size of thousands: the port would take minutes)
             continue
         drawn += 1
@@ -227,11 +288,14 @@ def damaged_case(v, wd):
         if got is None:
             return 'mutant %d: %s' % (k, why)
         mine = by_frame(got[0])
+        undefined(want, mine)
         said = ['read' if x[0][0] != 'E' else 'passed' if x[0].endswith(' 77') else 'refused' for x in mine]
         if said != [w for w, _ in want]:
             return 'mutant %d: its frames are %s and not %s' % (k, said, [w for w, _ in want])
         for w in said:
             did[w] += 1
+        pictures += sum(x[-1][0] == 'p' for x in mine)
+        vague += sum(x[-1] == 'p -' for x in mine)
         for x, (w, y) in zip(mine, want):
             if w == 'refused' and int(x[0].split()[2]) not in CODES.get(y, (81,)):
                 return 'mutant %d: it has error %s for: %s' % (k, x[0].split()[2], y)
@@ -240,7 +304,8 @@ def damaged_case(v, wd):
             return 'mutant %d: drishti and the port, %s' % (k, bad)
         # libvpx: vpxdec ends with the first frame that it cannot decode
         theirs, code = traced(wd, os.path.join(wd, 'build', 'vp9-input.ivf'))
-        theirs = by_frame(theirs)
+        theirs = by_frame(intra_alone(theirs))
+        undefined(want, theirs)
         first = next((i for i, w in enumerate(said) if w != 'read'), len(said))
         # (it refuses a chunk whose last byte looks like that of an index and is not: B.4 has it be a frame)
         stray = at = 0
@@ -263,8 +328,8 @@ def damaged_case(v, wd):
             return 'mutant %d: libvpx reads frame %d, which is refused: %s' % (k, first, want[first][1])
     if not did['read'] or not did['refused']:
         return 'not every kind of frame was there: %s' % did
-    return True, '%d frames read, %d refused, %d passed over; of %d streams %d have nothing refused, and of %d libvpx is known to refuse less' % (
-        did['read'], did['refused'], did['passed'], HURT, whole, laxer) + (', and %d end where it refuses more' % strays if strays else '')
+    return True, '%d frames read, %d pictures, %d of them not defined, %d refused, %d passed over; of %d streams %d have nothing refused, and of %d libvpx is known to refuse less' % (
+        did['read'], pictures, vague, did['refused'], did['passed'], HURT, whole, laxer) + (', and %d end where it refuses more' % strays if strays else '')
 
 
 RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case}

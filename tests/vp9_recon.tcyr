@@ -1,0 +1,236 @@
+# tests/vp9_recon.tcyr — the functions a VP9 picture is made of, by themselves (0.11.2): the inverse transforms, intra
+# prediction with what stands for samples that are not there, the loop filter, and the levels it is given.
+#
+# WHY BESIDE tests/vp9.tcyr: streams seldom come to the ends of a range. Here the numbers are drawn from those ends:
+# coefficients that just fit, and of 32 bits; samples of 0 to 3 and the four highest of 8, 10 and 12 bits; frames that
+# end anywhere behind a square's first four samples; every level with every sharpness.
+#
+# THE KNOWN ANSWERS are of scripts/refs/vp9_pic_ref.py, a port of the standard's text: a sum over all that comes out,
+# part by part (tests/vp9/pics.cyr). Both sides draw the same numbers in the same order; the number drawn last is held
+# too, so that no part can have ended early.
+include "src/main.cyr"
+include "tests/vp9/pics.cyr"
+
+var X = 0;       # the generator
+var S = 7;       # the sum
+fn below(n): i64 {
+    X = ((X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return (X >> 8) % n;
+}
+fn sample(depth): i64 {
+    var k = below(3);
+    if (k == 0) { return below(4); }
+    if (k == 1) { return (1 << depth) - 1 - below(4); }
+    return below(1 << depth);
+}
+fn coef(depth): i64 {
+    var k = below(4);
+    if (k == 0) { return below(81) - 40; }
+    if (k == 1) {
+        k = below(8);
+        var e = 1 << (depth + 7);
+        if (k == 0) { return 0 - e; }
+        if (k == 1) { return e - 1; }
+        if (k == 2) { return e >> 1; }
+        if (k == 3) { return 0 - (e >> 1); }
+        if (k == 6) { return 0 - (1 << 31); }
+        if (k == 7) { return (1 << 31) - 1; }
+        return 5 - k;
+    }
+    if (k == 2) { return below(4096) - 2048; }
+    return below(65536) - 32768;
+}
+fn fold(v): i64 {
+    S = (S * 1000003) ^ (v & 65535);
+    return 0;
+}
+# n samples of 16 bits at p into the sum
+fn fold_row(p, n): i64 {
+    var i = 0;
+    while (i < n) { fold(load16(p + (i * 2))); i = i + 1; }
+    return 0;
+}
+fn part(i, what): i64 {
+    assert_eq(S, vp_known(i), what);
+    assert_eq(X, vp_known(i + 100), "...to its end");
+    X = i + 2;
+    S = 7;
+    return 0;
+}
+
+fn transforms(): i64 {
+    var c = alloc(4096);
+    var p = alloc(33 * 80);
+    var w = alloc(VP9X_WORK);
+    dr_fill(c, 0, 4096);
+    dr_fill(p, 0, 33 * 80);
+    var left = 0;
+    var i = 0;
+    while (i < 1400) {
+        var depth = 8 + (2 * (i % 3));
+        var k = i % 14;
+        var log = 2;
+        if (k > 4) { log = 3; k = k - 5; if (k > 3) { log = 4; k = k - 4; if (k > 3) { log = 5; k = 0; } } }
+        var n = 1 << log;
+        var wide = 1 << below(log + 1);
+        var high = 1 << below(log + 1);
+        var how = below(4);
+        var many = wide * high;
+        if (how == 0) { many = 1; }
+        if (how == 1) { many = 3; }
+        if (how == 2) { many = 10; }
+        var most = 0;
+        var j = 0;
+        while (j < many) {
+            var at = ((j / wide) * n) + (j % wide);
+            if (how < 3) { at = below(high) * n; at = at + below(wide); }
+            store32(c + (at * 4), coef(depth));
+            most = most | at;
+            j = j + 1;
+        }
+        j = 0;
+        while (j < n) {
+            var v = sample(depth);
+            var x = 0;
+            while (x < n) { store16(p + (j * 80) + (x * 2), v ^ (x & 3)); x = x + 1; }
+            j = j + 1;
+        }
+        vp9_itx_add(p, 80, c, log, most, k, depth, w);
+        j = 0;
+        while (j < n) { fold_row(p + (j * 80), n); left = left | load16(p + (j * 80) + (n * 2)); j = j + 1; }
+        left = left | load16(p + (n * 80));
+        j = 0;
+        while (j < n) { store16(p + (n * 80) + (j * 2), 0); j = j + 1; }
+        j = 0;
+        while (j < 4096) { left = left | load64(c + j); j = j + 8; }
+        dr_fill(p, 0, 33 * 80);
+        i = i + 1;
+    }
+    assert_eq(left, 0, "no coefficient is left behind, and nothing written beside a block");
+    return part(0, "every transform, from one coefficient to all of them");
+}
+fn intra(): i64 {
+    var room = alloc(34 * 200);   # rows of 100 samples; the first above the square, a sample of each on its left
+    var p = room + 200 + 8;
+    var i = 0;
+    while (i < 3000) {
+        var n = 4 << below(4);
+        var depth = 8 + (2 * below(3));
+        var up = below(8) > 0;
+        var left = below(8) > 0;
+        var right = (below(2) != 0) && (n == 4);
+        var cols = 4 + (4 * below((n >> 1) + 1));
+        var rows = 4 + (4 * below((n >> 2) + 1));
+        var near = below(2);
+        var e = sample(depth);
+        var top = (1 << depth) - 1;
+        dr_fill(room, 0xEE, 34 * 200);
+        var k = 0 - 1;
+        while (k < (3 * n)) {
+            var v = 0;
+            if (near != 0) { v = e + below(3); if (v > top) { v = top; } } else { v = sample(depth); }
+            if (k < (2 * n)) { store16(p - 200 + (k * 2), v); } else { store16(p - 2 + ((k - (2 * n)) * 200), v); }
+            k = k + 1;
+        }
+        vp9_intra(p, 200, i % 10, n, up, left, right, cols, rows, depth);
+        k = 0;
+        while (k < n) {
+            fold_row(p + (k * 200), n);
+            if (load16(p + (k * 200) + (n * 2)) != 0xEEEE) { S = 0; }   # (nothing is written beside it)
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return part(1, "every mode in every size, with neighbours that are there, that are not, and that end");
+}
+fn loop(): i64 {
+    var room = alloc(4096);
+    var p = room + 64;
+    var i = 0;
+    while (i < 4000) {
+        var s = 2 * below(3);
+        var size = below(3);
+        var level = 1 + below(63);
+        var sharp = below(8);
+        var n = 4 << below(2);
+        var step = 2;                       # across, or down
+        var along = 64;
+        if ((i & 1) != 0) { step = 64; along = 2; }
+        var k = 0;
+        while (k < n) {
+            var how = below(4);
+            var top = (256 << s) - 1;
+            var e = below(top + 1);
+            var up = below((3 * level) + 8) << s;
+            var spread = 3;
+            if (how == 3) { spread = 9; }
+            var j = 0;
+            while (j < 16) {
+                var v = 0;
+                if (how == 0) { v = sample(8 + s); }
+                else {
+                    v = below(spread) - 1;
+                    v = e + (v << s);
+                    v = v + below(1 << s);
+                    if ((how > 1) && (j > 7)) { v = v + up; }
+                }
+                store16(p + (k * along) + (j * step), dr_clip3(0, top, v));
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        vp9_loop_edge(p + (8 * step), step, along, n, size, level, sharp, 8 + s);
+        k = 0;
+        while (k < n) {
+            var x = 0;
+            while (x < 16) { fold(load16(p + (k * along) + (x * step))); x = x + 1; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return part(2, "the loop filter's four ways, at every level and sharpness");
+}
+fn levels(): i64 {
+    var s = alloc(VP9S_SIZE);
+    var table[64];   # bytes
+    vp9_state_init(s);
+    var i = 0;
+    while (i < 600) {
+        store64(s + VP9S_LEVEL, below(64));
+        store64(s + VP9S_DELTA, below(4) > 0);
+        store64(s + VP9S_SEG, below(4) > 0);
+        store64(s + VP9S_SEG_ABS, below(2));
+        var k = 0;
+        while (k < 4) { store64(s + VP9S_REF_DELTA + (k * 8), below(127) - 63); k = k + 1; }
+        k = 0;
+        while (k < 2) { store64(s + VP9S_MODE_DELTA + (k * 8), below(127) - 63); k = k + 1; }
+        k = 0;
+        while (k < 8) {
+            store8(s + VP9S_SEG_HAS + k, 0);
+            if (below(2) != 0) {
+                store8(s + VP9S_SEG_HAS + k, 2);
+                store16(s + VP9S_SEG_DATA + (k * 8) + (VP9SF_L * 2), below(127) - 63);
+            }
+            k = k + 1;
+        }
+        vp9_loop_levels(s, &table);
+        k = 0;
+        while (k < 64) { fold(load8(&table + k)); k = k + 1; }
+        i = i + 1;
+    }
+    return part(3, "the levels of segments, references and modes");
+}
+
+fn main() {
+    alloc_init();
+    X = 1;
+    test_group("what a picture is made of");
+    transforms();
+    intra();
+    loop();
+    levels();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

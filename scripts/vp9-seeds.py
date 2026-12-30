@@ -58,11 +58,13 @@ def load(name, *path):
 
 ref = load('vp9_ref', 'scripts', 'refs', 'vp9_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
+pic = load('vp9_pic_ref', 'scripts', 'refs', 'vp9_pic_ref.py')
+gate = load('conformance_vp9', 'scripts', 'conformance-vp9.py')
 
 
 def held(name, stream, tables, need):
     """the lines of the stream, once libvpx has them too and it has what it is for"""
-    s = ref.Stream(tables)
+    s = ref.Stream(tables, pic)
     frames = list(ref.read(stream, s))
     if not need(s.saw):
         raise SystemExit('vp9-seeds: %s has not what it is for: %s' % (name, sorted({x[0] for x in s.saw})))
@@ -72,7 +74,7 @@ def held(name, stream, tables, need):
             f.write(stream)
         code = vpx.trace(at, VPX_TRACE=out)
         with open(out) as f:
-            theirs = f.read().splitlines()
+            theirs = gate.intra_alone(f.read().splitlines())
     if code or theirs != [x for f in frames for x in f]:
         raise SystemExit('vp9-seeds: libvpx reads %s otherwise than the port' % name)
     return frames
