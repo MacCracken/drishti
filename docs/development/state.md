@@ -26,7 +26,11 @@ holds.** Inter frames are read and have no picture yet.
 - **Speed.** Not worked on (0.11.4): 3.3 to 3.8 times the cycles of libvpx without SIMD for key frames of 640x360.
 - **For 0.11.3**: the loop filter's rules for inter blocks (which level a mode has, edges without coefficients) are written and
   judged by nobody yet; the faults that wait for it are in the gitignored `build/vpx-tools/unseen-0112.txt`.
-- **Gates at the cut:** @@GATES
+- **Gates at the cut:** make test 103 suites, 137,689 assertions; fuzz 7,523 over seventeen harnesses; `make conformance-vp9`
+  382 / 0 / 0 and `make conformance-vp8` 186 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make conformance-h264` 1263 / 0 / 0
+  (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0, all three whole on a frozen copy from which the final code
+  differs in the version and a comment; 24,000 mutants of VP9's seeds; the changed suites on aarch64 under qemu; every step of
+  CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.1** — cut 2026-12-29. **Every VP9 header, and every bool of the tiles, is read as libvpx reads them**: 314 of 314
 streams, line for line of a trace that has every header field, 313 million bools with their probabilities, every coefficient,

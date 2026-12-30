@@ -106,10 +106,10 @@ what a player calls, are 0.11.3's. What is read of libvpx's 314 streams is held 
 sample by sample; so are 2,018 streams drawn by a port of the standard's text and 800 damaged ones, and they to that port too. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
 others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 
-**Gates at 0.11.1:** `make test` 102 suites, 137,407 assertions; `make fuzz` 7,522 assertions over seventeen harnesses; `make
+**Gates at 0.11.2:** `make test` 103 suites, 137,689 assertions; `make fuzz` 7,523 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
-skipped; `make conformance-vp9` 381 matched / 0 regressed / 0 skipped.
+skipped; `make conformance-vp9` 382 matched / 0 regressed / 0 skipped.
 
 What is not done of the last family: VP9's inter pictures, and both encoders (VP8's has its bool coder and frame tag).
 
