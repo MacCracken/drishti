@@ -2425,8 +2425,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_hdr.cyr` | `vp9_` (`Vp9State`) | a chunk's frames (Annex B), both headers (6.2, 6.3), and what of them lasts from frame to frame (0.11.1) |
 | `src/vp9_mv.cyr` | `vp9_` (`Vp9Mi`, `Vp9Tile`) | what is kept of a block and of the tile that is read; motion vector candidates and vectors (6.5, 6.4.19; 0.11.1) |
 | `src/vp9_mode.cyr` | `vp9_` | what a block says before its coefficients, with the contexts of its neighbours (6.4.5 to 6.4.17, 9.3.2; 0.11.1) |
-| `src/vp9_token.cyr` | `vp9_` | the coefficients (6.4.21 to 6.4.26; 0.11.1), with their factors (8.6.1) as they are read |
-| `src/vp9_dec.cyr` | `vp9_` (`vp9_dec_*`) | a frame read: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1). No pictures yet, and nothing a player calls |
+| `src/vp9_token.cyr` | `vp9_` | the coefficients of a transform (6.4.24 to 6.4.26; 0.11.1), with their factors (8.6.1) as they are read |
+| `src/vp9_itx.cyr` | `vp9_` (`VP9X_*`) | the inverse transforms (8.7; 0.11.2): cosine of 4 to 32, sine of 4 to 16, Walsh-Hadamard, onto the picture |
+| `src/vp9_intra.cyr` | `vp9_` (`VP9I_*`) | intra prediction (8.5.1; 0.11.2): ten modes, and what stands for samples that are not there |
+| `src/vp9_recon.cyr` | `vp9_` | a block, transform by transform: predicted, its coefficients read, its residue added (6.4.21, 8.6.2; 0.11.2) |
+| `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2) |
+| `src/vp9_dec.cyr` | `vp9_` (`vp9_dec_*`) | a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), the pictures of intra frames and which slot holds which (0.11.2). Nothing a player calls yet |
 
 `src/main.cyr` is the include wiring point (no code): it includes these 103 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
@@ -2441,11 +2445,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's text, for what the 62
   do not have, bools and pictures held to the port, libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`, `vp8_pic_ref.py`);
   840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the tables against the RFC's text (`tables`). A minute and a half.
-- `make conformance-vp9` (0.11.1) — VP9's gate, of what is read: each of the 314 streams libvpx's own suite decodes
+- `make conformance-vp9` (0.11.1) — VP9's gate: each of the 314 streams libvpx's own suite decodes
   (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
-  probability held to a traced libvpx, in memory full of garbage too (`bools`); 2,000 streams drawn by a port of the
-  standard's text for what the 314 do not have, held to the port and libvpx (`random`: `scripts/refs/vp9_ref.py`); 800
-  damaged ones, of which the port says what is to be refused, and libvpx with it but where it is known to be laxer
+  probability held to a traced libvpx, and every key and intra-only picture, shown or not (0.11.2), those that are shown to
+  their published MD5 too, in memory full of garbage as well (`bools`); 2,000 streams drawn by a port of the
+  standard's text for what the 314 do not have, held to the port and libvpx (`random`: `scripts/refs/vp9_ref.py`,
+  `vp9_pic_ref.py`); 18 with frames of up to 65,536 samples a side (`large`); 800 damaged ones, of which the port says what is to be refused, and libvpx with it but where it is known to be laxer
   (`damaged`); the tables against the text (`tables`). Under two minutes.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header

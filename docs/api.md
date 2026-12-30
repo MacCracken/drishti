@@ -7,7 +7,7 @@ comment on each one is the full contract, and this page points at it. The six lo
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
 H.265 [decodes](#decoding-h265-srch265_deccyr), and so does [VP8](#decoding-vp8-srcvp8_deccyr); VP8's encoder and VP9 come in
-0.11.x: a VP9 stream is read whole since 0.11.1, but nothing comes out yet, and its functions (`vp9_dec_*`) are not for callers. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+0.11.x: of a VP9 stream only the pictures of key and intra-only frames are made so far (0.11.2), and its functions (`vp9_dec_*`) are not for callers yet. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions
@@ -132,7 +132,7 @@ suby = 0`, 4:4:4 is both 0.
 | `dr_frame_copy(g, f)` | `f`'s visible samples and depths into `g`, a frame you have, which takes no memory (0.10.7): a player makes as many as it holds pictures, once. `DR_ERR_BOUNDS`, and `g` as it was, when its size, planes or subsampling are others: where sizes take turns, keep the frames of each for its return, for a new one is taken for good |
 
 Samples are stored as little-endian `u16`: `load16(dr_frame_plane_ptr(f, p) + ((y * stride) + x) * 2)`. A frame
-side past `DR_FRAME_MAX_DIM` (16384) is `DR_ERR_OVERSIZE`; a border past `DR_FRAME_MAX_BORDER` (256) is `DR_ERR_BOUNDS`.
+side past `DR_FRAME_MAX_DIM` (16384; VP9's decoder takes up to 65,536, by `dr_frame_new_within`) is `DR_ERR_OVERSIZE`; a border past `DR_FRAME_MAX_BORDER` (256) is `DR_ERR_BOUNDS`.
 
 ## What a file is (`src/drishti.cyr`, `src/nal.cyr`)
 

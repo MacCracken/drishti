@@ -2,6 +2,29 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.2] - 2026-12-29
+
+**VP9's key and intra-only pictures are bit-exact**, in all four profiles, 8 to 12 bits and every chroma format: the 475 that
+libvpx's 314 streams have, shown or hidden, are sample for sample libvpx's, and each that is shown has the MD5 published for it.
+Inter frames are read and have no picture yet (0.11.3), and there is still nothing for a player to call.
+
+### Added
+
+- **The pictures of VP9's intra frames**, four new modules: the inverse transforms (`src/vp9_itx.cyr`: cosine of 4 to 32, sine of 4
+  to 16, the lossless one), the ten intra modes with what stands for samples that are not there (`src/vp9_intra.cyr`), the walk
+  through a block's transforms (`src/vp9_recon.cyr`), the loop filter (`src/vp9_loop.cyr`). `vp9_dec_picture` gives a frame's.
+- `make conformance-vp9` holds every such picture to libvpx's, whose trace has a line for it now, and to the published MD5; those of
+  2,000 drawn streams, 3,864 pictures, to a port of the standard's text as well (`scripts/refs/vp9_pic_ref.py`); and those of 800
+  damaged streams, wherever the standard says what the picture is.
+- `tests/vp9_recon.tcyr`: the transforms, the prediction and the filter by themselves, for numbers from the ends of their ranges.
+- `dr_frame_new_within`: a `DrFrame` of up to 65,536 samples a side, for who bounds its size otherwise. `dr_frame_new` and
+  `dr_frame_new_ext` refuse more than 16,384 as before.
+
+### Changed
+
+- The coefficients of the drawn streams fit what the standard has room for, so that each has a picture; the streams of the suites
+  are drawn anew.
+
 ## [0.11.1] - 2026-12-29
 
 **VP9 is read.** Every header field and every bool of the tiles, with its probability, is the one libvpx reads, in each of the

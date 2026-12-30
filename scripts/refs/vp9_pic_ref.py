@@ -548,6 +548,22 @@ def leaf_transforms(d):
                 d.fold(clip3(0, (1 << depth) - 1, (v ^ j & 3) + a))
 
 
+def leaf_lines(d):
+    """a line of a transform alone, all of what comes out: a sample is cut to its range, and hides what is little beside it"""
+    for i in range(7000):
+        lg, kind = TYPES[i % 14]
+        line = Line([d.coef(12) if d.below(4) else 0 for _ in range(1 << lg)], 64)
+        if kind == 4:
+            line.wht(i // 14 % 2 * 2)
+        elif kind & 1:
+            line.adst(lg)
+        else:
+            line.dct(lg)
+        for v in line.T:
+            for shift in (0, 16, 32):
+                d.fold(v >> shift)
+
+
 def leaf_intra(d):
     for i in range(3000):
         mode, size, depth = i % 10, 4 << d.below(4), 8 + 2 * d.below(3)
@@ -567,14 +583,21 @@ def leaf_intra(d):
 
 def leaf_loop(d):
     for _ in range(4000):
-        s, size, level, sharp = 2 * d.below(3), d.below(3), 1 + d.below(63), d.below(8)
+        s, size, level, sharp = 2 * d.below(3), d.below(3), 63 - d.below(63) // (1 + d.below(4)), max(0, d.below(16) - 8)
         for _ in range(4 << d.below(2)):
-            how, top = d.below(4), (256 << s) - 1
+            how, top = d.below(5), (256 << s) - 1
             e, step = d.below(top + 1), d.below(3 * level + 8) << s
             v = []
             for i in range(16):   # p7 to p0, q0 to q7: any, flat, a step between two that are nearly flat, one that is less so
-                x = d.sample(8 + s) if how == 0 else e + (d.below((3, 3, 3, 9)[how]) - 1 << s) + d.below(1 << s) + (step if how > 1 and i > 7 else 0)
+                x = d.sample(8 + s) if how == 0 else e + (d.below((3, 3, 3, 9, 3)[how]) - 1 << s) + d.below(1 << s) + (step if how > 1 and i > 7 else 0)
                 v.append(clip3(0, top, x))
+            if how == 4:   # (away from the edge as fast as the limit has it, so that p1 - q1 is as large as it can be)
+                sign = 1 - 2 * d.below(2)
+                v = [0] * 7 + [e, e + sign * (d.below(66) << s)] + [0] * 7
+                for i in range(1, 8):
+                    far = level - 1 if i == 1 else 0
+                    v[7 - i], v[8 + i] = v[8 - i] - sign * (far + d.below(level + 2 - far) << s), v[7 + i] + sign * (far + d.below(level + 2 - far) << s)
+                v = [clip3(0, top, x) for x in v]
             p, q, _ = filtered(v[7::-1], v[8:], *strength(level, sharp), size, 8 + s)
             for x in p[::-1] + q:
                 d.fold(x)
@@ -594,7 +617,7 @@ def leaf_levels(d):
                     d.fold(v)
 
 
-LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels)
+LEAVES = (leaf_transforms, leaf_intra, leaf_loop, leaf_levels, leaf_lines)
 
 
 def suite():

@@ -1,5 +1,5 @@
-# tests/vp9_corpus.fcyr — CORPUS-GUIDED fuzzing of the VP9 decoder's reading (0.11.1), as tests/vp8_corpus.fcyr does for
-# VP8's (the fence, the guidance and the two runs of a mutant are that harness's).
+# tests/vp9_corpus.fcyr — CORPUS-GUIDED fuzzing of the VP9 decoder (0.11.1; its pictures 0.11.2), as
+# tests/vp8_corpus.fcyr does for VP8's (the fence, the guidance and the two runs of a mutant are that harness's).
 #
 # The seeds are the 16 streams of tests/vp9/seeds/ (scripts/vp9-seeds.py), vpxenc's and a port's: the four profiles,
 # hidden frames in superframes, blocks with two references, segments with their features, columns and rows of tiles,
@@ -15,7 +15,9 @@
 # THE ORACLES:
 #   * it comes back: no crash, no hang (a SIGALRM after 60 s kills the run, x86_64 Linux), every chunk FENCED;
 #   * every error is a documented code, and stays, but for VP9_ERR_NO_KEY_FRAME, which stops nothing;
-#   * the SAME outcome twice, every line of tests/vp9/says.cyr (all bools, coefficients, blocks, maps, probabilities):
+#   * a picture comes with DR_OK alone, of the size and format its frame says, each sample within its depth;
+#   * the SAME outcome twice, every line of tests/vp9/says.cyr (all bools, coefficients, blocks, maps, probabilities,
+#     and the pictures):
 #     once with everything the decoder takes poisoned, once without: what nobody wrote reads different garbage;
 #   * no block it takes is written past its end: a red zone follows each (dr_alloc_set_guard);
 #   * a decoder survives anything: one decoder, vp9_dec_reset between runs and behind each error of a caller that goes
@@ -328,6 +330,33 @@ fn fz_known(e): i64 {
 }
 var Fz_Go = 0;       # 1: the caller goes on behind each error (vp9_dec_reset)
 var Fz_Gone = 0;     # how often it did
+var Fz_Pictures = 0; # how many it had
+# the picture of the frame read last: what its header says, and samples that fit
+fn fz_picture(f): i64 {
+    var s = load64(Fz_Dec + VP9D_STATE);
+    Fz_Pictures = Fz_Pictures + 1;
+    var top = (1 << dr_frame_bit_depth(f)) - 1;
+    if (load64(s + VP9S_EXISTING) == 0) {
+        var same = (dr_frame_width(f) == load64(s + VP9S_W)) && (dr_frame_height(f) == load64(s + VP9S_H));
+        same = same && (dr_frame_subx(f) == load64(s + VP9S_SSX)) && (dr_frame_suby(f) == load64(s + VP9S_SSY));
+        same = same && (dr_frame_bit_depth(f) == load64(s + VP9S_DEPTH));
+        if (same == 0) { return fz_fail("a strange picture", 17); }
+    }
+    var over = 0;
+    var c = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var p = dr_frame_plane_ptr(f, c) + (y * dr_frame_plane_stride(f, c) * 2);
+            var end = p + (dr_frame_plane_width(f, c) * 2);
+            while (p < end) { over = over + (load16(p) > top); p = p + 2; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    if (over > 0) { return fz_fail("a sample past its depth", 23); }
+    return 0;
+}
 # one chunk: DR_OK, or what stopped it. What is said of its frames goes into Fz_Sum
 fn fz_chunk(p, len): i64 {
     var frames[128];   # bytes: 8 pairs of i64
@@ -345,6 +374,8 @@ fn fz_chunk(p, len): i64 {
         e = vp9_dec_read(Fz_Dec, p + at, size);
         say_frame(Fz_Dec, Fz_Frames, e);
         Fz_Sum = say_fold(Fz_Sum, Say_Buf, Say_Len);
+        var f = vp9_dec_picture(Fz_Dec);
+        if (f != 0) { if (e == DR_OK) { fz_picture(f); } else { fz_fail("a picture with an error", 23); } }
         if (e == VP9_ERR_NO_KEY_FRAME) {
             if (vp9_dec_err(Fz_Dec) != DR_OK) { fz_fail("a frame passed over stops it", 28); }
         } elif (e != DR_OK) {
@@ -540,13 +571,15 @@ fn test_corpus_fuzz() {
     syscall(37, 0);
     print("corpus fuzz: ", 13); print_num(it); print(" mutants, ", 10); print_num(all_ok);
     print(" to the end, ", 13); print_num(shown);
-    print(" frames, ", 9); print_num(Fz_NSigs); print(" outcomes, ", 11); print_num(Fz_Gone); print(" resets\n", 8);
+    print(" frames, ", 9); print_num(Fz_NSigs); print(" outcomes, ", 11); print_num(Fz_Gone); print(" resets, ", 9);
+    print_num(Fz_Pictures); print(" pictures\n", 10);
     assert_eq(differ, 0, "each mutant twice has one outcome");
     assert_eq(reseed_bad, 0, "the seeds in between are read as before");
     assert_eq(overrun, 0, "no block is written past its end");
     assert_eq(Fz_Bad, 0, "every oracle holds");
     assert_gt(Fz_NSigs, 50, "the mutants end in many ways");
     assert_gt(shown, Fz_Iters, "and frames are read");
+    assert_gt(Fz_Pictures, Fz_Iters, "and pictures made");
     # 114 bytes for each 8x8 (src/vp9_dec.cyr), of a frame of the most samples a row of 8x8 more each way; doubled once
     assert(load64(Fz_Dec + VP9D_BLOCKS_ROOM) <= (2 * 114 * ((Fz_LIMIT / 64) + 65536)), "what it keeps is bounded");
     return 0;

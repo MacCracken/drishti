@@ -11,7 +11,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
 | **H.264/AVC** | decode + encode | openh264 | 18 × `src/h264_*.cyr` — **Closed at 0.9.7, audited and optimized at 0.9.8. Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1263 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 59 x264 / openh264 encodes where two decoders agree; 600 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 205 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
 | **H.265/HEVC** | decode only | libde265 | 17 × `src/h265_*.cyr` — **Closed and audited at 0.10.7. Main and Main 10 decode**: all 147 conformance streams of version 1 come out to their published MD5, and the reference decoder reads every bin and vector of their 51,189 slice segments and makes every picture, as constructed, deblocked and offset, the same (`make conformance-h265`). Hardened, and as fast as libde265 is without SIMD |
-| **VP8/VP9** | decode + encode | libvpx | 8 × `src/vp8*.cyr`, `src/vpx_bool.cyr`, 8 × `src/vp9*.cyr` — **VP8 decodes since 0.11.0**: all of RFC 6386, each of the 62 streams libvpx is tested with to the MD5 published for every picture, and every bool the one libvpx reads (`make conformance-vp8`). **VP9 is read since 0.11.1**, every header and every bool of its 314 streams as libvpx reads them (`make conformance-vp9`); its pictures, and both encoders, are to come in 0.11.x |
+| **VP8/VP9** | decode + encode | libvpx | 8 × `src/vp8*.cyr`, `src/vpx_bool.cyr`, 12 × `src/vp9*.cyr` — **VP8 decodes since 0.11.0**: all of RFC 6386, each of the 62 streams libvpx is tested with to the MD5 published for every picture, and every bool the one libvpx reads (`make conformance-vp8`). **VP9 is read since 0.11.1**, every header and every bool of its 314 streams as libvpx reads them (`make conformance-vp9`), and **its key and intra-only pictures decode since 0.11.2**, bit-exact in all four profiles; its inter pictures, and both encoders, are to come in 0.11.x |
 
 The API a consumer calls, AV1 and H.264, decode and encode, and the decoders of H.265 and VP8: [`docs/api.md`](docs/api.md). How fast it is:
 [`docs/benchmarks.md`](docs/benchmarks.md). Per-module surface:
@@ -99,11 +99,11 @@ streams, 2,012 drawn by a port of the RFC's text and 840 damaged ones are held t
 decoder; where those differ, or the RFC leaves something open, [`docs/sources.md`](docs/sources.md) says what is done
 and why. A frame cut short is an error, not a guess. Its speed has not been worked on yet (0.11.4).
 
-**VP9, read.** All of its syntax in the four profiles, 8 to 12 bits, every chroma format: superframes, both headers, the
+**VP9, its key and intra-only pictures.** All of its syntax in the four profiles, 8 to 12 bits, every chroma format: superframes, both headers, the
 probabilities with their adaptation, partitions, segments, modes, references, vectors with their candidates, coefficients.
-There is no picture yet, and nothing for a player to call: those are 0.11.2's and 0.11.3's. What is read of libvpx's 314
-streams, of 2,016 drawn by a port of the standard's text and of 800 damaged ones is held to libvpx and to that port,
-bool by bool. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
+Of frames that refer to no other the picture too: every transform, the ten intra modes, the loop filter. Inter pictures, and
+what a player calls, are 0.11.3's. What is read of libvpx's 314 streams, of 2,018 drawn by a port of the standard's text and of
+800 damaged ones is held to libvpx and to that port, bool by bool, and each of those pictures sample by sample. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
 others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 
 **Gates at 0.11.1:** `make test` 102 suites, 137,407 assertions; `make fuzz` 7,522 assertions over seventeen harnesses; `make
@@ -111,13 +111,13 @@ conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conform
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 186 matched / 0 regressed / 0
 skipped; `make conformance-vp9` 381 matched / 0 regressed / 0 skipped.
 
-What is not done of the last family: VP9's pictures, and both encoders (VP8's has its bool coder and frame tag).
+What is not done of the last family: VP9's inter pictures, and both encoders (VP8's has its bool coder and frame tag).
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read), a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures), a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
@@ -168,7 +168,7 @@ via a `[deps.drishti]` entry pointing at a git tag.
   (`tests/av1_hdrw.fcyr`), both encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`) and the header parsers of
   H.264, H.265 and VP8/VP9 (`tests/h264_headers.fcyr`, `tests/h265.fcyr`, `tests/vpx_bool.fcyr`, `tests/vp8_tag.fcyr`, `tests/vp9_hdr.fcyr`), and H.265's slice data and
   decoder (`tests/h265_data.fcyr`, `tests/h265_dec.fcyr`, and mutated real streams in `tests/h265_corpus.fcyr`), and
-  VP8's decoder (mutated real streams in `tests/vp8_corpus.fcyr`), and the reading of VP9 (`tests/vp9_corpus.fcyr`).
+  VP8's decoder (mutated real streams in `tests/vp8_corpus.fcyr`), and VP9's (`tests/vp9_corpus.fcyr`).
   Fault-injected since 0.8.5: any allocation can be made to fail, and the call must stop with `DR_ERR_OOM` (`scripts/oom-sweep.sh`, `dr_alloc_sweep`). Memory-bounded:
   a streaming decoder or encoder serves each frame from an arena and a frame pool, so a long stream settles at a
   fixed footprint ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md),

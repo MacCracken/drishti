@@ -438,15 +438,23 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
     frames before the bad one;
   - bytes that are not zero behind a frame that is shown again are refused (6.1's `padding_bit`); libvpx takes them for
     another frame, ffmpeg does not look;
+  - Read for 0.11.2: 8.5.1 (intra prediction), 8.6.2, 8.7 (the transforms), 8.8 (the loop filter). Nothing had to be read
+    otherwise than it says: a port of these clauses as they stand makes libvpx's picture of each intra frame it was tried
+    on, the first of 243 of the 314 streams and 3,864 drawn ones. What it leaves open is a value that a transform has no
+    room for (8 + BitDepth bits), which it says no stream shall have: libvpx's C code keeps 32 bits, its SIMD and ffmpeg
+    16, and drishti all of it, so each makes another picture of such a stream, and there is none to hold drishti to;
   - a reference shall have the frame's profile and colour space (7.2) as well as its bit depth and subsampling. The last two
     alone are asked for, as in libvpx: the others change nothing of what is read or predicted;
   - `feature_sign` 1 with absolute values "shall" not be (7.2.10) and is taken as it is, as in libvpx: the index is cut to
     0..255. Nor is it looked at whether the bits that fill the header's last byte are zero (6.1.1).
 - **libvpx**, of VP9: built and traced as for VP8 (`scripts/refs/vpx_ref.py`, THE TRACE of VP9): every field of the headers,
-  every bool with its probability, the coefficients, what is said of each 8x8, the segment map, the saved contexts. All of
-  it is drishti's for the 314 streams (`tests/vp9/vectors.tsv`) and 2,000 drawn ones. Read beside its results:
+  every bool with its probability, the coefficients, what is said of each 8x8, the segment map, the saved contexts, and
+  each picture (0.11.2). All of it is drishti's for the 314 streams (`tests/vp9/vectors.tsv`) and 2,000 drawn ones, the
+  pictures those of intra frames so far. Read beside its results:
   `vp9/decoder/vp9_decodeframe.c`, `vp9_decodemv.c`, `vp9_detokenize.c`, `vp9_decoder.c` (what lasts from frame to frame; the
-  superframe index), `vp9/vp9_dx_iface.c` (what of a chunk becomes a frame), `vpx_dsp/bitreader.h`
+  superframe index), `vp9/common/vp9_reconintra.c` (which samples above on the right count: the standard's rule, a transform
+  of 4x4 alone), `vp9_loopfilter.c` (its masks for 4:2:0, 4:4:4 and the others come to the standard's one description),
+  `vpx_dsp/inv_txfm.h` (WRAPLOW: what becomes of a value with no room), `vp9/vp9_dx_iface.c` (what of a chunk becomes a frame), `vpx_dsp/bitreader.h`
   (`vpx_reader_has_error`: the end of the buffer), `vp9/encoder/vp9_encoder.c` (`vp9_level_defs`). Behind an error it keeps
   the saved contexts and goes on at any intra-only frame, by probabilities that what was lost may have changed; drishti
   goes on at one that begins its context anew, and passes over the others.

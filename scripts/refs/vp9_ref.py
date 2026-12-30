@@ -1650,9 +1650,12 @@ def contexts():
     return '\n'.join(out + ['    return 0;', '}'])
 
 
-BYTES = 900   # of a stream of the suite, at most
-FROM = 2000   # seeds it is chosen among
-TOO = 1225     # and this one: that a candidate lies just right of the tile, and is none, changes a vector in it (few have that)
+BYTES = 1000   # of a stream of the suite, at most
+FROM = 2000    # seeds it is chosen among
+# and these, for what few have: that a candidate lies just right of the tile, and is none, changes a vector in it; that what of a
+# block's lower transforms lies below the frame has no coefficients changes the context of a later one; that chroma has no edge of
+# transforms where the frame ends in the middle of its eight samples; and that its widest filter gives way there
+TOO = (1225, 506, 562, 18)
 
 
 def candidate(seed):
@@ -1681,8 +1684,8 @@ def suite():
     with multiprocessing.get_context('fork').Pool(max(1, (os.cpu_count() or 2) * 3 // 4)) as pool:
         got = [c for c in pool.imap(candidate, range(FROM), 20) if c[1] <= BYTES]
         want = {x for c in got for x in c[2]}
-        things, chosen = len(want), [TOO]
-        for c in [c for c in got if c[0] == TOO]:
+        things, chosen = len(want), list(TOO)
+        for c in [c for c in got if c[0] in TOO]:
             got.remove(c)
             want -= c[2]
         while want:
