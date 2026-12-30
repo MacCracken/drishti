@@ -31,8 +31,8 @@ with the code and prove nothing. Everything here is an attack on that.
 5. **Adversarial review** (a `Workflow` with refute-by-default verifiers).
 6. **Gate**: `make dist` first (`make build` compiles and runs the bundle), then `make test-all` (version-check,
    dist-check, dup-check, tools-test, build, programs, test, fuzz) and `make lint fmt-check vet`; and, for what touches a decoder
-   or an encoder, `make conformance`, `make conformance-h264`, `make conformance-h265` or `make conformance-vp8`, whose judges are other
-   people's decoders. Report per-gate exit codes, never collapse to "green" while any is red.
+   or an encoder, `make conformance`, `make conformance-h264`, `make conformance-h265`, `make conformance-vp8` or
+   `make conformance-vp9`, whose judges are other people's decoders. Report per-gate exit codes, never collapse to "green" while any is red.
 
 ```sh
 python3 scripts/refs/nbctx_ref.py        # regenerate a port's known answers

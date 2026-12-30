@@ -2289,7 +2289,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (96 `[lib]` modules, in `[lib]` dependency order)
+## Source (103 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2388,9 +2388,16 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8_recon.cyr` | `vp8_` | the transforms (14), intra prediction (12), inter prediction by six taps or two (18; 0.11.0), four samples at a time |
 | `src/vp8_loop.cyr` | `vp8_` | the loop filter (15; 0.11.0), simple and normal, over a whole picture |
 | `src/vp8_dec.cyr` | `vp8_` (`vp8_decoder_*`) | the streaming decoder (0.11.0): a frame's bytes in, its picture out; golden and altref pictures, memory bounded by a frame pool |
-| `src/vp9.cyr` | `vp9_` | uncompressed header parse |
+| `src/vp9.cyr` | `vp9_` | the front of the uncompressed header (6.2 to 6.2.4): what a frame says of the stream without the one before it |
+| `src/vp9_tab.cyr` | `vp9_` (`VP9T_*`) | the standard's tables (0.11.1), written by `scripts/refs/vp9_ref.py` out of its text; the scans with each place's neighbours and band |
+| `src/vp9_prob.cyr` | `vp9_` (`VP9P_*`, `VP9C_*`) | the probabilities of a frame, how often each value was read, and the adaptation of the one by the other (8.3, 8.4; 0.11.1) |
+| `src/vp9_hdr.cyr` | `vp9_` (`Vp9State`) | a chunk's frames (Annex B), both headers (6.2, 6.3), and what of them lasts from frame to frame (0.11.1) |
+| `src/vp9_mv.cyr` | `vp9_` (`Vp9Mi`, `Vp9Tile`) | what is kept of a block and of the tile that is read; motion vector candidates and vectors (6.5, 6.4.19; 0.11.1) |
+| `src/vp9_mode.cyr` | `vp9_` | what a block says before its coefficients, with the contexts of its neighbours (6.4.5 to 6.4.17, 9.3.2; 0.11.1) |
+| `src/vp9_token.cyr` | `vp9_` | the coefficients (6.4.21 to 6.4.26; 0.11.1), with their factors (8.6.1) as they are read |
+| `src/vp9_dec.cyr` | `vp9_` (`vp9_dec_*`) | a frame read: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1). No pictures yet, and nothing a player calls |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 96 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 103 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2403,6 +2410,12 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's text, for what the 62
   do not have, bools and pictures held to the port, libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`, `vp8_pic_ref.py`);
   840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the tables against the RFC's text (`tables`). A minute and a half.
+- `make conformance-vp9` (0.11.1) — VP9's gate, of what is read: each of the 314 streams libvpx's own suite decodes
+  (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
+  probability held to a traced libvpx, in memory full of garbage too (`bools`); 2,000 streams drawn by a port of the
+  standard's text for what the 314 do not have, held to the port and libvpx (`random`: `scripts/refs/vp9_ref.py`); 800
+  damaged ones, of which the port says what is to be refused, and libvpx with it but where it is known to be laxer
+  (`damaged`); the tables against the text (`tables`). Under two minutes.
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark

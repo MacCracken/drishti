@@ -1,6 +1,6 @@
 # tests/vp9_hdr.tcyr — VP9's uncompressed header (VP9 6.2 to 6.2.4, 7.2): key frames, the show_existing_frame short cut,
 # the render size, and what is refused: a bad marker or sync code, reserved bits, RGB in profile 0, 4:2:0 in profiles 1
-# and 3, more than 16384 samples a side, truncation. The vectors are built by hand from the text, every field said.
+# and 3, truncation; and the largest sizes. The vectors are built by hand from the text, every field said.
 include "src/main.cyr"
 
 # Zero-fill n bytes at b (alloc() does not guarantee zeroed memory).
@@ -177,15 +177,6 @@ fn fx_vp9_bw_key(profile, cs, ssx, ssy, wm1, hm1, out_len): i64 {
     return dr_bw_buf(bw);
 }
 
-# 1 when a DrFrame of w x h (3 planes, 4:2:0, 8-bit, no border) can be
-# allocated, 0 when dr_frame_new refuses it as DR_ERR_OVERSIZE.
-fn fx_vpx_frame_fits(w, h): i64 {
-    var e = 0;
-    if (dr_frame_new(w, h, 3, 1, 1, 8, 0, &e) != 0) { return 1; }
-    assert_eq(e, DR_ERR_OVERSIZE, "the only refusal is the dimension cap");
-    return 0;
-}
-
 fn test_vp9_bw_crosscheck() {
     var hl = 0;
     var hand = fx_vp9_key(&hl);
@@ -243,36 +234,20 @@ fn test_vp9_subsampling_profiles() {
     return 0;
 }
 
-fn test_vp9_dimension_cap() {
-    # frame_size() codes 16-bit minus_1 fields (up to 65536 per side).
-    # drishti's frame cap is DR_FRAME_MAX_DIM = 16384 per side; the
-    # parser refuses above it with DR_ERR_OVERSIZE, so a header parses
-    # iff dr_frame_new can hold its frame. Each axis at the last valid
-    # (16384) and first invalid (16385) size, the other axis at 16.
+fn test_vp9_sizes() {
+    # frame_size() codes 16-bit minus_1 fields: 1 to 65536 a side (6.2.3), and the header says what it says. How large a
+    # frame is decoded is the decoder's to limit (tests/vp9_dec.tcyr).
     var e = 0;
     var l = 0;
-    var b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16383, 15, &l);
+    var b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 0, &l);
     var h = vp9_parse_uncompressed_header(b, l, &e);
-    assert(h != 0, "16384 wide parses");
-    assert_eq(vp9_hdr_width(h), 16384, "width 16384");
-    assert_eq(fx_vpx_frame_fits(16384, 16), 1, "...and a DrFrame holds it");
-    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 16384, 15, &l);
-    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 wide refused");
-    assert_eq(e, DR_ERR_OVERSIZE, "16385 wide -> oversize");
-    assert_eq(fx_vpx_frame_fits(16385, 16), 0, "...as dr_frame_new refuses it");
-    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16383, &l);
+    assert(h != 0, "65536 wide parses");
+    assert_eq((vp9_hdr_width(h) * 100000) + vp9_hdr_height(h), 6553600001, "65536 x 1");
+    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 256, 65535, &l);
     h = vp9_parse_uncompressed_header(b, l, &e);
-    assert(h != 0, "16384 tall parses");
-    assert_eq(vp9_hdr_height(h), 16384, "height 16384");
-    assert_eq(fx_vpx_frame_fits(16, 16384), 1, "...and a DrFrame holds it");
-    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 15, 16384, &l);
-    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "16385 tall refused");
-    assert_eq(e, DR_ERR_OVERSIZE, "16385 tall -> oversize");
-    assert_eq(fx_vpx_frame_fits(16, 16385), 0, "...as dr_frame_new refuses it");
-    b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
-    assert_eq(vp9_parse_uncompressed_header(b, l, &e), 0, "65536 x 65536 refused");
-    assert_eq(e, DR_ERR_OVERSIZE, "the 16-bit maximum -> oversize");
-    # A truncation inside frame_size stays a truncation, not oversize.
+    assert(h != 0, "65536 tall parses");
+    assert_eq((vp9_hdr_width(h) * 100000) + vp9_hdr_height(h), 25765536, "257 x 65536");
+    # A truncation inside frame_size is one.
     b = fx_vp9_bw_key(0, VP9_CS_BT_601, 1, 1, 65535, 65535, &l);
     assert_eq(vp9_parse_uncompressed_header(b, 6, &e), 0, "cut inside frame_size");
     assert_eq(e, DR_ERR_TRUNCATED, "cut inside frame_size -> truncated");
@@ -305,7 +280,7 @@ fn main() {
     test_vp9_faults();
     test_vp9_bw_crosscheck();
     test_vp9_subsampling_profiles();
-    test_vp9_dimension_cap();
+    test_vp9_sizes();
     test_group("out of memory, and the codes");
     test_vp9_hdr_oom();
     return assert_summary();

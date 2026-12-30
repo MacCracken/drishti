@@ -72575,6 +72575,18 @@ fn vbool_dec_pos(d): i64 {
     return pos;
 }
 
+# Whether nothing but zeros is left behind the last bool: the padding of VP9 9.2.3 (exit_bool), which is every bit
+# that the algorithm has not shifted in. 0 for a decoder that has faulted. (0.11.1)
+fn vbool_dec_rest_is_zero(d): i64 {
+    if (load64(d + VBOOL_ERR) != DR_OK) { return 0; }
+    if ((load64(d + VBOOL_VALUE) & ((1 << load64(d + VBOOL_AHEAD)) - 1)) != 0) { return 0; }
+    var p = load64(d + VBOOL_BUF) + load64(d + VBOOL_POS);
+    var end = load64(d + VBOOL_BUF) + load64(d + VBOOL_LEN);
+    while ((end - p) >= 8) { if (load64(p) != 0) { return 0; } p = p + 8; }
+    while (p < end) { if (load8(p) != 0) { return 0; } p = p + 1; }
+    return 1;
+}
+
 # Decode one bool with the given 8-bit probability-of-zero (0..255).
 # RFC 6386 7.3 bool_decode():
 #   split = 1 + (((range - 1) * prob) >> 8)
@@ -75188,10 +75200,9 @@ fn vp8_decoder_decode(d, buf, len, out_err): i64 {
 # size) -> Vp9FrameHdr record.
 #
 # FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
-# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes), src/bits.cyr
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) and src/bits.cyr
 # (DrBr MSB-first bitreader — VP9's f(n) fields are big-endian
-# MSB-first bit packs, unlike VP8's little-endian tag) and src/frame.cyr
-# (DR_FRAME_MAX_DIM, the dimension cap).
+# MSB-first bit packs, unlike VP8's little-endian tag).
 #
 # Derived from the "VP9 Bitstream & Decoding Process Specification"
 # v0.7 (Grange / de Rivaz / Hunt, Google) — section numbers cited:
@@ -75213,11 +75224,9 @@ fn vp8_decoder_decode(d, buf, len, out_err): i64 {
 #          1/3 is rejected (libvpx "4:2:0 color not supported in
 #          profile 1 or 3"; ffmpeg "YUV 4:2:0 not supported in profile")
 #   6.2.3  frame_size(): frame_width_minus_1 f(16), frame_height_minus_1
-#          f(16). Up to 65536 per side; drishti refuses a side above
-#          DR_FRAME_MAX_DIM (16384, src/frame.cyr) with DR_ERR_OVERSIZE,
-#          so a header parses only if a DrFrame can hold its frame.
-#          libvpx's level table (vp9_level_defs) allows 16832 at levels
-#          6-6.2: drishti refuses sides 16385-16832 by design.
+#          f(16): 1 to 65536 a side. The header says what it says; how
+#          large a frame is decoded is the decoder's to limit (0.11.1:
+#          until then a side above 16384 was refused here).
 #   6.2.4  render_size(): render_and_frame_size_different f(1), then
 #          render_width/height_minus_1 f(16) each; otherwise the render
 #          size defaults to the frame size
@@ -75226,15 +75235,13 @@ fn vp8_decoder_decode(d, buf, len, out_err): i64 {
 # Cross-checked against libvpx vp9/decoder/vp9_decodeframe.c
 # (read_uncompressed_header / read_bitdepth_colorspace_sampling) and
 # ffmpeg libavcodec/vp9.c (decode_frame_header) — field order, the
-# profile bit split (low bit first), and the rejection set agree, with
-# one deliberate addition: the DR_FRAME_MAX_DIM cap above (6.2.3).
+# profile bit split (low bit first), and the rejection set agree.
 #
-# Parsing STOPS after render_size() on the keyframe path — the rest of
-# uncompressed_header() (refresh flags, loop-filter/quant/segmentation/
-# tile syntax, header_size_in_bytes) is the 0.11.x VP9-keyframe-decode
-# milestone. bits_consumed tells the caller exactly where this parse
-# stopped. Inter-frame headers (frame_type == 1) stop right after
-# error_resilient_mode for the same reason.
+# Parsing STOPS after render_size() on the keyframe path, and right after
+# error_resilient_mode for another frame: that is what a frame says of the
+# stream without what came before it. What follows needs the decoder's state
+# (src/vp9_hdr.cyr, which reads its front by the same functions).
+# bits_consumed tells the caller exactly where this parse stopped.
 #
 # Vp9FrameHdr record layout (128 bytes, heap):
 #   +0:   profile        — 0..3 ((high << 1) + low, 6.2)
@@ -75257,7 +75264,8 @@ fn vp8_decoder_decode(d, buf, len, out_err): i64 {
 #   +120: bits_consumed  — header bits parsed (where this parse stopped)
 
 # Family error band (VP8/VP9 = 70-89, see src/drishti.cyr) — VP8 uses
-# 70..74 (src/vp8.cyr), VP9 mints from 75. Generic faults reuse core
+# 70..74 (src/vp8.cyr), VP9 mints from 75, here and in src/vp9_hdr.cyr.
+# Generic faults reuse core
 # codes (truncation, reserved bits, OOM, ...).
 enum Vp9Err {
     VP9_ERR_BAD_MARKER = 75;   # frame_marker != 2 (6.2)
@@ -75293,16 +75301,96 @@ enum Vp9SyncCode {
 # Parse
 # ================================================================
 
-# Internal: allocate a zeroed Vp9FrameHdr. Returns record or 0 on OOM.
-fn vp9_hdr_alloc(): i64 {
-    var h = dr_alloc(128);
-    if (h == 0) { return 0; }
-    var i = 0;
-    while (i < 128) {
-        store64(h + i, 0);
-        i = i + 8;
+# frame_sync_code( ), 6.2.1. What went wrong, or DR_OK
+fn vp9_read_sync(br): i64 {
+    var code = dr_br_read_bits(br, 24);
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (code != ((VP9_SYNC_0 << 16) | (VP9_SYNC_1 << 8) | VP9_SYNC_2)) { return VP9_ERR_BAD_SYNC; }
+    return DR_OK;
+}
+# color_config( ), 6.2.2, of the profile that stands in h
+fn vp9_read_color(h, br): i64 {
+    var odd = load64(h) & 1;
+    var depth = 8;                         # profiles 0/1 are 8-bit
+    if (load64(h) >= 2) { depth = 10 + (2 * dr_br_read_bit(br)); }
+    var space = dr_br_read_bits(br, 3);
+    var range = 1;                         # 6.2.2: CS_RGB implies full range
+    var ssx = 1;                           # profiles 0/2: implied 4:2:0
+    var ssy = 1;
+    if (space != VP9_CS_RGB) {
+        range = dr_br_read_bit(br);
+        if (odd != 0) { ssx = dr_br_read_bit(br); ssy = dr_br_read_bit(br); }
+    } else {
+        # 6.2.2 has no RGB path for profiles 0/2 (4:2:0-only profiles): a conformance violation.
+        if ((odd == 0) && (dr_br_err(br) == DR_OK)) { return DR_ERR_BAD_HEADER; }
+        ssx = 0;                           # implied 4:4:4
+        ssy = 0;
     }
-    return h;
+    var reserved = 0;
+    if (odd != 0) { reserved = dr_br_read_bit(br); }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (reserved != 0) { return DR_ERR_FORBIDDEN_BIT; }   # 6.2.2 reserved_zero
+    # 7.2.2: profile_low_bit == 1 forbids 4:2:0 (that is profile 0/2's format); libvpx refuses it too.
+    if ((odd != 0) && (ssx == 1) && (ssy == 1)) { return DR_ERR_BAD_HEADER; }
+    store64(h + 48, depth);
+    store64(h + 56, space);
+    store64(h + 64, range);
+    store64(h + 72, ssx);
+    store64(h + 80, ssy);
+    return DR_OK;
+}
+# frame_size( ), 6.2.3: two fields of 16 bits, each one less than it means
+fn vp9_read_size(h, br): i64 {
+    store64(h + 88, dr_br_read_bits(br, 16) + 1);
+    store64(h + 96, dr_br_read_bits(br, 16) + 1);
+    return dr_br_err(br);
+}
+# render_size( ), 6.2.4: the frame's size when it does not say another. A hint for who shows the picture, with no effect
+# on decoding (7.2.4)
+fn vp9_read_render(h, br): i64 {
+    store64(h + 104, load64(h + 88));
+    store64(h + 112, load64(h + 96));
+    if (dr_br_read_bit(br) != 0) {
+        store64(h + 104, dr_br_read_bits(br, 16) + 1);
+        store64(h + 112, dr_br_read_bits(br, 16) + 1);
+    }
+    return dr_br_err(br);
+}
+# uncompressed_header( ) (6.2) up to where a key frame's render_size( ) ends, or behind error_resilient_mode for
+# another frame, or behind frame_to_show_map_idx; into h. A frame that is no key frame leaves what h has of the format
+# and the size.
+fn vp9_read_front(h, br): i64 {
+    # 6.2: frame_marker f(2) — "shall be equal to 2".
+    var marker = dr_br_read_bits(br, 2);
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (marker != 2) { return VP9_ERR_BAD_MARKER; }
+    # 6.2: profile_low_bit f(1), profile_high_bit f(1); Profile = (high << 1) + low. Profile 3 carries reserved_zero
+    # f(1).
+    var profile = dr_br_read_bit(br);
+    profile = profile + (dr_br_read_bit(br) << 1);
+    var reserved = 0;
+    if (profile == 3) { reserved = dr_br_read_bit(br); }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (reserved != 0) { return DR_ERR_FORBIDDEN_BIT; }
+    store64(h, profile);
+    # 6.2: show_existing_frame f(1) — a 1 short-circuits the header to frame_to_show_map_idx f(3) and nothing else.
+    store64(h + 8, dr_br_read_bit(br));
+    store64(h + 16, 0);
+    if (load64(h + 8) != 0) {
+        store64(h + 16, dr_br_read_bits(br, 3));
+        return dr_br_err(br);
+    }
+    # 6.2: frame_type f(1), show_frame f(1), error_resilient_mode f(1).
+    store64(h + 24, dr_br_read_bit(br));
+    store64(h + 32, dr_br_read_bit(br));
+    store64(h + 40, dr_br_read_bit(br));
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if (load64(h + 24) != VP9_KEY_FRAME) { return DR_OK; }
+    var e = vp9_read_sync(br);
+    if (e == DR_OK) { e = vp9_read_color(h, br); }
+    if (e == DR_OK) { e = vp9_read_size(h, br); }
+    if (e == DR_OK) { e = vp9_read_render(h, br); }
+    return e;
 }
 
 # Parse the uncompressed header at buf[0..len) (spec 6.2). Returns a
@@ -75318,212 +75406,21 @@ fn vp9_hdr_alloc(): i64 {
 #                          profile 0 or 2"); 4:2:0 in profile 1/3
 #                          (7.2.2 conformance; libvpx: "4:2:0 color
 #                          not supported in profile 1 or 3")
-#   DR_ERR_OVERSIZE      — frame width or height above DR_FRAME_MAX_DIM
 #   DR_ERR_OOM           — allocation failure
 # On the show_existing_frame == 1 short-circuit only profile,
 # show_existing, show_map_idx and bits_consumed are meaningful.
 fn vp9_parse_uncompressed_header(buf, len, out_err): i64 {
-    store64(out_err, DR_OK);
-    if (len < 0) {
-        store64(out_err, DR_ERR_BOUNDS);
-        return 0;
-    }
+    store64(out_err, DR_ERR_BOUNDS);
+    if (len < 0) { return 0; }
+    store64(out_err, DR_ERR_OOM);
     var br = dr_br_init(buf, len);
-    if (br == 0) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
-    }
-    # 6.2: frame_marker f(2) — "shall be equal to 2".
-    var marker = dr_br_read_bits(br, 2);
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    if (marker != 2) {
-        store64(out_err, VP9_ERR_BAD_MARKER);
-        return 0;
-    }
-    # 6.2: profile_low_bit f(1), profile_high_bit f(1);
-    # Profile = (high << 1) + low. Profile 3 carries reserved_zero f(1).
-    var low = dr_br_read_bit(br);
-    var high = dr_br_read_bit(br);
-    var profile = (high << 1) + low;
-    if (profile == 3) {
-        var rz = dr_br_read_bit(br);
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        if (rz != 0) {
-            store64(out_err, DR_ERR_FORBIDDEN_BIT);
-            return 0;
-        }
-    }
-    # 6.2: show_existing_frame f(1) — a 1 short-circuits the header to
-    # frame_to_show_map_idx f(3) and nothing else.
-    var show_existing = dr_br_read_bit(br);
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    if (show_existing) {
-        var idx = dr_br_read_bits(br, 3);
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        var hs = vp9_hdr_alloc();
-        if (hs == 0) {
-            store64(out_err, DR_ERR_OOM);
-            return 0;
-        }
-        store64(hs, profile);
-        store64(hs + 8, 1);
-        store64(hs + 16, idx);
-        store64(hs + 120, dr_br_bit_pos(br));
-        return hs;
-    }
-    # 6.2: frame_type f(1), show_frame f(1), error_resilient_mode f(1).
-    var frame_type = dr_br_read_bit(br);
-    var show_frame = dr_br_read_bit(br);
-    var error_resilient = dr_br_read_bit(br);
-    if (dr_br_err(br) != DR_OK) {
-        store64(out_err, dr_br_err(br));
-        return 0;
-    }
-    var bit_depth = 0;
-    var color_space = 0;
-    var color_range = 0;
-    var ssx = 0;
-    var ssy = 0;
-    var width = 0;
-    var height = 0;
-    var render_width = 0;
-    var render_height = 0;
-    if (frame_type == VP9_KEY_FRAME) {
-        # 6.2.1 frame_sync_code(): three fixed bytes 49 83 42.
-        var s0 = dr_br_read_bits(br, 8);
-        var s1 = dr_br_read_bits(br, 8);
-        var s2 = dr_br_read_bits(br, 8);
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        if ((s0 != VP9_SYNC_0) || (s1 != VP9_SYNC_1) || (s2 != VP9_SYNC_2)) {
-            store64(out_err, VP9_ERR_BAD_SYNC);
-            return 0;
-        }
-        # 6.2.2 color_config().
-        bit_depth = 8;                     # profiles 0/1 are 8-bit
-        if (profile >= 2) {
-            var ten_or_twelve = dr_br_read_bit(br);
-            if (ten_or_twelve) {
-                bit_depth = 12;
-            } else {
-                bit_depth = 10;
-            }
-        }
-        color_space = dr_br_read_bits(br, 3);
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        if (color_space != VP9_CS_RGB) {
-            color_range = dr_br_read_bit(br);
-            if ((profile == 1) || (profile == 3)) {
-                ssx = dr_br_read_bit(br);
-                ssy = dr_br_read_bit(br);
-                var rz1 = dr_br_read_bit(br);
-                if (dr_br_err(br) != DR_OK) {
-                    store64(out_err, dr_br_err(br));
-                    return 0;
-                }
-                if (rz1 != 0) {            # 6.2.2 reserved_zero
-                    store64(out_err, DR_ERR_FORBIDDEN_BIT);
-                    return 0;
-                }
-                # 7.2.2: profile_low_bit == 1 forbids 4:2:0 (that is
-                # profile 0/2's format); libvpx refuses it too.
-                if ((ssx == 1) && (ssy == 1)) {
-                    store64(out_err, DR_ERR_BAD_HEADER);
-                    return 0;
-                }
-            } else {
-                ssx = 1;                   # profiles 0/2: implied 4:2:0
-                ssy = 1;
-            }
-        } else {
-            color_range = 1;               # 6.2.2: CS_RGB implies full range
-            if ((profile == 1) || (profile == 3)) {
-                ssx = 0;                   # implied 4:4:4
-                ssy = 0;
-                var rz2 = dr_br_read_bit(br);
-                if (dr_br_err(br) != DR_OK) {
-                    store64(out_err, dr_br_err(br));
-                    return 0;
-                }
-                if (rz2 != 0) {            # 6.2.2 reserved_zero
-                    store64(out_err, DR_ERR_FORBIDDEN_BIT);
-                    return 0;
-                }
-            } else {
-                # 6.2.2 has no RGB path for profiles 0/2 (4:2:0-only
-                # profiles) — conformance violation.
-                store64(out_err, DR_ERR_BAD_HEADER);
-                return 0;
-            }
-        }
-        # 6.2.3 frame_size(): 16-bit minus_1 fields.
-        width = dr_br_read_bits(br, 16) + 1;
-        height = dr_br_read_bits(br, 16) + 1;
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        # Dimension cap (src/frame.cyr): a side a DrFrame cannot hold.
-        if ((width > DR_FRAME_MAX_DIM) || (height > DR_FRAME_MAX_DIM)) {
-            store64(out_err, DR_ERR_OVERSIZE);
-            return 0;
-        }
-        # 6.2.4 render_size(): defaults to the frame size. The render
-        # size is a display hint with no effect on decoding (7.2.4), so
-        # it is not capped.
-        render_width = width;
-        render_height = height;
-        var rdiff = dr_br_read_bit(br);
-        if (dr_br_err(br) != DR_OK) {
-            store64(out_err, dr_br_err(br));
-            return 0;
-        }
-        if (rdiff) {
-            render_width = dr_br_read_bits(br, 16) + 1;
-            render_height = dr_br_read_bits(br, 16) + 1;
-            if (dr_br_err(br) != DR_OK) {
-                store64(out_err, dr_br_err(br));
-                return 0;
-            }
-        }
-    }
-    var h = vp9_hdr_alloc();
-    if (h == 0) {
-        store64(out_err, DR_ERR_OOM);
-        return 0;
-    }
-    store64(h, profile);
-    store64(h + 8, 0);
-    store64(h + 16, 0);
-    store64(h + 24, frame_type);
-    store64(h + 32, show_frame);
-    store64(h + 40, error_resilient);
-    store64(h + 48, bit_depth);
-    store64(h + 56, color_space);
-    store64(h + 64, color_range);
-    store64(h + 72, ssx);
-    store64(h + 80, ssy);
-    store64(h + 88, width);
-    store64(h + 96, height);
-    store64(h + 104, render_width);
-    store64(h + 112, render_height);
+    if (br == 0) { return 0; }
+    var h = dr_alloc(128);
+    if (h == 0) { return 0; }
+    dr_fill(h, 0, 128);
+    var e = vp9_read_front(h, br);
+    store64(out_err, e);
+    if (e != DR_OK) { return 0; }
     store64(h + 120, dr_br_bit_pos(br));
     return h;
 }
@@ -75548,3 +75445,2699 @@ fn vp9_hdr_height(h): i64 { return load64(h + 96); }
 fn vp9_hdr_render_width(h): i64 { return load64(h + 104); }
 fn vp9_hdr_render_height(h): i64 { return load64(h + 112); }
 fn vp9_hdr_bits_consumed(h): i64 { return load64(h + 120); }
+
+# --- vp9_tab.cyr ---
+
+# @public — drishti VP9: the constant tables of the "VP9 Bitstream & Decoding Process Specification" v0.7 (0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (DR_ERR_*, dr_alloc_process, dr_fill4).
+# Every symbol carries the vp9_ prefix.
+#
+# THE TABLES are made once and stay for the process (VP9_T). All of them are written by scripts/refs/vp9_ref.py from
+# the standard's own text, and the gate holds this file to what it writes. Two are made ready for who reads them: the
+# scans with the places a coefficient's context comes from (9.3.2) and its band, and the Pareto table for every
+# probability.
+#
+# WHAT IS SMALL is a number where it is used: a table of the 13 block sizes is 13 digits of 4 bits, the smallest
+# size's the lowest (VP9_WIDE8 and the like).
+
+enum Vp9Tables {
+    VP9T_SCAN      = 0;       # for each place of a scan: its position, those of its two neighbours, 16 bits each, and
+    # its band. 4x4: default, col, row; 8x8 and 16x16 alike; 32x32: 2032 places, 8 bytes each
+    VP9T_PARETO    = 16256;   # by a context's third probability [ 256 ]: those of the token tree's nodes 2 to 9, bytes
+    VP9T_KF_PART   = 18304;   # kf_partition_probs [ 16 ][ 3 ] (10.4)
+    VP9T_KF_YMODE  = 18352;   # kf_y_mode_probs [ above ][ left ][ 9 ]
+    VP9T_KF_UVMODE = 19252;   # kf_uv_mode_probs [ 10 ][ 9 ]
+    VP9T_DEFAULT   = 19344;   # the probabilities a stream begins with, as Vp9Probs has them (10.5)
+    VP9T_DC_Q      = 21968;   # dc_qlookup [ 3 ][ 256 ] by the bit depth, 16 bits each (8.6.1)
+    VP9T_AC_Q      = 23504;   # ac_qlookup
+    VP9T_INV_MAP   = 25040;   # inv_map_table [ 255 ] (6.3.5)
+    VP9T_MV_REF    = 25296;   # mv_ref_blocks [ 13 ][ 8 ][ 2 ], down and across, 8 bits with their sign (6.5.1)
+    VP9T_TREES     = 25504;   # the trees (9.3.1), VP9TR_*
+    VP9T_SIZE      = 25600;
+}
+# Where each tree begins in VP9T_TREES. A byte of one is the next node, or 128 and a value
+enum Vp9Trees {
+    VP9TR_INTRA_MODE = 0;
+    VP9TR_PARTITION  = 18;
+    VP9TR_SEGMENT    = 24;
+    VP9TR_INTER_MODE = 38;
+    VP9TR_FILTER     = 44;
+    VP9TR_MV_JOINT   = 48;
+    VP9TR_MV_CLASS   = 54;
+    VP9TR_MV_FR      = 74;
+    VP9TR_TX32       = 80;
+    VP9TR_TX16       = 86;
+    VP9TR_BINARY     = 90;
+}
+var VP9_T = 0;
+
+# vp9_ref.py tables {
+# the scans (10.1), 16 bits a place: of 4x4 the default, the col and the row one, so 8x8 and 16x16; and of 32x32
+fn vp9_fill_scan(t): i64 {
+    dr_fill4(t, 0, 1407379178782720, 2533326330134536, 2814805602074627, 4222171896217607);
+    dr_fill4(t, 4, 281509336711168, 562988608454668, 844467880198157, 4222171896217607);
+    dr_fill4(t, 8, 562967133356032, 2251825583685637, 2814801307172873, 4222184780922893);
+    dr_fill4(t, 12, 4503603922862080, 6755472455630857, 7036951727374346, 7318366575067168);
+    dr_fill4(t, 16, 3377871520464929, 11540495521742882, 9851680022593556, 1688940056412202);
+    dr_fill4(t, 20, 12103578621050929, 14073808965533725, 10414668630458425, 8444498412765199);
+    dr_fill4(t, 24, 16607246965735469, 14918431465734182, 15199910737936430, 17733159760035887);
+    dr_fill4(t, 28, 281543696711680, 4785212043624472, 2814857143910402, 844631089741857);
+    dr_fill4(t, 32, 15762645943123994, 13792291040919571, 9851675727233051, 7881514099998740);
+    dr_fill4(t, 36, 10133154998976517, 12384989172924474, 10414827543265286, 1970419329662990);
+    dr_fill4(t, 40, 4222253503610925, 12947947716411430, 15199816250097695, 17733159760035887);
+    dr_fill4(t, 44, 2251808403685376, 2814818486779913, 6755446686810116, 3377807095889925);
+    dr_fill4(t, 48, 1688987300921363, 7599966106419213, 5911146311843847, 9851684317102108);
+    dr_fill4(t, 52, 10133223718387760, 4222309335695409, 12385113726058552, 14355322600226846);
+    dr_fill4(t, 56, 14636862000660538, 12948076565823519, 13229585900961852, 17733189824348214);
+    dr_fill4(t, 60, 9007203550756864, 9288880390012945, 9570424086265874, 22518277310971953);
+    dr_fill4(t, 64, 18577498787020850, 14355636134412308, 27303424930611205, 14636788990607427);
+    dr_fill4(t, 68, 31807028853014626, 14918723525935110, 23644387676454934, 19421936610246663);
+    dr_fill4(t, 72, 36592365455212644, 2251898601472085, 32651397948702865, 41096033803108453);
+    dr_fill4(t, 76, 19984826431307831, 11259690565828740, 49540227267952649, 7037114941636770);
+    dr_fill4(t, 80, 41659056770121861, 45880597304246344, 24770562467299338, 33496162187477049);
+    dr_fill4(t, 84, 29273711121268762, 58547563957715137, 46443753418194955, 54606394599800952);
+    dr_fill4(t, 88, 58828587961876660, 12104008124006505, 54888333437829210, 16607925576990901);
+    dr_fill4(t, 92, 47006776387174412, 63332458175332548, 34340728858476755, 3660020807630939);
+    dr_fill4(t, 96, 43066457426755810, 30118415227420716, 34621546693394673, 47570246033735878);
+    dr_fill4(t, 100, 43348061246456050, 56013580500992045, 60236624272621707, 30400341173928106);
+    dr_fill4(t, 104, 4222253509836877, 60517652583743688, 52354543242772724, 39406964904100011);
+    dr_fill4(t, 108, 68962297011110118, 43910431382503455, 56858748457517287, 39689028284317913);
+    dr_fill4(t, 112, 30962986187751487, 61361884235628791, 52918296357241035, 39970189728481528);
+    dr_fill4(t, 116, 65866214004424923, 57421707006115998, 48977260143378682, 70650902067609820);
+    dr_fill4(t, 120, 66428846137475262, 70932578906865901, 66991933531947230, 71777145575047391);
+    dr_fill4(t, 124, 13510936322113536, 22518071155490817, 563160413110305, 22799550430314561);
+    dr_fill4(t, 128, 27303287497687074, 5348643037118467, 45036348463317105, 1126453960966242);
+    dr_fill4(t, 132, 32088233255895107, 27866177318617233, 1408199520682114, 5911468436619425);
+    dr_fill4(t, 136, 49821964236488850, 14918603270979621, 1689146227687586, 23926004393246836);
+    dr_fill4(t, 140, 10696616066416662, 15200348828663986, 1970625492353233, 50384390211109012);
+    dr_fill4(t, 144, 10978095323873505, 59110183196426404, 33214884774084849, 6756172539822229);
+    dr_fill4(t, 148, 46443946697687127, 15763041080049875, 68117786187399240, 63895597102989431);
+    dr_fill4(t, 152, 37999229241000024, 16044984212389929, 20548188708864151, 47006905238159603);
+    dr_fill4(t, 156, 64176337645535445, 7319199807963241, 68680680304345130, 64458358081061032);
+    dr_fill4(t, 160, 43066057997811786, 29836394788028615, 64739768631230709, 16607947046715561);
+    dr_fill4(t, 164, 69243638848815304, 43347537256251467, 7881758924538072, 47851274334961708);
+    dr_fill4(t, 168, 21393094678609980, 61080465084055691, 30399963220934842, 56858138577207325);
+    dr_fill4(t, 172, 3940911678161129, 70087333634637901, 43910899527712861, 35184840243282138);
+    dr_fill4(t, 176, 57139755290984510, 26459652842389535, 44191841938833455, 22237463774363758);
+    dr_fill4(t, 180, 39970189735624830, 66147096280760415, 35748400093462686, 66428974981382318);
+    dr_fill4(t, 184, 70932643331309727, 53762738472485039, 58266342395871485, 71777145573015806);
+    dr_fill4(t, 188, 4503608217370624, 5066566761775107, 5348166291750944, 5629705694871558);
+    dr_fill4(t, 192, 5911124835237937, 10133133525516338, 10414793183068225, 14636982257385552);
+    dr_fill4(t, 196, 18859171334455319, 23081051172962314, 3096392253833284, 19422190010302518);
+    dr_fill4(t, 200, 11259359852101657, 19703299912958064, 7318714474102883, 28147987301007401);
+    dr_fill4(t, 204, 24207397757583373, 36310705794908187, 32651406539817002, 28711005975937038);
+    dr_fill4(t, 208, 32933134920646800, 24769862378848284, 37155139316940843, 45036314109018258);
+    dr_fill4(t, 212, 8163221009924185, 12385410086010939, 29555259111375009, 49540111307767942);
+    dr_fill4(t, 216, 8444889260294219, 12667134171873340, 46162351453044857, 38281421476200626);
+    dr_fill4(t, 220, 42502854639026341, 17170497570341057, 42784656034234505, 46725043716096180);
+    dr_fill4(t, 224, 50947365934399655, 43066199731404938, 47288126812717280, 30400328288829650);
+    dr_fill4(t, 228, 63332531188924613, 13230230154576055, 63614135016685707, 47851596460130516);
+    dr_fill4(t, 232, 21955902892081276, 63895287876878549, 68117923620651208, 52355080121614476);
+    dr_fill4(t, 236, 35185415780892828, 60518167977984094, 52636426250354904, 30962986177724618);
+    dr_fill4(t, 240, 65021651644121245, 35466843514077279, 48696171714511051, 44473523070959834);
+    dr_fill4(t, 244, 65865690027393212, 57421707014111451, 70369427088867471, 49259065830605035);
+    dr_fill4(t, 248, 53762669755957438, 66710458554122446, 62770006447751420, 71777209998573806);
+    dr_fill4(t, 252, 18014402806546432, 18296285803184161, 27303085634224162, 9852178246139970);
+    dr_fill4(t, 256, 36592034735456354, 27866177325760673, 54325366290186464, 28147656593440836);
+    dr_fill4(t, 260, 45881520728178913, 63613370515062853, 28429810185273601, 1971432941027492);
+    dr_fill4(t, 264, 90072563797000419, 81628451928539206, 90353635042787587, 55450604794806374);
+    dr_fill4(t, 268, 81910601211052103, 64459418957316356, 99642313561014438, 108368445873324355);
+    dr_fill4(t, 272, 2533584045146310, 99925274600604064, 82472614874054886, 38281451558469673);
+    dr_fill4(t, 276, 91481291601674502, 117656853798322532, 82755571604259047, 74029718473081220);
+    dr_fill4(t, 280, 126665272836227114, 91761160266711177, 47570941807100136, 126945669790564647);
+    dr_fill4(t, 284, 92043451279213025, 144115780784160969, 65584940909461986, 127227011623354538);
+    dr_fill4(t, 288, 74593072147333479, 56858404878549475, 110058528405717506, 65865333537964485);
+    dr_fill4(t, 292, 48133767225213412, 74874684595961932, 119063971012936009, 136517708763889867);
+    dr_fill4(t, 296, 39407506076336704, 153967551016730985, 162412208348135469, 101894817747632614);
+    dr_fill4(t, 300, 162693820734898784, 171420352481329261, 12950335723995467, 102178036487356431);
+    dr_fill4(t, 304, 30962316171083854, 13229933830799597, 4785959372521646, 40251127843651695);
+    dr_fill4(t, 308, 58265801226911824, 22800499611926577, 23081162839883889, 32369978807353458);
+    dr_fill4(t, 312, 75436977419453056, 180428346290864272, 110621486947303972, 40814627554918700);
+    dr_fill4(t, 316, 189435682984624180, 145806395911176834, 93451384512905672, 49821964248678701);
+    dr_fill4(t, 320, 6192677126406290, 180991304879112928, 146087875182920292, 111184445486727656);
+    dr_fill4(t, 324, 76281015790535020, 41377586094342384, 6474156398149748, 172547059872826081);
+    dr_fill4(t, 328, 128917639608599110, 85288352486326699, 32933341088055537, 199005978223902806);
+    dr_fill4(t, 332, 129199118882374246, 59392259489988974, 173110284663586934, 33496565929673195);
+    dr_fill4(t, 336, 111466324202619648, 225180084457439504, 155376957442491137, 85570098050105865);
+    dr_fill4(t, 340, 15763238657720593, 216739172390535193, 164384160992264900, 120754740728037929);
+    dr_fill4(t, 344, 77125453605765518, 24770442207494356, 234472366453424185, 199568936814183202);
+    dr_fill4(t, 348, 164665507117990566, 129762077421797930, 94858647725605294, 59955218029412658);
+    dr_fill4(t, 352, 25051788333220022, 234753845725167674, 191124558661878563, 138769547263607401);
+    dr_fill4(t, 356, 95140126999380430, 51510839877108019, 243757583240396921, 173954589377561411);
+    dr_fill4(t, 360, 104147729985176139, 34340870592790867, 174236201801416795, 34622483016647151);
+    dr_fill4(t, 364, 147495670985786240, 7881952201015696, 217583610209829792, 147776750817444520);
+    dr_fill4(t, 368, 77969891425059248, 8163032032673976, 235316937471624128, 191687517207397157);
+    dr_fill4(t, 372, 148058230085124746, 95703218686853584, 52073798422626613, 8444511300354202);
+    dr_fill4(t, 376, 253049998445446112, 218146568749253476, 183243139053060840, 148339709356868204);
+    dr_fill4(t, 380, 113436279660675568, 78532849964482932, 43629420268290296, 8725990572097660);
+    dr_fill4(t, 384, 244605753439159265, 200976333174932294, 157347046052659883, 104992034654388721);
+    dr_fill4(t, 388, 61362614390161750, 17733327267889339, 236161242144900066, 166354382752514794);
+    dr_fill4(t, 392, 96547523360129522, 26740663967744250, 175362118888391651, 35748400103621107);
+    dr_fill4(t, 396, 148621588072760196, 262335348327580052, 192532221312631685, 122725361920246413);
+    dr_fill4(t, 400, 52918502527861141, 253894436260675741, 201539424862405448, 157910004598178477);
+    dr_fill4(t, 404, 114280717475906066, 61925706077634904, 271627630323564733, 236724200684323750);
+    dr_fill4(t, 408, 201820770988131114, 166917341291938478, 132013911595745842, 97110481899553206);
+    dr_fill4(t, 412, 62207052203360570, 271909109595308222, 228279822532019111, 175924811133747949);
+    dr_fill4(t, 416, 132295390869520978, 88666103747248567, 280912847110537469, 211109853247701959);
+    dr_fill4(t, 420, 141302993855316687, 71496134462931415, 211391465671557343, 71777746886787699);
+    dr_fill4(t, 424, 149747505159734152, 254738874031145368, 184932014687585068, 115125155295199796);
+    dr_fill4(t, 428, 263746210724905276, 220116923651457930, 167761912253186768, 124132491988959797);
+    dr_fill4(t, 432, 80503204866687386, 255301832619394024, 220398402923201388, 185494973227008752);
+    dr_fill4(t, 436, 150591543530816116, 115688113834623480, 80784684138430844, 246857587613107177);
+    dr_fill4(t, 440, 203228167348880206, 159598880226607795, 107243868828336633, 273316505964183902);
+    dr_fill4(t, 444, 203509646622655342, 133702787230270070, 247420812403868030, 107807093669954291);
+    dr_fill4(t, 448, 150873422246708108, 229687485182771612, 159880625790386961, 273595451213349401);
+    dr_fill4(t, 452, 229968698164511661, 186339411042239250, 133984399643968088, 273879464513765821);
+    dr_fill4(t, 456, 238976034858271662, 204072605162079026, 169169175465886390, 134265745769693754);
+    dr_fill4(t, 460, 274160943785509310, 230531656705967023, 178176645307695861, 134547225043468890);
+    dr_fill4(t, 464, 248265117117841855, 178458257725457235, 283447358870389339, 143836440453120883);
+    dr_fill4(t, 468, 151999339333682064, 222087278557725616, 152280419165340344, 239820605819519952);
+    dr_fill4(t, 472, 196191185555292981, 152561898433020570, 257553666793341936, 222650237097149300);
+    dr_fill4(t, 476, 187746807400956664, 152843377704764028, 249109421787055089, 205480001522828118);
+    dr_fill4(t, 480, 161850714400555707, 240664910492795890, 170858051100410618, 179865787236287475);
+    dr_fill4(t, 484, 266841147011761044, 197035889660527509, 258398104608572061, 206043093210301272);
+    dr_fill4(t, 488, 276131298703966909, 241227869032219574, 206324439336026938, 276412777975710398);
+    dr_fill4(t, 492, 232783490879914935, 285418645794718461, 215613521595597783, 215895134019453663);
+    dr_fill4(t, 496, 259242542411547544, 268249879105307452, 224620591999353754, 259805500967289848);
+    dr_fill4(t, 500, 224902071271097212, 251361255961003001, 277820174344586078, 251924480784270206);
+    dr_fill4(t, 504, 278101249897530268, 278383132894167997, 278664612165911486, 287953157554570175);
+    return 0;
+}
+# pareto_table (10.3)
+fn vp9_fill_pareto(t): i64 {
+    dr_fill4(t, 0, 2114465683294148099, 5502903243153430025, 7954585479154849551, -8616944803159844844);
+    dr_fill4(t, 4, -7174362453310744294, -6091790992426182113, -5153618397945898459, -4431621879802602710);
+    dr_fill4(t, 8, -3853742753070097361, -3419981009158578892, -2986220369036812743, -2696857487201051074);
+    dr_fill4(t, 12, -2407214234212016318, -2189910045942587321, -1972608060991446708, -1755586447210356144);
+    dr_fill4(t, 16, -1610342056313855404, -1465098760617303207, -1392194538247068579, -1247232717560715935);
+    dr_fill4(t, 20, -1174328495190546843, -1101425368053749911, -1028522245211985811, -955900597346867087);
+    dr_fill4(t, 24, -882997470210070156, -810375822361793928, -809530289262924933, -736908641414583169);
+    dr_fill4(t, 28, -736345682820895358, -663724034972553594, -663159976867172471, -590539428530524020);
+    dr_fill4(t, 32, -589976474248515185, -517636297081916782, -517073342799973483, -516791859199708264);
+    dr_fill4(t, 36, -444170211351366501, -443888732046133858, -443325773469157727, -443044294163859549);
+    dr_fill4(t, 40, -370704121309071194, -370141162748872280, -369859683443574101, -369578204138341459);
+    dr_fill4(t, 44, -369296720554853200, -296957647211627086, -296676167923171660, -296394688634650697);
+    dr_fill4(t, 48, -296112105522757447, -295830626234236485, -295830621922491459, -295549138339003201);
+    dr_fill4(t, 52, -223210065012554303, -222928585707256125, -222928581395511355, -222647102106990393);
+    dr_fill4(t, 56, -222365618523502135, -222365614228469046, -222084134940013620, -221802655651492658);
+    dr_fill4(t, 60, -221802651339682353, -221521167756194095, -221521163461226286, -221239684172705324);
+    dr_fill4(t, 64, -149182085822967082, -148900606534446121, -148900602239413032, -148619122950957606);
+    dr_fill4(t, 68, -148619114360957221, -148337635072436004, -148337630777402914, -148337626465592609);
+    dr_fill4(t, 72, -148056147177071648, -148056142882104095, -147774663610360094, -147774659298549788);
+    dr_fill4(t, 76, -147774655003516699, -147493175714995738, -147493171419962393, -147493167108152088);
+    dr_fill4(t, 80, -147211687836408343, -147211683541440790, -147211679229630229, -147211674934597140);
+    dr_fill4(t, 84, -146930195662853396, -74872597313115155, -74872593018081810, -74872588723048721);
+    dr_fill4(t, 88, -74591109451304976, -74591105139494416, -74591100844461327, -74591096549428238);
+    dr_fill4(t, 92, -74309617277684238, -74309612965873933, -74309608670840588, -74309604375807500);
+    dr_fill4(t, 96, -74309600080774411, -74028125087220490, -74028120792187402, -74028116497154057);
+    dr_fill4(t, 100, -74028112202120969, -74028107907087624, -73746628635343880, -73746624323533319);
+    dr_fill4(t, 104, -73746620028500231, -73746615733401350, -73746615733335558, -73746611438302214);
+    dr_fill4(t, 108, -73465132166558469, -73465127854747909, -73465123559649284, -73465119264615940);
+    dr_fill4(t, 112, -73465114969582596, -73465110674549251, -73465106379450627, -73183627107706627);
+    dr_fill4(t, 116, -73183622812607747, -73183622812541698, -73183618500665602, -73183614205632258);
+    dr_fill4(t, 120, -73183609910533378, -73183601320532737, -72902122048723201, -72902117753624321);
+    dr_fill4(t, 124, -72902113458525185, -844510830465281, -72902100573228545, -563018673424641);
+    return 0;
+}
+# kf_partition_probs, kf_y_mode_probs by the mode above and on the left, kf_uv_mode_probs (10.4)
+fn vp9_fill_kf(t): i64 {
+    dr_fill4(t, 0, 8598888019830661534, 6788390928525245996, 1302160520841998356, 2396788066844354710);
+    dr_fill4(t, 4, 4913747898753554443, 217030440093555467, 3766926388274798217, 5383055583793208411);
+    dr_fill4(t, 8, -2891668219904826278, 8751655290642113070, -7699990669169369670, 2026419073721880132);
+    dr_fill4(t, 12, 1676350037484648842, 6245126165321649173, 3831206299157142555, -8773117256069865398);
+    dr_fill4(t, 16, 5677527903664028518, -7026861723109853373, 7748065125187213884, -6970414246894090880);
+    dr_fill4(t, 20, 5487137299344044489, 2967410932104061298, 2754356091859995724, -8820521489736641248);
+    dr_fill4(t, 24, 5416897341002947367, 3724338839945098376, -8121568682658809280, -9191156083559062720);
+    dr_fill4(t, 28, -6117548202955812702, 4912362218205269200, 1885438387045839782, 4923858362899220235);
+    dr_fill4(t, 32, 5995478334467937066, 3758227997016535610, 4657399971549753974, -3841124011301108933);
+    dr_fill4(t, 36, -3775973501536824543, 7932300423209884378, 1389402594249255028, 1902607230932667304);
+    dr_fill4(t, 40, 4277663541865251108, 6523572509905802022, 4124118344340545086, 7403731231686148914);
+    dr_fill4(t, 44, -2573965374441899173, 4071854509056874816, -8856586823087401835, 2095103654082695789);
+    dr_fill4(t, 48, 2106880067503427184, 3432498639801507101, 6873448187155327791, 3183701148043122501);
+    dr_fill4(t, 52, 4447099621279806821, -3479979508584911280, 4425089146630641707, -7055417456533162554);
+    dr_fill4(t, 56, 2098444713185693992, 1379164053244358291, 4010223650825799436, 4766821437056357657);
+    dr_fill4(t, 60, 6721240064809575987, 5245405565898076001, -8484047064961869977, 4005476996267466545);
+    dr_fill4(t, 64, -6549615787421124740, 2600043141876065941, 1884845973665169283, 2556744088240560675);
+    dr_fill4(t, 68, 8971505126199206419, 5557904003630240804, 2926594847791000986, -9138506111166620849);
+    dr_fill4(t, 72, 5370598820356526897, -8640699819207083614, 4190380264479832458, 1523266936105694597);
+    dr_fill4(t, 76, 4076064515900612876, 8089652083029250845, 3691786489564306735, 2995822324534488690);
+    dr_fill4(t, 80, -4929070997369082816, -8830698947232067827, 8796126245526577361, 1815273306432779087);
+    dr_fill4(t, 84, 1608510977272490113, 4487319329784692512, 4627783682176531756, 2168726069556877615);
+    dr_fill4(t, 88, 4309494499180299350, -2862997337402684854, 5083758166953049911, -8642661451134643544);
+    dr_fill4(t, 92, 1160315218382211713, 2826884098190445935, 2894240393485578771, 6718031226684185149);
+    dr_fill4(t, 96, 8956158230332381006, 5661689271864668254, -5567704678257424717, 8100041797003855172);
+    dr_fill4(t, 100, 8222199837889748923, 2674059800220972863, 1236987690796924793, 4213764207736352024);
+    dr_fill4(t, 104, 4565601872083754002, -5241180243974154450, 6387646182858302552, -4062357655685866615);
+    dr_fill4(t, 108, 8612135167027395645, -5182193845706668115, 2607366756362800867, 3616758091204364668);
+    dr_fill4(t, 112, 2971054415116472355, 3711038172295345205, 3974649389084582952, 3090515534473737353);
+    dr_fill4(t, 116, -6599629240005940445, -6229545561824918976, -7118489446695811892, 8867436398520468163);
+    dr_fill4(t, 120, 896642237023486868, 8682130955078646807, 7443676710420820491, 3179714439593331057);
+    dr_fill4(t, 124, 2693236896888878241, -6367653246568000195, -4354664126752941803, 8664939376861913230);
+    dr_fill4(t, 128, 4761261902870445452, 140991486670498, 0, 0);
+    return 0;
+}
+# the probabilities a stream begins with (10.5), laid out as Vp9Probs has them
+fn vp9_fill_default(t): i64 {
+    dr_fill4(t, 0, 38334833691663811, 4663816, 0, 44863523283102495);
+    dr_fill4(t, 4, 32160749481382417, 9028094275628034, 52761289537717288, 35829815489420045);
+    dr_fill4(t, 8, 13260114532186627, 56710791140576837, 34132165241297679, 8744420275726849);
+    dr_fill4(t, 12, 57549825887212646, 32153044310970897, 8179271298918146, 59735878341835164);
+    dr_fill4(t, 16, 34947002141978682, 8738931307781644, 57550070700207039, 10183449);
+    dr_fill4(t, 20, 0, 54744842874557469, 33288822642793736, 9307370228623105);
+    dr_fill4(t, 24, 54460026413487913, 29618648533455363, 7332647344545793, 55870682652516155);
+    dr_fill4(t, 28, 32160719417333764, 9589944717092353, 58390883563243634, 29616458100855563);
+    dr_fill4(t, 32, 9588845205070081, 60580311861969301, 32127850033590589, 11839554097781004);
+    dr_fill4(t, 36, 52987131804266966, 8995114, 0, 60943077683857749);
+    dr_fill4(t, 40, 43724369108692785, 7898895834624258, 62075514531521369, 38076130631574557);
+    dr_fill4(t, 44, 9307370229410306, 62633916115036012, 38078303884763407, 10716944136482049);
+    dr_fill4(t, 48, 63187017708638844, 34403736024471569, 10434369647485953, 63972326708957069);
+    dr_fill4(t, 52, 38329104205232706, 13251322734191116, 66269279514354661, 12610862);
+    dr_fill4(t, 56, 0, 63211327223275090, 42035467708757273, 16080361857693699);
+    dr_fill4(t, 60, 62647166089144147, 36952395387856650, 10999518624426241, 63205627801872227);
+    dr_fill4(t, 64, 37516444852971530, 13253517461761025, 64318436648653183, 34969980217941265);
+    dr_fill4(t, 68, 14659792833620225, 65100485768793757, 38610583477041733, 17195296713418254);
+    dr_fill4(t, 72, 37481475229819517, 3677958, 0, 41489190815886629);
+    dr_fill4(t, 76, 28502674294986519, 8183669344643329, 49397831927699999, 32168420293304326);
+    dr_fill4(t, 80, 12697164577911553, 52216949677531927, 31317393998634242, 6770796903344385);
+    dr_fill4(t, 84, 56735951058743325, 31319593022416131, 6489321926240001, 60686552172970041);
+    dr_fill4(t, 88, 33299822054698246, 8185868368293889, 60915607074597322, 9460242);
+    dr_fill4(t, 92, 0, 58147947327237153, 39786949249168654, 16084759903943938);
+    dr_fill4(t, 96, 55886024275702561, 29339372580264193, 5924172949168385, 55887110902494494);
+    dr_fill4(t, 100, 28211273649968897, 5642697972326145, 55888206119352864, 28211273649837569);
+    dr_fill4(t, 104, 6205647925747457, 57578211326017593, 31599968487366659, 9028094275168769);
+    dr_fill4(t, 108, 47621433456010196, 6893597, 0, 57271816947466570);
+    dr_fill4(t, 112, 40624837239139121, 7053371392668164, 58983490264869959, 37519760567395855);
+    dr_fill4(t, 116, 11848341601727234, 60961455849584960, 36954598705948424, 8464044810907137);
+    dr_fill4(t, 120, 62378700568249409, 33850668790737157, 8460746275235329, 63222047461788737);
+    dr_fill4(t, 124, 34979871527627527, 9589944717224449, 66261587228055265, 11887402);
+    dr_fill4(t, 128, 0, 64639670137368405, 45712247477536797, 23702180757982470);
+    dr_fill4(t, 132, 62376523020089163, 36110165185620483, 7899995345529857, 62662383158475081);
+    dr_fill4(t, 136, 35829789720603394, 8181470322043393, 62662357388541502, 34419116302166786);
+    dr_fill4(t, 140, 9026994763671553, 63790482088576829, 36393839186178308, 11565767112797697);
+    dr_fill4(t, 144, 26773129621216007, 1970177, 0, 34985605305682738);
+    dr_fill4(t, 148, 24266264581784347, 5079748018708737, 41777155488054571, 25116152711238407);
+    dr_fill4(t, 152, 7618520367769089, 43470347561046039, 22854452997606146, 6489321925451521);
+    dr_fill4(t, 156, 48267486729708050, 24262927393312257, 6489321925648129, 57585834892969743);
+    dr_fill4(t, 160, 26800600231598849, 5641598460567041, 55234048241448723, 6894595);
+    dr_fill4(t, 164, 0, 56182192334677545, 42895307275860767, 14676285509486597);
+    dr_fill4(t, 168, 53624333151744035, 28494947649869826, 7898895832851457, 53909089483601692);
+    dr_fill4(t, 172, 27083174719673857, 5642697972194817, 54191646792203796, 25672501301040129);
+    dr_fill4(t, 176, 5641598460304385, 54193837225591821, 27928699161499137, 6769697390862337);
+    dr_fill4(t, 180, 43962185744457171, 5712662, 0, 52482365771053134);
+    dr_fill4(t, 184, 36116822384469550, 7901094857158914, 54188511465283911, 30756651658535434);
+    dr_fill4(t, 188, 8182569833475073, 55323155926071865, 28778621649968388, 7617420856468993);
+    dr_fill4(t, 192, 55328584765130543, 27647224184723457, 7334846367933441, 58435765971311386);
+    dr_fill4(t, 196, 29339372580462081, 7898895832982529, 61976799004335593, 9188395);
+    dr_fill4(t, 200, 0, 62665235016229732, 49101049688788543, 27377916850034970);
+    dr_fill4(t, 204, 58988936284255573, 34136550403236871, 8464044810644737, 58428133814483777);
+    dr_fill4(t, 208, 32725868394537218, 8178171786962945, 57582557832921640, 31596669952548353);
+    dr_fill4(t, 212, 7333746856568577, 58431359334797328, 33006243859685889, 8744420275529985);
+    dr_fill4(t, 216, 22555411606152721, 1904897, 0, 36112536004741925);
+    dr_fill4(t, 220, 26515873962672666, 4514599042228226, 42904202151362354, 23990265689231888);
+    dr_fill4(t, 224, 5643797483889409, 44312590648053288, 20314581137114882, 4797173529910017);
+    dr_fill4(t, 228, 47705649173016350, 22007829044152833, 5078648506883585, 54771080830639626);
+    dr_fill4(t, 232, 22289304021652225, 4797173529910017, 54364377493219620, 7281418);
+    dr_fill4(t, 236, 0, 60696001100293461, 47412285727278958, 17223892606669591);
+    dr_fill4(t, 240, 56447982091877973, 29057897603422725, 8464044809856513, 56168650303851080);
+    dr_fill4(t, 244, 27364649696253442, 7617420856206337, 56454480377535031, 27928699161368065);
+    dr_fill4(t, 248, 6206747437769473, 51936535558548239, 27365749207815169, 6489321925779969);
+    dr_fill4(t, 252, 34662366071821749, 4662794, 0, 48809928213424687);
+    dr_fill4(t, 256, 36957961664290090, 6492620462305796, 53341896101565246, 32452163013338652);
+    dr_fill4(t, 260, 5361222996274178, 54749185086495031, 27370147254787331, 4514599041900289);
+    dr_fill4(t, 264, 57583695998990897, 23420701487554561, 4797173529844225, 50815037993179405);
+    dr_fill4(t, 268, 23417402951486977, 6489321925319937, 62506488730947013, 10621209);
+    dr_fill4(t, 272, 0, 68609431100177022, 62098664405512624, 38661264091283522);
+    dr_fill4(t, 276, 61816940321228143, 35255848945805321, 25632918878563329, 63235280256487528);
+    dr_fill4(t, 280, 34989762836327683, 28757730926146049, 65215466338442324, 37804512604615426);
+    dr_fill4(t, 284, 22302498157836033, 61278016414741291, 34150835464598273, 1706446345679617);
+    dr_fill4(t, 288, 3686691773437059137, 3298000130141357154, -4471880832974500312, -521812241848327360);
+    dr_fill4(t, 292, -5743207212334620551, -7346443672300519728, 451335732638419867, 7016631367688768537);
+    dr_fill4(t, 296, 7008780296615308293, 3538308062381737299, 2401345155656667288, -6286855617490022082);
+    dr_fill4(t, 300, -2838358457866578418, 8376703335429641108, 7716185104756079236, 8847177720034476213);
+    dr_fill4(t, 304, 8752329799214535565, 5992422309161235048, 4229204574427308882, 1232103058878121019);
+    dr_fill4(t, 308, 3175117031567395854, -6707260592735117254, -5980058385517445340, 522318632228816674);
+    dr_fill4(t, 312, 2256603778629780062, -1161441181970850535, 5353953266627540919, 9093603202052165262);
+    dr_fill4(t, 316, 1123670382421925243, -4607969647020997787, -8007258986583670656, -736682958127060800);
+    dr_fill4(t, 320, -2251605609951754024, 8097543050675415786, -2846133538734981056, -4123396543701012352);
+    dr_fill4(t, 324, -4561969862652931888, 6935684717436660448, 36204995372138608, 0);
+    return 0;
+}
+# dc_qlookup of 8, 10 and 12 bits, then ac_qlookup (8.6.1), 16 bits each
+fn vp9_fill_q(t): i64 {
+    dr_fill4(t, 0, 2533309150658564, 3377751260856330, 4503664052797453, 5348106163060753);
+    dr_fill4(t, 4, 6474018955001876, 7318461065265176, 8444373857206299, 9288811672502303);
+    dr_fill4(t, 8, 10414728759410722, 11259166574641190, 12103608684904489, 13229521476845612);
+    dr_fill4(t, 12, 14073959292076080, 14918401402339379, 16044314194280502, 16888752009510969);
+    dr_fill4(t, 16, 17733189824806973, 18577631935004736, 19703544726945859, 20547982542176326);
+    dr_fill4(t, 20, 21392420357406794, 22236858172702797, 23081295987933264, 23925738098131027);
+    dr_fill4(t, 24, 25896084410204247, 27584960040730717, 29273835671191651, 30962711301652585);
+    dr_fill4(t, 28, 32651586932113519, 34058987585798261, 36310817464713339, 38844130910404739);
+    dr_fill4(t, 32, 41095965084352652, 43347799258300564, 46162587680637084, 48977384693104806);
+    dr_fill4(t, 36, 52073652387315889, 54888445104750779, 58547675637350599, 61925426898272467);
+    dr_fill4(t, 40, 65584657430872287, 69525362940313837, 73466072744657146, 77688261820875017);
+    dr_fill4(t, 44, 82191930168705304, 86977073493311784, 91762225407918393, 96828852299301194);
+    dr_fill4(t, 48, 102458433439138141, 108088018874007921, 114280558557331845, 120754581807366555);
+    dr_fill4(t, 52, 127791559305920947, 135672978914607565, 144398832043622889, 154532077236257290);
+    dr_fill4(t, 56, 166072723082641967, 180146673784586842, 197035421498868366, 218146349699302093);
+    dr_fill4(t, 60, 244605375472665372, 278101378744517504, 320604714416866302, 376056075114251424);
+    dr_fill4(t, 64, 3659217647501316, 6192535388094479, 9570282353983513, 13229508591616037);
+    dr_fill4(t, 68, 16888743419248690, 21110928200433728, 25333117276520526, 29555306352672861);
+    dr_fill4(t, 72, 33777495428890733, 38281163776721020, 42503352852873356, 46725546224058523);
+    dr_fill4(t, 76, 51229210276921514, 55451399353073849, 59673588429226184, 63614302528667863);
+    dr_fill4(t, 80, 67836487309787366, 71777197114261748, 75717911213637891, 79658621018046737);
+    dr_fill4(t, 84, 83599326527488287, 87258561355186476, 91199271159529786, 94858501692260679);
+    dr_fill4(t, 88, 101895470600552791, 108932452394140017, 115969434187727242, 122724936709570978);
+    dr_fill4(t, 92, 129480439231414714, 136235941753258450, 145243265563820522, 154813565098066445);
+    dr_fill4(t, 96, 164383860337345071, 173672676304945744, 184368875745968753, 196472484430873242);
+    dr_fill4(t, 100, 208013138867389124, 220116738962293485, 233909223277658907, 247701707593089868);
+    dr_fill4(t, 104, 262620104700330875, 278101464646222771, 294145774545470441, 311034530850145317);
+    dr_fill4(t, 108, 329330674923275360, 347908302563312802, 367611851585291493, 388159838422435115);
+    dr_fill4(t, 112, 409833733756552566, 432633550472742340, 457122238524294679, 483299802206307951);
+    dr_fill4(t, 116, 511447725085427405, 542973390635337524, 578158282423011238, 618409796806838312);
+    dr_fill4(t, 120, 665135330145601724, 720868187295058282, 788704640244058680, 873148348750629687);
+    dr_fill4(t, 124, 978984464729246836, 1112687002839813634, 1283263291187793913, 1505068733977137793);
+    dr_fill4(t, 128, 7036951727964164, 16888713353691169, 28992313448464454, 43066272740474995);
+    dr_fill4(t, 132, 58547628391268518, 74873421857358046, 92043657433579801, 109776847258386775);
+    dr_fill4(t, 136, 127510041378226581, 145243235498066389, 163257908889649684, 180991103009489492);
+    dr_fill4(t, 140, 198724297129329299, 216176011977491153, 233346251848811279, 250235008153486156);
+    dr_fill4(t, 144, 267123764458095496, 283731041490961348, 299775364275438590, 315819682764817464);
+    dr_fill4(t, 148, 331864001254196336, 347345361200088232, 362545246169269472, 377745126843417878);
+    dr_fill4(t, 152, 406455961020073304, 434603888194487741, 462470336097158689, 490055309022987908);
+    dr_fill4(t, 156, 517358798382106341, 544099329197803334, 580128633029920677, 618972772530522160);
+    dr_fill4(t, 160, 656972474216024249, 694409221652875583, 736912548735224259, 784764029226715749);
+    dr_fill4(t, 164, 831489592631233294, 880185463692594099, 935636888815537257, 989962392557129005);
+    dr_fill4(t, 168, 1050761880892935661, 1112124370723213004, 1176864568863494053, 1244138127695351953);
+    dr_fill4(t, 172, 1316478274762838399, 1391070256004797062, 1469884460682646421, 1552920820076450987);
+    dr_fill4(t, 176, 1639616414297953751, 1730815672572712721, 1828207479120402522, 1932917738143357371);
+    dr_fill4(t, 180, 2046072371023452982, 2171612083269606608, 2312070184033459864, 2473639182932385952);
+    dr_fill4(t, 184, 2659978366334018289, 2883754219861976487, 3155381502339852513, 3492874874274196698);
+    dr_fill4(t, 188, 3916219338188534222, 4450748002769254407, 5133334635432853476, 6019993465226938885);
+    dr_fill4(t, 192, 2814788422336516, 3940705509310475, 5066622596284431, 6192539683258387);
+    dr_fill4(t, 196, 7318456770232343, 8444373857206299, 9570290944180255, 10696208031154211);
+    dr_fill4(t, 200, 11822125118128167, 12948042205102123, 14073959292076079, 15199876379050035);
+    dr_fill4(t, 204, 16325793466023991, 17451710552997947, 18577627639971903, 19703544726945859);
+    dr_fill4(t, 208, 20829461813919815, 21955378900893771, 23081295987867727, 24207213074841683);
+    dr_fill4(t, 212, 25333130161815639, 26459047248789595, 27584964335763551, 28710881422737507);
+    dr_fill4(t, 216, 30962711301587048, 33214545475534960, 35466379649482872, 37718213823430784);
+    dr_fill4(t, 220, 39970047997378696, 42221882171326608, 45318149865406616, 48695901126328484);
+    dr_fill4(t, 224, 52073652387250352, 55451403648172220, 59392109157482696, 63895777505378519);
+    dr_fill4(t, 228, 68399445853274343, 73184589177880823, 78814174612685065, 84443760047554845);
+    dr_fill4(t, 232, 90917779002556721, 97673281524400457, 104991738294632801, 112873157903450492);
+    dr_fill4(t, 236, 121599011032400280, 130887822704902584, 141021076487602650, 151998763790500350);
+    dr_fill4(t, 240, 163820888908628518, 176487451842052689, 190279931862385279, 205198328969691825);
+    dr_fill4(t, 244, 221242643163972327, 238694353716904737, 257553460628620128, 278101438875763621);
+    dr_fill4(t, 248, 300056817776591855, 323982547284657215, 349878631694861461, 378026550279013619);
+    dr_fill4(t, 252, 408426303037113689, 441077889969161671, 476262790346835517, 514543958418720445);
+    dr_fill4(t, 256, 3659221942468612, 6755489636548624, 10414715874181147, 14355429973557288);
+    dr_fill4(t, 260, 18859094026420279, 23362762374316103, 28147909993955416, 33214536885272681);
+    dr_fill4(t, 264, 38281159481688186, 43347786373070988, 48414417559421086, 53481044450803889);
+    dr_fill4(t, 268, 58547671342186691, 63614298233569493, 68680925124952295, 73747552016335097);
+    dr_fill4(t, 272, 78814174612750603, 83599326527422748, 88665953418740014, 93451101038444863);
+    dr_fill4(t, 276, 98236248658084177, 103302871254434146, 108088018874073459, 112873166493712772);
+    dr_fill4(t, 280, 121880490304143769, 131169306271613369, 140176642967470554, 149465458934940154);
+    dr_fill4(t, 284, 158472795630797339, 167761611598266939, 180146682374652508, 193657687418339980);
+    dr_fill4(t, 288, 207450171733770940, 220961176777458413, 236723998814700317, 254738672206283609);
+    dr_fill4(t, 292, 273034824869610394, 292175398168036314, 314693739907253282, 337212081646732402);
+    dr_fill4(t, 296, 363108157466739906, 390130167554114850, 419685473906787715, 451211152342058479);
+    dr_fill4(t, 300, 486114564857857631, 523269811547866847, 563802826678667111, 607713575890257911);
+    dr_fill4(t, 304, 655002076362770583, 705668328096467267, 760838248177797627, 820511836607023811);
+    dr_fill4(t, 308, 884689093384145819, 954495935595875459, 1029932363242737023, 1112405755502988947);
+    dr_fill4(t, 312, 1200227271106367420, 1295930189138628860, 1399514526779445844, 1512106201116054476);
+    dr_fill4(t, 316, 1633705212148454756, 1764311559876646684, 1905051161387342068, 2058175833674881780);
+    dr_fill4(t, 320, 7599905976418308, 18014630440599587, 31525622599057483, 47288457521463422);
+    dr_fill4(t, 324, 64740163779494071, 83599270691143927, 103021340441379130, 123287843711877504);
+    dr_fill4(t, 328, 143835830549152200, 164946771634815506, 185776242038866524, 206887183124660903);
+    dr_fill4(t, 332, 227716653528646385, 248827594614375228, 269375585746682758, 289923572584022992);
+    dr_fill4(t, 336, 310471559421297689, 330738066986828897, 350723099575649449, 370708123574469872);
+    dr_fill4(t, 340, 390411676891481399, 410115225913525629, 429537295663826370, 448959361119159815);
+    dr_fill4(t, 344, 485551606314305115, 522425390912702174, 559299171216131937, 596172955814463460);
+    dr_fill4(t, 348, 632765265436149862, 669357570762803433, 719460812411570539, 774067786834840109);
+    dr_fill4(t, 352, 828393290576366318, 883000264999570352, 946333036715314289, 1018673209553390946);
+    dr_fill4(t, 356, 1091013382391467620, 1167857154856914789, 1258212001085526150, 1348566847315186118);
+    dr_fill4(t, 360, 1452432629866894087, 1560520670216459400, 1677897457811920393, 1804281646529714105);
+    dr_fill4(t, 364, 1943895300887943546, 2092797762624691066, 2254929827442924955, 2430572824289288155);
+    dr_fill4(t, 368, 2620008305451082331, 2822673312385869068, 3043352992711190508, 3282328825699773196);
+    dr_fill4(t, 372, 3539037852808326765, 3818265221655245325, 4120010932242691581, 4449060063468665421);
+    dr_fill4(t, 376, 4800346125881982702, 5183157798011028462, 5597495148574296398, 6047861845920730926);
+    dr_fill4(t, 380, 6534257890050332046, 7056683280963099758, 7619923166277624783, 8232421855427783631);
+    return 0;
+}
+# inv_map_table (6.3.5)
+fn vp9_fill_inv_map(t): i64 {
+    dr_fill4(t, 0, 7085649007751533575, -3837717090798044049, 289077008677332183, 940138559942690309);
+    dr_fill4(t, 4, 1591199011661942542, 2169921498189994007, 2820983053732683807, 3472043505451936040);
+    dr_fill4(t, 8, 4050765991979987505, 4701827547522677305, 5352887999241929538, 5931610485769981003);
+    dr_fill4(t, 12, 6582672041312670803, 7233732493031923036, 7812454979559974501, 8463516535102664301);
+    dr_fill4(t, 16, 9114576986821916534, -8753444600359583617, -8102383044816893817, -7451322593097641584);
+    dr_fill4(t, 20, -6872600106569590119, -6221538551026900319, -5570478099307648086, -4991755612779596621);
+    dr_fill4(t, 24, -4340694057236906821, -3689633605517654588, -3110911118989603123, -2459849563446913323);
+    dr_fill4(t, 28, -1808789111727661090, -1230066625199609625, -579005069656919825, 71492432108911096);
+    return 0;
+}
+# mv_ref_blocks (6.5.1): by the size of the block eight places, down and across, 8 bits each with their sign
+fn vp9_fill_mv_ref(t): i64 {
+    dr_fill4(t, 0, 71776119044440319, -72340168526332416, 71776119044440319, -72340168526332416);
+    dr_fill4(t, 4, 71776119044440319, -72340168526332416, 71776119044440319, -72340168526332416);
+    dr_fill4(t, 8, -1095199883520, -72057602611151360, -279275970232065, -282574521892610);
+    dr_fill4(t, 12, -71773920054738689, -144681436547514369, -1090904916224, -144958522134625793);
+    dr_fill4(t, 16, -278176458604289, -144681436547514623, -71491345566334465, -144681436547514369);
+    dr_fill4(t, 20, 216171699798802176, -71493553213079553, -71489146543144705, 216169483595546623);
+    dr_fill4(t, 24, -70926196589526017, 504402058770644991, 0, 0);
+    return 0;
+}
+# the trees (9.3.1), one behind the other as Vp9Tables has them: a byte is the next node, or 128 and the value
+fn vp9_fill_trees(t): i64 {
+    dr_fill4(t, 0, 866950079465456256, 1191218059483024002, -8970602555629336698, -9115272408574065662);
+    dr_fill4(t, 4, 180855946883662722, -9042943825797905280, 180288579539370624, 867650472725841025);
+    dr_fill4(t, 8, -8608892302522940028, -8970602555629335927, 180288579539370624, 2172682881);
+    return 0;
+}
+# }
+
+# The scan of n * n places from `at` of the table on, whose positions are the 16 bits at p: its words. kind: 0 the
+# default scan, 1 col_scan (what is above counts twice), 2 row_scan (what is on the left does); bands: coefband_4x4 or
+# coefband_8x8plus (10.2)
+fn vp9_make_scan(at, p, n, kind): i64 {
+    var c = 0;
+    while (c < (n * n)) {
+        var pos = load16(p + (c * 2));
+        var i = pos / n;
+        var j = pos % n;
+        var above = pos - n;
+        var left = pos - 1;
+        if ((i == 0) || ((j > 0) && (kind == 2))) { above = left; }
+        if ((j == 0) || ((i > 0) && (kind == 1))) { left = above; }
+        if (c == 0) { above = 0; left = 0; }
+        var band = 5;
+        if (n == 4) { band = (0x5554443333222110 >> (c * 4)) & 15; }
+        elif (c < 21) { band = 4; if (c < 10) { band = (0x3333222110 >> (c * 4)) & 15; } }
+        store64(at + (c * 8), pos | (above << 16) | (left << 32) | (band << 48));
+        c = c + 1;
+    }
+    return 0;
+}
+# The tables, once. DR_OK, or DR_ERR_OOM and none is kept: a later call tries again.
+fn vp9_tables(): i64 {
+    if (VP9_T != 0) { return DR_OK; }
+    var t = dr_alloc_process(VP9T_SIZE);
+    if (t == 0) { return DR_ERR_OOM; }
+    var raw[4096];   # bytes: the scans, then pareto_table
+    vp9_fill_scan(&raw);
+    var from = &raw;
+    var at = t + VP9T_SCAN;
+    var n = 4;
+    while (n <= 32) {
+        var kind = 0;
+        while ((kind < 3) && ((n < 32) || (kind == 0))) {
+            vp9_make_scan(at, from, n, kind);
+            from = from + (n * n * 2);
+            at = at + (n * n * 8);
+            kind = kind + 1;
+        }
+        n = n * 2;
+    }
+    vp9_fill_pareto(&raw);
+    var p = 1;
+    store64(t + VP9T_PARETO, 0);
+    while (p < 256) {   # pareto( ), 9.3.2: an even probability has the mean of the two beside it
+        var x = ((p - 1) >> 1) * 8;
+        var k = 0;
+        while (k < 8) {
+            var v = load8(&raw + x + k);
+            if ((p & 1) == 0) { v = (v + load8(&raw + x + 8 + k)) >> 1; }
+            store8(t + VP9T_PARETO + (p * 8) + k, v);
+            k = k + 1;
+        }
+        p = p + 1;
+    }
+    # (the last line of a table may write some zeros into the next one, which is filled behind it)
+    vp9_fill_kf(t + VP9T_KF_PART);
+    vp9_fill_default(t + VP9T_DEFAULT);
+    vp9_fill_q(t + VP9T_DC_Q);
+    vp9_fill_inv_map(t + VP9T_INV_MAP);
+    vp9_fill_mv_ref(t + VP9T_MV_REF);
+    vp9_fill_trees(t + VP9T_TREES);
+    VP9_T = t;
+    return DR_OK;
+}
+
+# --- vp9_prob.cyr ---
+
+# @public — drishti VP9: the probabilities a frame is read with, how often each value was read, and what the one makes
+# of the other behind the frame (VP9 6.1.2, 8.3, 8.4, 9.3.3, 10.5; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_copy, dr_fill), src/vpx_bool.cyr
+# and src/vp9_tab.cyr. Every symbol carries the vp9_ prefix.
+#
+# A CONTEXT (Vp9Probs) is one block of bytes. A frame begins with a copy of one of the four that are saved, reads what
+# it changes of it (forward), and behind it, where the header asks for it, each probability is moved from what it was
+# in the saved one towards how often its bool was 0 in this frame (backward).
+#
+# THE COUNTS (Vp9Counts) are of 32 bits: a frame of the most samples that are decoded, 2^28, has less than 2^30 of
+# anything. They are kept for every frame, also one that says it does not need them: it is a load, an addition and a
+# store, and a branch would cost as much.
+#
+# WHERE THE STANDARD IS SILENT. 9.3.4 announces a special case for more_coefs and does not describe one. There is
+# none: it is counted when it is read, as in libvpx and ffmpeg. That mv_hp and mv_class0_hp are counted where they are
+# not read, as the 1 they then are, follows from 9.3, and libvpx does it.
+
+# The probabilities, bytes. The arrays are the standard's but for coef_probs, of which each three have a fourth behind
+# them
+enum Vp9Probs {
+    VP9P_COEF       = 0;       # coef_probs [ 4 ][ 2 ][ 2 ][ 6 ][ 6 ][ 4 ]: transform size, chroma, inter, band, context
+    VP9P_YMODE      = 2304;    # y_mode_probs [ 4 ][ 9 ]
+    VP9P_UVMODE     = 2340;    # uv_mode_probs [ 10 ][ 9 ]
+    VP9P_PART       = 2430;    # partition_probs [ 16 ][ 3 ]
+    VP9P_FILTER     = 2478;    # interp_filter_probs [ 4 ][ 2 ]
+    VP9P_INTER_MODE = 2486;    # inter_mode_probs [ 7 ][ 3 ]
+    VP9P_IS_INTER   = 2507;    # is_inter_prob [ 4 ]
+    VP9P_COMP_MODE  = 2511;    # comp_mode_prob [ 5 ]
+    VP9P_SINGLE_REF = 2516;    # single_ref_prob [ 5 ][ 2 ]
+    VP9P_COMP_REF   = 2526;    # comp_ref_prob [ 5 ]
+    VP9P_TX8        = 2531;    # tx_probs [ TX_8X8 ][ 2 ][ 1 ]
+    VP9P_TX16       = 2533;    # tx_probs [ TX_16X16 ][ 2 ][ 2 ]
+    VP9P_TX32       = 2537;    # tx_probs [ TX_32X32 ][ 2 ][ 3 ]
+    VP9P_SKIP       = 2543;    # skip_prob [ 3 ]
+    VP9P_MV_JOINT   = 2546;    # mv_joint_probs [ 3 ]
+    VP9P_MV         = 2549;    # of the vectors' rows, then of their columns, VP9PV_*
+    VP9P_SIZE       = 2616;
+}
+# ...of one component of the vectors
+enum Vp9ProbsMv {
+    VP9PV_SIGN      = 0;       # mv_sign_prob
+    VP9PV_CLASS     = 1;       # mv_class_probs [ 10 ]
+    VP9PV_CLASS0    = 11;      # mv_class0_bit_prob
+    VP9PV_BITS      = 12;      # mv_bits_prob [ 10 ]
+    VP9PV_CLASS0_FR = 22;      # mv_class0_fr_probs [ 2 ][ 3 ]
+    VP9PV_FR        = 28;      # mv_fr_probs [ 3 ]
+    VP9PV_CLASS0_HP = 31;      # mv_class0_hp_prob
+    VP9PV_HP        = 32;      # mv_hp_prob
+    VP9PV_SIZE      = 33;
+}
+# How often each value was read (8.3), 32 bits each
+enum Vp9Counts {
+    VP9C_TOKEN      = 0;       # by coef_probs' contexts [ 576 ][ 4 ]: a token of 0, of 1, any other; and no more_coefs
+    VP9C_MORE       = 9216;    # [ 576 ]: how often more_coefs was read
+    VP9C_YMODE      = 11520;   # [ 4 ][ 10 ]
+    VP9C_UVMODE     = 11680;   # [ 10 ][ 10 ]
+    VP9C_PART       = 12080;   # [ 16 ][ 4 ]
+    VP9C_FILTER     = 12336;   # [ 4 ][ 3 ]
+    VP9C_INTER_MODE = 12384;   # [ 7 ][ 4 ]
+    VP9C_IS_INTER   = 12496;   # [ 4 ][ 2 ]
+    VP9C_COMP_MODE  = 12528;   # [ 5 ][ 2 ]
+    VP9C_SINGLE_REF = 12568;   # [ 5 ][ 2 ][ 2 ]
+    VP9C_COMP_REF   = 12648;   # [ 5 ][ 2 ]
+    VP9C_TX8        = 12688;   # [ 2 ][ 2 ]
+    VP9C_TX16       = 12704;   # [ 2 ][ 3 ]
+    VP9C_TX32       = 12728;   # [ 2 ][ 4 ]
+    VP9C_SKIP       = 12760;   # [ 3 ][ 2 ]
+    VP9C_MV_JOINT   = 12784;   # [ 4 ]
+    VP9C_MV         = 12800;   # of the rows, then of the columns, VP9CV_*
+    VP9C_SIZE       = 13232;
+}
+enum Vp9CountsMv {
+    VP9CV_SIGN      = 0;       # [ 2 ]
+    VP9CV_CLASS     = 8;       # [ 11 ]
+    VP9CV_CLASS0    = 52;      # [ 2 ]
+    VP9CV_BITS      = 60;      # [ 10 ][ 2 ]
+    VP9CV_CLASS0_FR = 140;     # [ 2 ][ 4 ]
+    VP9CV_FR        = 172;     # [ 4 ]
+    VP9CV_CLASS0_HP = 188;     # [ 2 ]
+    VP9CV_HP        = 196;     # [ 2 ]
+    VP9CV_SIZE      = 216;     # (12 bytes more than there are, so that a component begins at a multiple of 8)
+}
+
+# 9.3.3: a value of the tree `tree` (VP9TR_*) by the probabilities at p
+fn vp9_read_tree(b, tree, p): i64 {
+    tree = VP9_T + VP9T_TREES + tree;
+    var n = 0;
+    while (n < 128) { n = load8(tree + n + vbool_dec_bool(b, load8(p + (n >> 1)))); }
+    return n - 128;
+}
+# One more of the value v of those counted at c
+fn vp9_count(c, v): i64 {
+    c = c + (v * 4);
+    store32(c, load32(c) + 1);
+    return 0;
+}
+# ...and v, a bool or a tree's value that has just been read
+fn vp9_counted(c, v): i64 {
+    c = c + (v * 4);
+    store32(c, load32(c) + 1);
+    return v;
+}
+
+# 8.4.1, merge_prob( ): what a probability is moved to by a bool that was 0 n0 times and 1 n1 times; most: countSat
+fn vp9_merge_prob(pre, n0, n1, most, factor): i64 {
+    var den = n0 + n1;
+    if (den == 0) { return pre; }
+    var prob = ((n0 * 256) + (den >> 1)) / den;
+    if (prob < 1) { prob = 1; }
+    if (prob > 255) { prob = 255; }
+    if (den < most) { factor = (factor * den) / most; }
+    return ((pre * (256 - factor)) + (prob * factor) + 128) >> 8;
+}
+# 8.4.2, merge_probs( ) from the node i of a tree on: from the probabilities at pre into those at p. How often the node
+# was read. (The deepest tree has eleven leaves.)
+fn vp9_merge_tree(tree, i, pre, p, c): i64 {
+    var n = load8(tree + i);
+    var n0 = 0;
+    if (n >= 128) { n0 = load32(c + ((n - 128) * 4)); } else { n0 = vp9_merge_tree(tree, n, pre, p, c); }
+    n = load8(tree + i + 1);
+    var n1 = 0;
+    if (n >= 128) { n1 = load32(c + ((n - 128) * 4)); } else { n1 = vp9_merge_tree(tree, n, pre, p, c); }
+    i = i >> 1;
+    store8(p + i, vp9_merge_prob(load8(pre + i), n0, n1, 20, 128));   # COUNT_SAT, MAX_UPDATE_FACTOR
+    return n0 + n1;
+}
+# ...of `sets` sets at `at` of a context, each of n probabilities, whose tree has one leaf more; their counts at c
+fn vp9_adapt_sets(tree, pre, p, at, c, sets, n): i64 {
+    pre = pre + at;
+    p = p + at;
+    while (sets > 0) {
+        vp9_merge_tree(VP9_T + VP9T_TREES + tree, 0, pre, p, c);
+        pre = pre + n;
+        p = p + n;
+        c = c + ((n + 1) * 4);
+        sets = sets - 1;
+    }
+    return 0;
+}
+
+# 8.4.3: coef_probs of the context p, from those of the saved one it began as
+fn vp9_adapt_coefs(pre, p, c, factor): i64 {
+    var more = c + VP9C_MORE;
+    var i = 0;
+    while (i < 576) {
+        var n0 = load32(c);
+        var n1 = load32(c + 4);
+        var n2 = load32(c + 8);
+        var none = load32(c + 12);
+        store8(p, vp9_merge_prob(load8(pre), none, load32(more) - none, 24, factor));
+        store8(p + 1, vp9_merge_prob(load8(pre + 1), n0, n1 + n2, 24, factor));
+        store8(p + 2, vp9_merge_prob(load8(pre + 2), n1, n2, 24, factor));
+        pre = pre + 4;
+        p = p + 4;
+        c = c + 16;
+        more = more + 4;
+        i = i + 1;
+    }
+    return 0;
+}
+# 8.4.4: all others. switchable: whether the frame's filter is; select: whether its tx_mode is TX_MODE_SELECT; hp:
+# allow_high_precision_mv. What none of its blocks says is as in the saved context
+fn vp9_adapt_others(pre, p, c, switchable, select, hp): i64 {
+    dr_copy(p + VP9P_YMODE, pre + VP9P_YMODE, VP9P_SIZE - VP9P_YMODE);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_IS_INTER, c + VP9C_IS_INTER, 4, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_COMP_MODE, c + VP9C_COMP_MODE, 5, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_COMP_REF, c + VP9C_COMP_REF, 5, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_SINGLE_REF, c + VP9C_SINGLE_REF, 10, 1);
+    vp9_adapt_sets(VP9TR_INTER_MODE, pre, p, VP9P_INTER_MODE, c + VP9C_INTER_MODE, 7, 3);
+    vp9_adapt_sets(VP9TR_INTRA_MODE, pre, p, VP9P_YMODE, c + VP9C_YMODE, 4, 9);
+    vp9_adapt_sets(VP9TR_INTRA_MODE, pre, p, VP9P_UVMODE, c + VP9C_UVMODE, 10, 9);
+    vp9_adapt_sets(VP9TR_PARTITION, pre, p, VP9P_PART, c + VP9C_PART, 16, 3);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_SKIP, c + VP9C_SKIP, 3, 1);
+    if (switchable != 0) { vp9_adapt_sets(VP9TR_FILTER, pre, p, VP9P_FILTER, c + VP9C_FILTER, 4, 2); }
+    if (select != 0) {
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_TX8, c + VP9C_TX8, 2, 1);
+        vp9_adapt_sets(VP9TR_TX16, pre, p, VP9P_TX16, c + VP9C_TX16, 2, 2);
+        vp9_adapt_sets(VP9TR_TX32, pre, p, VP9P_TX32, c + VP9C_TX32, 2, 3);
+    }
+    vp9_adapt_sets(VP9TR_MV_JOINT, pre, p, VP9P_MV_JOINT, c + VP9C_MV_JOINT, 1, 3);
+    pre = pre + VP9P_MV;
+    p = p + VP9P_MV;
+    c = c + VP9C_MV;
+    var i = 0;
+    while (i < 2) {
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_SIGN, c + VP9CV_SIGN, 1, 1);
+        vp9_adapt_sets(VP9TR_MV_CLASS, pre, p, VP9PV_CLASS, c + VP9CV_CLASS, 1, 10);
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_CLASS0, c + VP9CV_CLASS0, 1, 1);
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_BITS, c + VP9CV_BITS, 10, 1);
+        vp9_adapt_sets(VP9TR_MV_FR, pre, p, VP9PV_CLASS0_FR, c + VP9CV_CLASS0_FR, 2, 3);
+        vp9_adapt_sets(VP9TR_MV_FR, pre, p, VP9PV_FR, c + VP9CV_FR, 1, 3);
+        if (hp != 0) {
+            vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_CLASS0_HP, c + VP9CV_CLASS0_HP, 1, 1);
+            vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_HP, c + VP9CV_HP, 1, 1);
+        }
+        pre = pre + VP9PV_SIZE;
+        p = p + VP9PV_SIZE;
+        c = c + VP9CV_SIZE;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# --- vp9_hdr.cyr ---
+
+# @public — drishti VP9: what a chunk holds (Annex B), the two headers of a frame (6.2, 6.3), and what of them a decoder
+# keeps from one frame to the next (7.2, 8.10; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/vpx_bool.cyr,
+# src/vp9.cyr (the front of the uncompressed header), src/vp9_tab.cyr and src/vp9_prob.cyr. Every symbol carries the
+# vp9_ prefix.
+#
+# WHAT STAYS (Vp9State): the format of the last key or intra-only frame; the loop filter's deltas; the features of the
+# segments; the four saved contexts; and of each of the eight frames that later ones may refer to its size and format.
+# setup_past_independence( ) (7.2) begins the deltas, the features and the contexts anew: at a key frame, an
+# intra-only one and one that is error resilient.
+#
+# WHAT IS REFUSED: each thing of which the standard says that a stream shall not have it and that would leave the
+# parse without a meaning: a frame that is not there to refer to or to show, three references of which none has a size
+# that can be scaled or one has another format (7.2.5), a context that no frame saved (8.2), a deltaProb of 255 cannot
+# be written. libvpx refuses the same. Not looked at, and by libvpx neither: the zero bits that fill the last byte of
+# the header (6.1.1).
+#
+# SIZES: a side may be of 65536 samples; how many samples a frame may have in all is the decoder's to say.
+
+enum Vp9HdrErr {
+    VP9_ERR_NO_KEY_FRAME = 77;   # it needs a frame before it, and none was decoded: passed over, nothing stops
+    VP9_ERR_NO_REF       = 78;   # it names a frame to refer to or to show that is not there (8.2)
+    VP9_ERR_BAD_REF      = 79;   # no reference has a size that can be scaled (7.2.5), or a block's has not
+    # (8.5.2.3), or one has another format (7.2)
+    VP9_ERR_NO_PROBS     = 80;   # its probabilities are of a context that no frame saved (8.2)
+    VP9_ERR_BAD_BOOLS    = 81;   # the marker bit of a bool decoder is 1 (9.2.1), or behind its last bool is
+    # something else than zeros (9.2.3)
+}
+
+enum Vp9State {
+    # +0 to +127: Vp9FrameHdr (src/vp9.cyr); its format and size stay until a frame says others
+    VP9S_PROFILE     = 0;
+    VP9S_EXISTING    = 8;      # show_existing_frame,
+    VP9S_SHOWN       = 16;     # and frame_to_show_map_idx
+    VP9S_TYPE        = 24;     # frame_type: VP9_KEY_FRAME, VP9_NON_KEY_FRAME
+    VP9S_SHOW        = 32;     # show_frame
+    VP9S_RESILIENT   = 40;     # error_resilient_mode
+    VP9S_DEPTH       = 48;     # BitDepth
+    VP9S_COLOR       = 56;     # color_space
+    VP9S_RANGE       = 64;     # color_range
+    VP9S_SSX         = 72;     # subsampling_x, _y
+    VP9S_SSY         = 80;
+    VP9S_W           = 88;     # FrameWidth, FrameHeight
+    VP9S_H           = 96;
+    VP9S_RENDER_W    = 104;    # renderWidth, renderHeight
+    VP9S_RENDER_H    = 112;
+    VP9S_INTRA_ONLY  = 128;    # intra_only
+    VP9S_INTRA       = 136;    # FrameIsIntra
+    VP9S_RESET       = 144;    # reset_frame_context
+    VP9S_REFRESH     = 152;    # refresh_frame_flags
+    VP9S_INDEX       = 160;    # ref_frame_idx [ 3 ], 0 in an intra frame
+    VP9S_BIAS        = 184;    # ref_frame_sign_bias [ 4 ], by the reference: 1 last, 2 golden, 3 altref
+    VP9S_HP          = 216;    # allow_high_precision_mv
+    VP9S_FILTER      = 224;    # interpolation_filter: 0 EIGHTTAP, 1 _SMOOTH, 2 _SHARP, 3 BILINEAR, 4 SWITCHABLE
+    VP9S_REFRESH_CTX = 232;    # refresh_frame_context
+    VP9S_PARALLEL    = 240;    # frame_parallel_decoding_mode
+    VP9S_CTX         = 248;    # frame_context_idx
+    VP9S_LEVEL       = 256;    # loop_filter_level (6.2.8)
+    VP9S_SHARP       = 264;    # loop_filter_sharpness
+    VP9S_DELTA       = 272;    # loop_filter_delta_enabled
+    VP9S_REF_DELTA   = 280;    # loop_filter_ref_deltas [ 4 ]
+    VP9S_MODE_DELTA  = 312;    # loop_filter_mode_deltas [ 2 ]
+    VP9S_Q           = 328;    # base_q_idx (6.2.9)
+    VP9S_Q_DELTA     = 336;    # delta_q_y_dc, delta_q_uv_dc, delta_q_uv_ac [ 3 ]
+    VP9S_LOSSLESS    = 360;    # Lossless
+    VP9S_SEG         = 368;    # segmentation_enabled (6.2.11)
+    VP9S_SEG_MAP     = 376;    # segmentation_update_map, 0 without segments
+    VP9S_SEG_TIME    = 384;    # segmentation_temporal_update, 0 without a new map
+    VP9S_SEG_ABS     = 392;    # segmentation_abs_or_delta_update: 1 values, 0 what is added to the frame's
+    VP9S_SEG_TREE    = 400;    # segmentation_tree_probs [ 7 ], bytes
+    VP9S_SEG_PRED    = 408;    # segmentation_pred_prob [ 3 ], bytes
+    VP9S_SEG_HAS     = 416;    # FeatureEnabled [ 8 ], bytes: bit j feature j, VP9SF_*
+    VP9S_SEG_DATA    = 424;    # FeatureData [ 8 ][ 4 ], 16 bits each with their sign
+    VP9S_TILE_COLS   = 488;    # tile_cols_log2, tile_rows_log2 (6.2.13)
+    VP9S_TILE_ROWS   = 496;
+    VP9S_HDR_SIZE    = 504;    # header_size_in_bytes
+    VP9S_COLS        = 512;    # MiCols, MiRows (6.2.6)
+    VP9S_ROWS        = 520;
+    VP9S_TX_MODE     = 528;    # tx_mode: 4 TX_MODE_SELECT (6.3.1)
+    VP9S_REF_MODE    = 536;    # reference_mode: 0 single, 1 compound, 2 each block says (6.3.12)
+    VP9S_FIXED       = 544;    # CompFixedRef, CompVarRef [ 2 ] (6.3.18), where blocks may have two references
+    VP9S_VAR         = 552;
+    VP9S_LAST_TYPE   = 568;    # LastFrameType
+    VP9S_LAST_SHOW   = 576;    # 7.2.6: show_frame, and the size, of the last frame that had one
+    VP9S_LAST_W      = 584;
+    VP9S_LAST_H      = 592;
+    VP9S_USE_PREV    = 600;    # UsePrevFrameMvs
+    VP9S_CLEAR_MAP   = 608;    # 1 when PrevSegmentIds are to be 0 before this frame is read (7.2, 7.2.6)
+    VP9S_SLOTS       = 616;    # the frames that may be referred to (8.10) [ 8 ], VP9SL_*
+    VP9S_SAVED_ANY   = 936;    # bit i: the saved context i is there
+    VP9S_FITS        = 944;    # bit i: reference i (1 last, 2 golden, 3 altref) has a size that can be scaled
+    VP9S_PROBS       = 952;    # the context this frame is read with (Vp9Probs)
+    VP9S_SAVED       = 3568;   # the saved ones [ 4 ]
+    VP9S_COUNTS      = 14032;  # Vp9Counts
+    VP9S_SIZE        = 27264;
+}
+# A segment's features (6.2.11)
+enum Vp9Feature {
+    VP9SF_Q    = 0;    # SEG_LVL_ALT_Q
+    VP9SF_L    = 1;    # SEG_LVL_ALT_L
+    VP9SF_REF  = 2;    # SEG_LVL_REF_FRAME
+    VP9SF_SKIP = 3;    # SEG_LVL_SKIP
+}
+enum Vp9Slot {
+    VP9SL_THERE  = 0;    # 1 when a frame is there
+    VP9SL_W      = 8;    # RefFrameWidth, RefFrameHeight
+    VP9SL_H      = 16;
+    VP9SL_FORMAT = 24;   # its BitDepth, and bits 8 and 9 its subsampling
+    VP9SL_SIZE   = 40;
+}
+
+# A new state: nothing decoded
+fn vp9_state_init(s): i64 {
+    dr_fill(s, 0, VP9S_SIZE);
+    return s;
+}
+
+# ================================================================ a chunk (Annex B)
+
+# What of buf[ 0..len ) are frames: how many (at most 8), and for each two i64 at out [ 8 ][ 2 ]: where it begins and
+# how many bytes it has. A chunk without a superframe index is one frame (B.4), also where its last byte looks like
+# one and the first of the index does not agree. DR_ERR_TRUNCATED at *out_err, and 0, for an index whose frames are
+# more than is there, or that has one of no bytes.
+fn vp9_superframe(buf, len, out, out_err): i64 {
+    store64(out_err, DR_OK);
+    if ((buf == 0) || (len < 1)) {
+        if ((buf == 0) && (len != 0)) { store64(out_err, DR_ERR_BOUNDS); }
+        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); }
+        return 0;
+    }
+    store64(out, 0);
+    store64(out + 8, len);
+    var mark = load8(buf + len - 1);
+    if ((mark & 0xE0) != 0xC0) { return 1; }
+    var n = (mark & 7) + 1;
+    var bytes = ((mark >> 3) & 3) + 1;
+    var end = len - 2 - (n * bytes);
+    if (end < 0) { return 1; }
+    if (load8(buf + end) != mark) { return 1; }
+    var p = buf + end + 1;
+    var at = 0;
+    var i = 0;
+    while (i < n) {
+        var size = 0;
+        var k = 0;
+        while (k < bytes) { size = size | (load8(p) << (k * 8)); p = p + 1; k = k + 1; }
+        if ((size == 0) || (size > (end - at))) { store64(out_err, DR_ERR_TRUNCATED); return 0; }
+        store64(out + (i * 16), at);
+        store64(out + (i * 16) + 8, size);
+        at = at + size;
+        i = i + 1;
+    }
+    return n;
+}
+
+# ================================================================ the uncompressed header (6.2)
+
+# s( n ) (4.10.2): a value of n bits, then its sign
+fn vp9_read_signed(br, n): i64 {
+    var v = dr_br_read_bits(br, n);
+    if (dr_br_read_bit(br) != 0) { return 0 - v; }
+    return v;
+}
+# compute_image_size( ), 6.2.6 and 7.2.6
+fn vp9_image_size(s): i64 {
+    var w = load64(s + VP9S_W);
+    var h = load64(s + VP9S_H);
+    var same = (w == load64(s + VP9S_LAST_W)) && (h == load64(s + VP9S_LAST_H));
+    if (same == 0) { store64(s + VP9S_CLEAR_MAP, 1); }
+    store64(s + VP9S_COLS, (w + 7) >> 3);
+    store64(s + VP9S_ROWS, (h + 7) >> 3);
+    store64(s + VP9S_USE_PREV, (same != 0) && (load64(s + VP9S_LAST_SHOW) != 0) && (load64(s + VP9S_RESILIENT) == 0)
+      && (load64(s + VP9S_INTRA) == 0));
+    store64(s + VP9S_LAST_W, w);
+    store64(s + VP9S_LAST_H, h);
+    store64(s + VP9S_LAST_SHOW, load64(s + VP9S_SHOW));
+    return 0;
+}
+# The format of a frame as a slot keeps it
+fn vp9_format(s): i64 {
+    return load64(s + VP9S_DEPTH) | (load64(s + VP9S_SSX) << 8) | (load64(s + VP9S_SSY) << 9);
+}
+# The slot of reference i (0 last, 1 golden, 2 altref)
+fn vp9_slot(s, i): i64 {
+    return s + VP9S_SLOTS + (load64(s + VP9S_INDEX + (i * 8)) * VP9SL_SIZE);
+}
+# frame_size_with_refs( ), 6.2.5, and what 7.2 and 7.2.5 ask of the references
+fn vp9_read_size_with_refs(s, br): i64 {
+    var i = 0;
+    var found = 0;
+    while ((i < 3) && (found == 0)) {
+        found = dr_br_read_bit(br);
+        if (found != 0) {
+            store64(s + VP9S_W, load64(vp9_slot(s, i) + VP9SL_W));
+            store64(s + VP9S_H, load64(vp9_slot(s, i) + VP9SL_H));
+        }
+        i = i + 1;
+    }
+    if (found == 0) { vp9_read_size(s, br); }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    var w = load64(s + VP9S_W);
+    var h = load64(s + VP9S_H);
+    var fits = 0;
+    i = 0;
+    while (i < 3) {
+        var r = vp9_slot(s, i);
+        if (load64(r + VP9SL_FORMAT) != vp9_format(s)) { return VP9_ERR_BAD_REF; }
+        var rw = load64(r + VP9SL_W);
+        var rh = load64(r + VP9SL_H);
+        if (((2 * w) >= rw) && ((2 * h) >= rh) && (w <= (16 * rw)) && (h <= (16 * rh))) { fits = fits | (2 << i); }
+        i = i + 1;
+    }
+    if (fits == 0) { return VP9_ERR_BAD_REF; }
+    store64(s + VP9S_FITS, fits);
+    return vp9_read_render(s, br);
+}
+# setup_past_independence( ), 7.2, and which contexts begin anew with it (6.2)
+fn vp9_past_independence(s): i64 {
+    dr_fill(s + VP9S_SEG_HAS, 0, 8);
+    dr_fill(s + VP9S_SEG_DATA, 0, 64);
+    store64(s + VP9S_SEG_ABS, 0);
+    store64(s + VP9S_CLEAR_MAP, 1);
+    store64(s + VP9S_REF_DELTA, 1);
+    store64(s + VP9S_REF_DELTA + 8, 0);
+    store64(s + VP9S_REF_DELTA + 16, 0 - 1);
+    store64(s + VP9S_REF_DELTA + 24, 0 - 1);
+    store64(s + VP9S_MODE_DELTA, 0);
+    store64(s + VP9S_MODE_DELTA + 8, 0);
+    dr_fill(s + VP9S_BIAS, 0, 32);
+    var first = load64(s + VP9S_CTX);
+    var n = 0;
+    if (load64(s + VP9S_RESET) == 2) { n = 1; }
+    if ((load64(s + VP9S_TYPE) == VP9_KEY_FRAME) || (load64(s + VP9S_RESILIENT) != 0)
+      || (load64(s + VP9S_RESET) == 3)) {
+        first = 0;
+        n = 4;
+    }
+    while (n > 0) {
+        dr_copy(s + VP9S_SAVED + (first * VP9P_SIZE), VP9_T + VP9T_DEFAULT, VP9P_SIZE);
+        store64(s + VP9S_SAVED_ANY, load64(s + VP9S_SAVED_ANY) | (1 << first));
+        first = first + 1;
+        n = n - 1;
+    }
+    store64(s + VP9S_CTX, 0);
+    return 0;
+}
+# loop_filter_params( ), 6.2.8
+fn vp9_read_loop_filter(s, br): i64 {
+    store64(s + VP9S_LEVEL, dr_br_read_bits(br, 6));
+    store64(s + VP9S_SHARP, dr_br_read_bits(br, 3));
+    store64(s + VP9S_DELTA, dr_br_read_bit(br));
+    if (load64(s + VP9S_DELTA) == 0) { return 0; }
+    if (dr_br_read_bit(br) == 0) { return 0; }
+    var i = 0;
+    while (i < 6) {   # the four of the references, then the two of the modes
+        if (dr_br_read_bit(br) != 0) { store64(s + VP9S_REF_DELTA + (i * 8), vp9_read_signed(br, 6)); }
+        i = i + 1;
+    }
+    return 0;
+}
+# quantization_params( ), 6.2.9
+fn vp9_read_quant(s, br): i64 {
+    store64(s + VP9S_Q, dr_br_read_bits(br, 8));
+    var any = load64(s + VP9S_Q);
+    var i = 0;
+    while (i < 3) {   # read_delta_q( ), 6.2.10
+        var v = 0;
+        if (dr_br_read_bit(br) != 0) { v = vp9_read_signed(br, 4); }
+        store64(s + VP9S_Q_DELTA + (i * 8), v);
+        any = any | v;
+        i = i + 1;
+    }
+    store64(s + VP9S_LOSSLESS, any == 0);
+    return 0;
+}
+# read_prob( ), 6.2.12
+fn vp9_read_prob(br): i64 {
+    if (dr_br_read_bit(br) == 0) { return 255; }
+    return dr_br_read_bits(br, 8);
+}
+# segmentation_params( ), 6.2.11
+fn vp9_read_segments(s, br): i64 {
+    store64(s + VP9S_SEG_MAP, 0);
+    store64(s + VP9S_SEG_TIME, 0);
+    store64(s + VP9S_SEG, dr_br_read_bit(br));
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    var i = 0;
+    if (dr_br_read_bit(br) != 0) {
+        store64(s + VP9S_SEG_MAP, 1);
+        while (i < 7) { store8(s + VP9S_SEG_TREE + i, vp9_read_prob(br)); i = i + 1; }
+        var time = dr_br_read_bit(br);
+        store64(s + VP9S_SEG_TIME, time);
+        i = 0;
+        while (i < 3) {
+            var p = 255;
+            if (time != 0) { p = vp9_read_prob(br); }
+            store8(s + VP9S_SEG_PRED + i, p);
+            i = i + 1;
+        }
+    }
+    if (dr_br_read_bit(br) == 0) { return 0; }
+    store64(s + VP9S_SEG_ABS, dr_br_read_bit(br));
+    i = 0;
+    while (i < 8) {
+        var has = 0;
+        var j = 0;
+        while (j < 4) {
+            var v = 0;
+            if (dr_br_read_bit(br) != 0) {
+                has = has | (1 << j);
+                v = dr_br_read_bits(br, (0x0268 >> (j * 4)) & 15);       # segmentation_feature_bits
+                if ((j < 2) && (dr_br_read_bit(br) != 0)) { v = 0 - v; }   # segmentation_feature_signed
+            }
+            store16(s + VP9S_SEG_DATA + (i * 8) + (j * 2), v);
+            j = j + 1;
+        }
+        store8(s + VP9S_SEG_HAS + i, has);
+        i = i + 1;
+    }
+    return 0;
+}
+# tile_info( ), 6.2.13, 6.2.14. DR_ERR_BAD_HEADER for more than 64 columns, which only a frame wider than 32768 can
+# ask for (7.2.11)
+fn vp9_read_tiles(s, br): i64 {
+    var wide = (load64(s + VP9S_COLS) + 7) >> 3;   # Sb64Cols
+    var n = 0;
+    while ((64 << n) < wide) { n = n + 1; }
+    var most = 1;
+    while ((wide >> most) >= 4) { most = most + 1; }
+    while ((n < (most - 1)) && (dr_br_read_bit(br) != 0)) { n = n + 1; }
+    store64(s + VP9S_TILE_COLS, n);
+    if (n > 6) { return DR_ERR_BAD_HEADER; }
+    n = dr_br_read_bit(br);
+    if (n != 0) { n = 1 + dr_br_read_bit(br); }
+    store64(s + VP9S_TILE_ROWS, n);
+    return DR_OK;
+}
+
+# uncompressed_header( ), 6.2, into the state s. DR_OK or what is wrong with it. With show_existing_frame nothing else
+# of the state changes.
+fn vp9_read_uncompressed(s, br): i64 {
+    var type = load64(s + VP9S_TYPE);
+    var e = vp9_read_front(s, br);
+    if (e != DR_OK) { return e; }
+    if (load64(s + VP9S_EXISTING) != 0) {
+        if (load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE)) == 0) { return VP9_ERR_NO_REF; }
+        return DR_OK;
+    }
+    store64(s + VP9S_LAST_TYPE, type);
+    store64(s + VP9S_CLEAR_MAP, 0);
+    store64(s + VP9S_INTRA_ONLY, 0);
+    store64(s + VP9S_INTRA, 1);
+    store64(s + VP9S_RESET, 0);
+    store64(s + VP9S_REFRESH, 255);
+    store64(s + VP9S_HP, 0);
+    store64(s + VP9S_FILTER, 0);
+    dr_fill(s + VP9S_INDEX, 0, 56);   # and ref_frame_sign_bias
+    var i = 0;
+    if (load64(s + VP9S_TYPE) != VP9_KEY_FRAME) {
+        if (load64(s + VP9S_SHOW) == 0) { store64(s + VP9S_INTRA_ONLY, dr_br_read_bit(br)); }
+        store64(s + VP9S_INTRA, load64(s + VP9S_INTRA_ONLY));
+        if (load64(s + VP9S_RESILIENT) == 0) { store64(s + VP9S_RESET, dr_br_read_bits(br, 2)); }
+        if (load64(s + VP9S_INTRA_ONLY) != 0) {
+            e = vp9_read_sync(br);
+            if (e != DR_OK) { return e; }
+            if (load64(s + VP9S_PROFILE) > 0) { e = vp9_read_color(s, br); }
+            else {
+                store64(s + VP9S_DEPTH, 8);
+                store64(s + VP9S_COLOR, VP9_CS_BT_601);
+                store64(s + VP9S_RANGE, 0);
+                store64(s + VP9S_SSX, 1);
+                store64(s + VP9S_SSY, 1);
+            }
+            store64(s + VP9S_REFRESH, dr_br_read_bits(br, 8));
+            if (e == DR_OK) { e = vp9_read_size(s, br); }
+            if (e == DR_OK) { e = vp9_read_render(s, br); }
+        } else {
+            store64(s + VP9S_REFRESH, dr_br_read_bits(br, 8));
+            while (i < 3) {
+                store64(s + VP9S_INDEX + (i * 8), dr_br_read_bits(br, 3));
+                store64(s + VP9S_BIAS + 8 + (i * 8), dr_br_read_bit(br));
+                if (load64(vp9_slot(s, i)) == 0) { return VP9_ERR_NO_REF; }
+                i = i + 1;
+            }
+            e = vp9_read_size_with_refs(s, br);
+            store64(s + VP9S_HP, dr_br_read_bit(br));
+            if (dr_br_read_bit(br) != 0) { store64(s + VP9S_FILTER, 4); }
+            else { store64(s + VP9S_FILTER, (0x3201 >> (dr_br_read_bits(br, 2) * 4)) & 15); }   # literal_to_type
+        }
+        if (e != DR_OK) { return e; }
+    }
+    vp9_image_size(s);
+    store64(s + VP9S_REFRESH_CTX, 0);
+    store64(s + VP9S_PARALLEL, 1);
+    if (load64(s + VP9S_RESILIENT) == 0) {
+        store64(s + VP9S_REFRESH_CTX, dr_br_read_bit(br));
+        store64(s + VP9S_PARALLEL, dr_br_read_bit(br));
+    }
+    store64(s + VP9S_CTX, dr_br_read_bits(br, 2));
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if ((load64(s + VP9S_INTRA) != 0) || (load64(s + VP9S_RESILIENT) != 0)) { vp9_past_independence(s); }
+    vp9_read_loop_filter(s, br);
+    vp9_read_quant(s, br);
+    vp9_read_segments(s, br);
+    e = vp9_read_tiles(s, br);
+    if ((e != DR_OK) && (dr_br_err(br) == DR_OK)) { return e; }
+    store64(s + VP9S_HDR_SIZE, dr_br_read_bits(br, 16));
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    # (as libvpx: only a frame that is shown again has none)
+    if (load64(s + VP9S_HDR_SIZE) == 0) { return DR_ERR_BAD_HEADER; }
+    return DR_OK;
+}
+
+# ================================================================ the compressed header (6.3)
+
+# diff_update_prob( ), 6.3.3 to 6.3.6, of n probabilities at p
+fn vp9_diff_probs(b, p, n): i64 {
+    var end = p + n;
+    while (p < end) {
+        if (vbool_dec_bool(b, 252) != 0) {
+            var v = 0;   # decode_term_subexp( )
+            if (vbool_dec_bool(b, 128) == 0) { v = vbool_dec_literal(b, 4); }
+            elif (vbool_dec_bool(b, 128) == 0) { v = 16 + vbool_dec_literal(b, 4); }
+            elif (vbool_dec_bool(b, 128) == 0) { v = 32 + vbool_dec_literal(b, 5); }
+            else {
+                v = vbool_dec_literal(b, 7);
+                if (v < 65) { v = v + 64; } else { v = (v << 1) - 1 + vbool_dec_bool(b, 128); }   # at most 254
+            }
+            v = load8(VP9_T + VP9T_INV_MAP + v);   # inv_remap_prob( )
+            var m = load8(p) - 1;
+            var far = (m << 1) > 255;
+            if (far != 0) { m = 254 - m; }
+            if (v <= (2 * m)) {   # inv_recenter_nonneg( )
+                if ((v & 1) != 0) { v = m - ((v + 1) >> 1); } else { v = m + (v >> 1); }
+            }
+            if (far != 0) { v = 255 - v; } else { v = 1 + v; }
+            store8(p, v);
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+# update_mv_prob( ), 6.3.17, of n probabilities at p
+fn vp9_mv_probs(b, p, n): i64 {
+    var end = p + n;
+    while (p < end) {
+        if (vbool_dec_bool(b, 252) != 0) { store8(p, (vbool_dec_literal(b, 7) << 1) | 1); }
+        p = p + 1;
+    }
+    return 0;
+}
+# read_coef_probs( ), 6.3.7
+fn vp9_read_coef_probs(b, p, most): i64 {
+    var size = 0;
+    while (size <= most) {
+        if (vbool_dec_bool(b, 128) != 0) {
+            var i = 0;
+            while (i < 144) {   # [ 2 ][ 2 ][ 6 ][ 6 ]; band 0 has three contexts
+                if ((i % 36) == 3) { i = i + 3; }
+                vp9_diff_probs(b, p + (i * 4), 3);
+                i = i + 1;
+            }
+        }
+        p = p + 576;
+        size = size + 1;
+    }
+    return 0;
+}
+# frame_reference_mode( ), 6.3.12, with setup_compound_reference_mode( ), 6.3.18
+fn vp9_read_reference_mode(s, b): i64 {
+    var last = load64(s + VP9S_BIAS + 8);
+    var golden = load64(s + VP9S_BIAS + 16);
+    var altref = load64(s + VP9S_BIAS + 24);
+    if ((golden == last) && (altref == last)) { return 0; }
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    var mode = 1 + vbool_dec_bool(b, 128);
+    var fixed = 1;
+    if (last == golden) { fixed = 3; } elif (last == altref) { fixed = 2; }
+    store64(s + VP9S_FIXED, fixed);
+    var first = 1;
+    if (fixed == 1) { first = 2; }
+    var second = 3;
+    if (fixed == 3) { second = 2; }
+    store64(s + VP9S_VAR, first);
+    store64(s + VP9S_VAR + 8, second);
+    return mode;
+}
+# compressed_header( ), 6.3, by the bool decoder b, into the context VP9S_PROBS. What is wrong with its bools is the
+# decoder's to say
+fn vp9_read_compressed(s, b): i64 {
+    var p = s + VP9S_PROBS;
+    var mode = 0;
+    if (load64(s + VP9S_LOSSLESS) == 0) {   # read_tx_mode( ), 6.3.1
+        mode = vbool_dec_literal(b, 2);
+        if (mode == 3) { mode = 3 + vbool_dec_bool(b, 128); }
+    }
+    store64(s + VP9S_TX_MODE, mode);
+    store64(s + VP9S_REF_MODE, 0);
+    if (mode == 4) {
+        vp9_diff_probs(b, p + VP9P_TX8, 12);   # those of 16x16 and 32x32 stand behind them
+        mode = 3;
+    }
+    vp9_read_coef_probs(b, p + VP9P_COEF, mode);
+    vp9_diff_probs(b, p + VP9P_SKIP, 3);
+    if (load64(s + VP9S_INTRA) != 0) { return 0; }
+    vp9_diff_probs(b, p + VP9P_INTER_MODE, 21);
+    if (load64(s + VP9S_FILTER) == 4) { vp9_diff_probs(b, p + VP9P_FILTER, 8); }
+    vp9_diff_probs(b, p + VP9P_IS_INTER, 4);
+    mode = vp9_read_reference_mode(s, b);
+    store64(s + VP9S_REF_MODE, mode);
+    if (mode == 2) { vp9_diff_probs(b, p + VP9P_COMP_MODE, 5); }   # frame_reference_mode_probs( ), 6.3.13
+    if (mode != 1) { vp9_diff_probs(b, p + VP9P_SINGLE_REF, 10); }
+    if (mode != 0) { vp9_diff_probs(b, p + VP9P_COMP_REF, 5); }
+    vp9_diff_probs(b, p + VP9P_YMODE, 36);
+    vp9_diff_probs(b, p + VP9P_PART, 48);
+    vp9_mv_probs(b, p + VP9P_MV_JOINT, 3);   # mv_probs( ), 6.3.16
+    p = p + VP9P_MV;
+    vp9_mv_probs(b, p, VP9PV_CLASS0_FR);     # sign, class, class0_bit, bits: they stand in this order
+    vp9_mv_probs(b, p + VP9PV_SIZE, VP9PV_CLASS0_FR);
+    vp9_mv_probs(b, p + VP9PV_CLASS0_FR, 9);
+    vp9_mv_probs(b, p + VP9PV_SIZE + VP9PV_CLASS0_FR, 9);
+    if (load64(s + VP9S_HP) != 0) {
+        vp9_mv_probs(b, p + VP9PV_CLASS0_HP, 2);
+        vp9_mv_probs(b, p + VP9PV_SIZE + VP9PV_CLASS0_HP, 2);
+    }
+    return 0;
+}
+
+# ================================================================ behind a frame
+
+# refresh_probs( ), 6.1.2, with 8.4
+fn vp9_refresh_probs(s): i64 {
+    var p = s + VP9S_PROBS;
+    var saved = s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE);
+    if ((load64(s + VP9S_RESILIENT) == 0) && (load64(s + VP9S_PARALLEL) == 0)) {
+        var factor = 112;
+        var intra = load64(s + VP9S_INTRA);
+        if ((intra == 0) && (load64(s + VP9S_LAST_TYPE) == VP9_KEY_FRAME)) { factor = 128; }
+        vp9_adapt_coefs(saved, p, s + VP9S_COUNTS, factor);
+        if (intra == 0) {
+            vp9_adapt_others(saved, p, s + VP9S_COUNTS, load64(s + VP9S_FILTER) == 4, load64(s + VP9S_TX_MODE) == 4,
+              load64(s + VP9S_HP));
+        }
+    }
+    if (load64(s + VP9S_REFRESH_CTX) != 0) { dr_copy(saved, p, VP9P_SIZE); }
+    return 0;
+}
+# 8.10: the slots that the frame goes into
+fn vp9_refresh_slots(s): i64 {
+    var i = 0;
+    while (i < 8) {
+        if (((load64(s + VP9S_REFRESH) >> i) & 1) != 0) {
+            var r = s + VP9S_SLOTS + (i * VP9SL_SIZE);
+            store64(r + VP9SL_THERE, 1);
+            store64(r + VP9SL_W, load64(s + VP9S_W));
+            store64(r + VP9SL_H, load64(s + VP9S_H));
+            store64(r + VP9SL_FORMAT, vp9_format(s));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# --- vp9_mv.cyr ---
+
+# @public — drishti VP9: what is kept of a block, and its motion vectors: the candidates its neighbours give (6.5) and
+# what is read on top of them (6.4.18 to 6.4.20; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/vpx_bool.cyr,
+# src/vp9_tab.cyr, src/vp9_prob.cyr and src/vp9_hdr.cyr. Every symbol carries the vp9_ prefix.
+#
+# A BLOCK (Vp9Mi) is said once, in the record of its first 8x8, and the grid has for each 8x8 of the frame where the
+# record of its block is. The grid and the records of the frame before stay for as long as PrevMvs and PrevRefFrames
+# may be asked for (8.10).
+#
+# A VECTOR is 32 bits: its row's part in the low 16, its column's above, in eighths of a sample. It fits: what is read
+# is refused outside -2^14 to 2^14 (7.4.13), as in libvpx, and a candidate is cut to 128 behind the frame's edge.
+#
+# THE SEARCH stops when it has what was asked for: the standard finds both candidates of both references for every
+# block, and a block that says it does not move has no use for them.
+
+enum Vp9BlockErr {
+    VP9_ERR_BAD_BLOCK = 82;   # a size that leaves none for chroma (7.4.3), or a small one in a skipped segment (7.4.11)
+    VP9_ERR_BAD_MV    = 83;   # a vector outside its range (7.4.13)
+}
+
+# What a block says
+enum Vp9Mi {
+    VP9MI_SIZE    = 0;     # MiSize, 0 to 12: 4x4, 4x8, 8x4, 8x8, 8x16 ... 64x64; bytes from here on
+    VP9MI_MODE    = 1;     # y_mode: 0 to 9 intra (7.4.5), 10 NEARESTMV, 11 NEARMV, 12 ZEROMV, 13 NEWMV; the last
+    # of a small block's
+    VP9MI_UVMODE  = 2;     # uv_mode, of an intra block
+    VP9MI_TX      = 3;     # tx_size
+    VP9MI_REF     = 4;     # ref_frame [ 2 ]: 0 intra, 1 last, 2 golden, 3 altref; the second 0 for none
+    VP9MI_FILTER  = 6;     # interp_filter, of an inter block
+    VP9MI_SKIP    = 7;     # skip, 1 too for an inter block of 8x8 or more that had no coefficients (6.4.4)
+    VP9MI_SEGMENT = 8;     # segment_id
+    VP9MI_SUB     = 12;    # sub_modes [ 4 ], of an intra block
+    VP9MI_MVS     = 16;    # BlockMvs of an inter block [ block ][ refList ], 32 bits each: Mvs are those of block 3
+    VP9MI_BYTES   = 48;
+}
+
+# A tile while it is read: what it is read by, and the block that is
+enum Vp9Tile {
+    VP9TL_STATE     = 0;     # Vp9State
+    VP9TL_BOOLS     = 8;     # the tile's bool decoder
+    VP9TL_COL0      = 16;    # MiColStart, MiColEnd
+    VP9TL_COL1      = 24;
+    VP9TL_GRID      = 32;    # of each 8x8 by rows [ MiRows ][ MiCols ]: where its block's record is, i64
+    VP9TL_PREV      = 40;    # the grid of the frame before, or 0 where UsePrevFrameMvs is
+    VP9TL_MIS       = 48;    # the records, alike
+    VP9TL_MAP       = 56;    # SegmentIds, a byte each, or 0 where no new map is read,
+    VP9TL_PREV_MAP  = 64;    # and PrevSegmentIds
+    VP9TL_ABOVE_NZ  = 72;    # AboveNonzeroContext [ 3 ]: of each plane where its bytes are, one for four samples
+    VP9TL_ABOVE_PART = 96;   # AbovePartitionContext, a byte for each 8x8,
+    VP9TL_ABOVE_PRED = 104;  # and AboveSegPredContext
+    VP9TL_LEFT_NZ   = 112;   # LeftNonzeroContext [ 3 ][ 16 ], bytes: those of the superblock's 64 rows, as the next
+    VP9TL_LEFT_PART = 160;   # LeftPartitionContext [ 8 ]
+    VP9TL_LEFT_PRED = 168;   # LeftSegPredContext [ 8 ]
+    VP9TL_ROW       = 176;   # MiRow, MiCol, MiSize of the block,
+    VP9TL_COL       = 184;
+    VP9TL_SIZE      = 192;
+    VP9TL_MI        = 200;   # its record,
+    VP9TL_UP        = 208;   # and those above and on the left of its first 8x8, 0 where AvailU, AvailL are
+    VP9TL_LEFT      = 216;
+    VP9TL_FACTORS   = 224;   # of each segment (8.6.1) [ 8 ][ 4 ], 32 bits each: luma dc, ac, chroma dc, ac
+    VP9TL_COEFS     = 352;   # room for the coefficients of a block, 1024 of 32 bits, all 0 between blocks,
+    VP9TL_CACHE     = 360;   # and for TokenCache, 1024 bytes
+    VP9TL_ERR       = 368;   # what is wrong with the tile
+    VP9TL_COEF_N    = 376;   # with VBOOL_TRACE, as scripts/refs/vpx_ref.py's line t: how many coefficients are not 0,
+    VP9TL_COEF_SUM  = 384;   # and x over them
+    VP9TL_BYTES     = 392;
+}
+
+# The block sizes' sides in 8x8, a digit of 4 bits each from the smallest on: num_8x8_blocks_wide_lookup, _high (10.2)
+fn vp9_wide8(size): i64 { return (0x8844422211111 >> (size * 4)) & 15; }
+fn vp9_high8(size): i64 { return (0x8484242121111 >> (size * 4)) & 15; }
+
+fn vp9_mv_row(v): i64 { return ((v & 65535) ^ 32768) - 32768; }
+fn vp9_mv_col(v): i64 { return (((v >> 16) & 65535) ^ 32768) - 32768; }
+fn vp9_mv_of(row, col): i64 { return (row & 65535) | ((col & 65535) << 16); }
+
+# clamp_mv_row( ), clamp_mv_col( ), 6.5.4, 6.5.5
+fn vp9_clamp_mv(t, v, border): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var size = load64(t + VP9TL_SIZE);
+    var at = load64(t + VP9TL_ROW);
+    var low = 0 - (at * 64) - border;
+    var row = dr_clip3(low, ((load64(s + VP9S_ROWS) - vp9_high8(size) - at) * 64) + border, vp9_mv_row(v));
+    at = load64(t + VP9TL_COL);
+    low = 0 - (at * 64) - border;
+    var col = dr_clip3(low, ((load64(s + VP9S_COLS) - vp9_wide8(size) - at) * 64) + border, vp9_mv_col(v));
+    return vp9_mv_of(row, col);
+}
+# use_mv_hp( ), 6.5.13: both parts less than 8 samples long
+fn vp9_mv_small(v): i64 {
+    var row = vp9_mv_row(v);
+    var col = vp9_mv_col(v);
+    return (row > (0 - 64)) && (row < 64) && (col > (0 - 64)) && (col < 64);
+}
+# What find_best_ref_mvs( ), 6.5.12, makes of a candidate. Its clamp, to 1248 behind the edge, changes nothing: the
+# candidate has been cut to 128 behind it, and rounding brings it no further out.
+fn vp9_best_mv(t, v): i64 {
+    if ((load64(load64(t + VP9TL_STATE) + VP9S_HP) != 0) && (vp9_mv_small(v) != 0)) { return v; }
+    var row = vp9_mv_row(v);
+    var col = vp9_mv_col(v);
+    if ((row & 1) != 0) { if (row > 0) { row = row - 1; } else { row = row + 1; } }
+    if ((col & 1) != 0) { if (col > 0) { col = col - 1; } else { col = col + 1; } }
+    return vp9_mv_of(row, col);
+}
+
+# The record of the candidate i of a block (mv_ref_blocks, 6.5.1), or 0 where it is not inside the tile's columns and
+# the frame's rows (6.5.2)
+fn vp9_candidate(t, i): i64 {
+    var p = VP9_T + VP9T_MV_REF + (load64(t + VP9TL_SIZE) * 16) + (i * 2);
+    var s = load64(t + VP9TL_STATE);
+    var r = load64(t + VP9TL_ROW) + ((load8(p) ^ 128) - 128);
+    var c = load64(t + VP9TL_COL) + ((load8(p + 1) ^ 128) - 128);
+    if ((r < 0) || (c < load64(t + VP9TL_COL0)) || (c >= load64(t + VP9TL_COL1))) { return 0; }
+    if (r >= load64(s + VP9S_ROWS)) { return 0; }
+    return load64(load64(t + VP9TL_GRID) + (((r * load64(s + VP9S_COLS)) + c) * 8));
+}
+# ModeContext (6.5.1): by the modes of the two nearest candidates
+fn vp9_mode_context(t): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < 2) {
+        var m = vp9_candidate(t, i);
+        if (m != 0) {   # mode_2_counter: 9 for an intra mode, NEARESTMV 0, NEARMV 0, ZEROMV 3, NEWMV 1
+            var mode = load8(m + VP9MI_MODE);
+            if (mode < 10) { n = n + 9; } else { n = n + ((0x1300 >> ((mode - 10) * 4)) & 15); }
+        }
+        i = i + 1;
+    }
+    if (n == 18) { return 6; }                     # counter_to_context: BOTH_INTRA,
+    return (0x5055000031432 >> (n * 4)) & 15;      # and for 0, 1, 2, 3, 4, 6, 9, 10, 12
+}
+
+# One more candidate (add_mv_ref_list( ), 6.5.6) into the list of two at out, which has n; how many it then has
+fn vp9_add_mv(out, n, v): i64 {
+    if (n == 0) { store64(out, v); return 1; }
+    if (load64(out) == v) { return n; }
+    store64(out + 8, v);
+    return 2;
+}
+# if_diff_ref_frame_add_mv( ), 6.5.8: the vectors of a block that refer to another frame than ref, turned where that
+# one lies on the other side
+fn vp9_add_other(t, out, n, m, ref): i64 {
+    var bias = load64(t + VP9TL_STATE) + VP9S_BIAS;
+    var side = load64(bias + (ref * 8));
+    var r0 = load8(m + VP9MI_REF);
+    var r1 = load8(m + VP9MI_REF + 1);
+    if (r0 == 0) { return n; }
+    var first = load32(m + VP9MI_MVS + 24);
+    var v = first;
+    if (r0 != ref) {
+        if (load64(bias + (r0 * 8)) != side) { v = vp9_mv_of(0 - vp9_mv_row(v), 0 - vp9_mv_col(v)); }
+        n = vp9_add_mv(out, n, v);
+        if (n == 2) { return 2; }
+    }
+    if ((r1 == 0) || (r1 == ref)) { return n; }
+    v = load32(m + VP9MI_MVS + 28);
+    if (v == first) { return n; }   # (compared as they stand there)
+    if (load64(bias + (r1 * 8)) != side) { v = vp9_mv_of(0 - vp9_mv_row(v), 0 - vp9_mv_col(v)); }
+    return vp9_add_mv(out, n, v);
+}
+# The candidates themselves: into out [ 2 ], i64 each, until there are `want` of them; how many there are
+fn vp9_search_mvs(t, ref, block, want, out): i64 {
+    var n = 0;
+    var i = 0;
+    var any = 0;
+    var m = 0;
+    var j = 0;
+    while (i < 8) {
+        m = vp9_candidate(t, i);
+        if (m != 0) {
+            any = 1;
+            j = 2;
+            if (load8(m + VP9MI_REF) == ref) { j = 0; } elif (load8(m + VP9MI_REF + 1) == ref) { j = 1; }
+            if (j < 2) {
+                var k = 3;
+                if ((block >= 0) && (i < 2)) {   # idx_n_column_to_subblock [ block ][ on the left, above ], 6.5.11
+                    k = (0x33233121 >> (block * 8)) & 255;
+                    if (load8(VP9_T + VP9T_MV_REF + (load64(t + VP9TL_SIZE) * 16) + (i * 2) + 1) == 0) { k = k >> 4; }
+                    k = k & 15;
+                }
+                n = vp9_add_mv(out, n, load32(m + VP9MI_MVS + (k * 8) + (j * 4)));
+                if (n >= want) { return n; }
+            }
+        }
+        i = i + 1;
+    }
+    var before = load64(t + VP9TL_PREV);
+    if (before != 0) {
+        var s = load64(t + VP9TL_STATE);
+        before = load64(before + (((load64(t + VP9TL_ROW) * load64(s + VP9S_COLS)) + load64(t + VP9TL_COL)) * 8));
+        j = 2;
+        if (load8(before + VP9MI_REF) == ref) { j = 0; } elif (load8(before + VP9MI_REF + 1) == ref) { j = 1; }
+        if (j < 2) {
+            n = vp9_add_mv(out, n, load32(before + VP9MI_MVS + 24 + (j * 4)));
+            if (n >= want) { return n; }
+        }
+    }
+    i = 0;
+    while ((i < 8) && (any != 0)) {
+        m = vp9_candidate(t, i);
+        if (m != 0) {
+            n = vp9_add_other(t, out, n, m, ref);
+            if (n >= want) { return n; }
+        }
+        i = i + 1;
+    }
+    if (before != 0) { n = vp9_add_other(t, out, n, before, ref); }
+    return n;
+}
+# find_mv_refs( ), 6.5.1: RefListMv into out [ 2 ], i64 each, or the first of it with want 1. block: -1, or which 4x4
+# of a small block asks
+fn vp9_find_mvs(t, ref, block, want, out): i64 {
+    store64(out, 0);
+    store64(out + 8, 0);
+    vp9_search_mvs(t, ref, block, want, out);
+    store64(out, vp9_clamp_mv(t, load64(out), 128));   # MV_BORDER
+    if (want > 1) { store64(out + 8, vp9_clamp_mv(t, load64(out + 8), 128)); }
+    return 0;
+}
+# append_sub8x8_mvs( ), 6.5.14: NearestMv (near 0) or NearMv (near 1) of the 4x4 `block` of a small block, whose
+# vectors before it are in its record; list: refList
+fn vp9_sub_mv(t, block, list, near): i64 {
+    var m = load64(t + VP9TL_MI);
+    var ref = load8(m + VP9MI_REF + list);
+    var mvs = m + VP9MI_MVS + (list * 4);
+    var found[16];   # bytes: 2 i64
+    if (block == 0) {
+        vp9_find_mvs(t, ref, 0, near + 1, &found);
+        return load64(&found + (near * 8));
+    }
+    var first = load32(mvs);
+    if (block == 3) { first = load32(mvs + 16); }
+    if (near == 0) { return first; }
+    if (block == 3) {
+        if (load32(mvs + 8) != first) { return load32(mvs + 8); }
+        if (load32(mvs) != first) { return load32(mvs); }
+    }
+    vp9_find_mvs(t, ref, block, 2, &found);
+    if (load64(&found) != first) { return load64(&found); }
+    if (load64(&found + 8) != first) { return load64(&found + 8); }
+    return 0;
+}
+
+# read_mv_component( ), 6.4.20: comp 0 the row's part, 1 the column's; hp: UseHp
+fn vp9_read_mv_part(t, comp, hp): i64 {
+    var b = load64(t + VP9TL_BOOLS);
+    var p = load64(t + VP9TL_STATE) + VP9S_PROBS + VP9P_MV + (comp * VP9PV_SIZE);
+    var c = load64(t + VP9TL_STATE) + VP9S_COUNTS + VP9C_MV + (comp * VP9CV_SIZE);
+    var sign = vp9_counted(c + VP9CV_SIGN, vbool_dec_bool(b, load8(p + VP9PV_SIGN)));
+    var class = vp9_counted(c + VP9CV_CLASS, vp9_read_tree(b, VP9TR_MV_CLASS, p + VP9PV_CLASS));
+    var d = 0;
+    var fr = 0;
+    var last = 1;
+    var mag = 0;
+    if (class == 0) {
+        d = vp9_counted(c + VP9CV_CLASS0, vbool_dec_bool(b, load8(p + VP9PV_CLASS0)));
+        fr = vp9_counted(c + VP9CV_CLASS0_FR + (d * 16), vp9_read_tree(b, VP9TR_MV_FR, p + VP9PV_CLASS0_FR + (d * 3)));
+        if (hp != 0) { last = vbool_dec_bool(b, load8(p + VP9PV_CLASS0_HP)); }
+        vp9_count(c + VP9CV_CLASS0_HP, last);
+    } else {
+        var i = 0;
+        while (i < class) {
+            d = d | (vp9_counted(c + VP9CV_BITS + (i * 8), vbool_dec_bool(b, load8(p + VP9PV_BITS + i))) << i);
+            i = i + 1;
+        }
+        mag = 2 << (class + 2);
+        fr = vp9_counted(c + VP9CV_FR, vp9_read_tree(b, VP9TR_MV_FR, p + VP9PV_FR));
+        if (hp != 0) { last = vbool_dec_bool(b, load8(p + VP9PV_HP)); }
+        vp9_count(c + VP9CV_HP, last);
+    }
+    mag = mag + ((d << 3) | (fr << 1) | last) + 1;
+    if (sign != 0) { return 0 - mag; }
+    return mag;
+}
+# read_mv( ), 6.4.19: the vector that is `best` and what is read. Out of its range it is an error of the tile's
+fn vp9_read_mv(t, best): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var hp = (load64(s + VP9S_HP) != 0) && (vp9_mv_small(best) != 0);
+    var joint = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_MV_JOINT, s + VP9S_PROBS + VP9P_MV_JOINT);
+    vp9_count(s + VP9S_COUNTS + VP9C_MV_JOINT, joint);
+    var row = vp9_mv_row(best);
+    var col = vp9_mv_col(best);
+    if (joint >= 2) { row = row + vp9_read_mv_part(t, 0, hp); }          # MV_JOINT_HZVNZ, HNZVNZ
+    if ((joint & 1) != 0) { col = col + vp9_read_mv_part(t, 1, hp); }    # MV_JOINT_HNZVZ, HNZVNZ
+    if ((row <= (0 - 16384)) || (row >= 16383) || (col <= (0 - 16384)) || (col >= 16383)) {
+        if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_MV); }
+        return 0;
+    }
+    return vp9_mv_of(row, col);
+}
+
+# --- vp9_mode.cyr ---
+
+# @public — drishti VP9: what a block says before its coefficients: its segment, whether it has any, transform size,
+# intra modes, references, inter modes and filter (6.4.5 to 6.4.17, with the contexts of 9.3.2; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/vpx_bool.cyr,
+# src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr (the block's record, the tile). Every symbol
+# carries the vp9_ prefix.
+
+# One bool by the probability at p, counted at c [ 2 ]
+fn vp9_read_counted(t, p, c): i64 {
+    return vp9_counted(c, vbool_dec_bool(load64(t + VP9TL_BOOLS), load8(p)));
+}
+# seg_feature_active( ), 6.4.9: whether the block's segment has the feature
+fn vp9_has_feature(t, m, feature): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    return (load8(s + VP9S_SEG_HAS + load8(m + VP9MI_SEGMENT)) >> feature) & 1;
+}
+# ...and its value, with its sign
+fn vp9_feature(s, segment, feature): i64 {
+    return (load16(s + VP9S_SEG_DATA + (segment * 8) + (feature * 2)) ^ 32768) - 32768;
+}
+
+# get_segment_id( ), 6.4.14: the smallest of the segments that the frame before has where the block is
+fn vp9_kept_segment(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var cols = load64(s + VP9S_COLS);
+    var size = load64(t + VP9TL_SIZE);
+    var wide = dr_clip3(0, cols - load64(t + VP9TL_COL), vp9_wide8(size));
+    var high = dr_clip3(0, load64(s + VP9S_ROWS) - load64(t + VP9TL_ROW), vp9_high8(size));
+    var p = load64(t + VP9TL_PREV_MAP) + (load64(t + VP9TL_ROW) * cols) + load64(t + VP9TL_COL);
+    var least = 7;
+    while (high > 0) {
+        var x = 0;
+        while (x < wide) {
+            if (load8(p + x) < least) { least = load8(p + x); }
+            x = x + 1;
+        }
+        p = p + cols;
+        high = high - 1;
+    }
+    return least;
+}
+# intra_segment_id( ), 6.4.7, and inter_segment_id( ), 6.4.12
+fn vp9_read_segment(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    var intra = load64(s + VP9S_INTRA);
+    if (load64(s + VP9S_SEG_MAP) == 0) {
+        if (intra != 0) { return 0; }
+        return vp9_kept_segment(t);
+    }
+    var b = load64(t + VP9TL_BOOLS);
+    if ((intra != 0) || (load64(s + VP9S_SEG_TIME) == 0)) { return vp9_read_tree(b, VP9TR_SEGMENT, s + VP9S_SEG_TREE); }
+    var size = load64(t + VP9TL_SIZE);
+    var above = load64(t + VP9TL_ABOVE_PRED) + load64(t + VP9TL_COL);
+    var left = t + VP9TL_LEFT_PRED + (load64(t + VP9TL_ROW) & 7);
+    var said = vbool_dec_bool(b, load8(s + VP9S_SEG_PRED + load8(left) + load8(above)));   # seg_id_predicted
+    dr_fill(above, said, vp9_wide8(size));
+    dr_fill(left, said, vp9_high8(size));
+    if (said != 0) { return vp9_kept_segment(t); }
+    return vp9_read_tree(b, VP9TR_SEGMENT, s + VP9S_SEG_TREE);
+}
+# read_skip( ), 6.4.8
+fn vp9_read_skip(t, m): i64 {
+    if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) { return 1; }
+    var s = load64(t + VP9TL_STATE);
+    var ctx = 0;
+    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
+    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    return vp9_read_counted(t, s + VP9S_PROBS + VP9P_SKIP + ctx, s + VP9S_COUNTS + VP9C_SKIP + (ctx * 8));
+}
+# read_tx_size( ), 6.4.10
+fn vp9_read_tx_size(t, select): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var size = load64(t + VP9TL_SIZE);
+    var most = size / 3;                      # max_txsize_lookup
+    if (most > 3) { most = 3; }
+    var mode = load64(s + VP9S_TX_MODE);
+    if ((select == 0) || (mode < 4) || (most == 0)) {
+        if (mode > 3) { mode = 3; }           # tx_mode_to_biggest_tx_size
+        if (mode < most) { return mode; }
+        return most;
+    }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = most;
+    var l = most;
+    if (up != 0) { if (load8(up + VP9MI_SKIP) == 0) { a = load8(up + VP9MI_TX); } }
+    if (left != 0) { if (load8(left + VP9MI_SKIP) == 0) { l = load8(left + VP9MI_TX); } }
+    if (left == 0) { l = a; }
+    if (up == 0) { a = l; }
+    var ctx = (a + l) > most;
+    var b = load64(t + VP9TL_BOOLS);
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    if (most == 1) { return vp9_read_counted(t, p + VP9P_TX8 + ctx, c + VP9C_TX8 + (ctx * 8)); }
+    var v = 0;
+    if (most == 2) {
+        v = vp9_read_tree(b, VP9TR_TX16, p + VP9P_TX16 + (ctx * 2));
+        return vp9_counted(c + VP9C_TX16 + (ctx * 12), v);
+    }
+    v = vp9_read_tree(b, VP9TR_TX32, p + VP9P_TX32 + (ctx * 3));
+    return vp9_counted(c + VP9C_TX32 + (ctx * 16), v);
+}
+
+# The modes of an intra block's 4x4 (sub_modes): of an intra frame by the modes above and on the left
+# (default_intra_mode), of another by its size; and then the mode of its chroma
+fn vp9_read_intra_modes(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var b = load64(t + VP9TL_BOOLS);
+    var size = load64(t + VP9TL_SIZE);
+    var intra = load64(s + VP9S_INTRA);
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var group = size / 3;                     # size_group_lookup
+    if (group > 3) { group = 3; }
+    var p = s + VP9S_PROBS + VP9P_YMODE + (group * 9);
+    var c = s + VP9S_COUNTS + VP9C_YMODE + (group * 40);
+    var sub = m + VP9MI_SUB;
+    var across = 2;                           # how many 4x4 a mode is for, both ways
+    var down = 2;
+    if ((size == 0) || (size == 1)) { across = 1; }
+    if ((size == 0) || (size == 2)) { down = 1; }
+    var mode = 0;
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            if (intra != 0) {
+                var a = 0;
+                var l = 0;
+                if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
+                if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
+                mode = vp9_read_tree(b, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9));
+            } else { mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, p)); }
+            store8(sub + (y * 2) + x, mode);
+            if (across == 2) { store8(sub + (y * 2) + 1, mode); }
+            if (down == 2) { store16(sub + 2, load16(sub)); }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    store8(m + VP9MI_MODE, mode);
+    if (intra != 0) { mode = vp9_read_tree(b, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_UVMODE + (mode * 9)); }
+    else {
+        c = s + VP9S_COUNTS + VP9C_UVMODE + (mode * 40);
+        mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, s + VP9S_PROBS + VP9P_UVMODE + (mode * 9)));
+    }
+    store8(m + VP9MI_UVMODE, mode);
+    return 0;
+}
+
+# ================================================================ the contexts of the references (9.3.2)
+#
+# Each asks the blocks above and on the left (0 where there is none) for their two references: r0 0 for an intra
+# block, r1 0 where there is one.
+
+# is_inter
+fn vp9_ctx_is_inter(up, left): i64 {
+    if ((up != 0) && (left != 0)) {
+        var a = load8(up + VP9MI_REF) == 0;
+        var l = load8(left + VP9MI_REF) == 0;
+        if ((a != 0) && (l != 0)) { return 3; }
+        return a | l;
+    }
+    if (up != 0) { return 2 * (load8(up + VP9MI_REF) == 0); }
+    if (left != 0) { return 2 * (load8(left + VP9MI_REF) == 0); }
+    return 0;
+}
+# comp_mode; fixed: CompFixedRef
+fn vp9_ctx_comp_mode(up, left, fixed): i64 {
+    if ((up == 0) && (left == 0)) { return 1; }
+    if ((up == 0) || (left == 0)) {
+        var o = up | left;
+        if (load8(o + VP9MI_REF + 1) != 0) { return 3; }
+        return load8(o + VP9MI_REF) == fixed;
+    }
+    var a = load8(up + VP9MI_REF);
+    var l = load8(left + VP9MI_REF);
+    var one = load8(up + VP9MI_REF + 1) == 0;
+    var other = load8(left + VP9MI_REF + 1) == 0;
+    if ((one != 0) && (other != 0)) { return (a == fixed) ^ (l == fixed); }
+    if (one != 0) { return 2 + ((a == fixed) || (a == 0)); }
+    if (other != 0) { return 2 + ((l == fixed) || (l == 0)); }
+    return 4;
+}
+# comp_ref: by the variable reference of each, or its only one
+fn vp9_ctx_comp_ref(up, left, s): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var fixed = load64(s + VP9S_FIXED);
+    var first = load64(s + VP9S_VAR);
+    var second = load64(s + VP9S_VAR + 8);
+    var at = VP9MI_REF + 1 - load64(s + VP9S_BIAS + (fixed * 8));   # VarRefIdx
+    if ((up == 0) || (left == 0)) {
+        var o = up | left;
+        if (load8(o + VP9MI_REF) == 0) { return 2; }
+        if (load8(o + VP9MI_REF + 1) == 0) { return 3 * (load8(o + VP9MI_REF) != second); }
+        return 4 * (load8(o + at) != second);
+    }
+    var one = load8(up + VP9MI_REF + 1) == 0;
+    var other = load8(left + VP9MI_REF + 1) == 0;
+    var a = load8(up + at);
+    var l = load8(left + at);
+    if (one != 0) { a = load8(up + VP9MI_REF); }
+    if (other != 0) { l = load8(left + VP9MI_REF); }
+    if (load8(up + VP9MI_REF) == 0) {
+        if (load8(left + VP9MI_REF) == 0) { return 2; }
+        return 1 + (2 * (l != second));
+    }
+    if (load8(left + VP9MI_REF) == 0) { return 1 + (2 * (a != second)); }
+    if ((a == l) && (a == second)) { return 0; }
+    if ((one != 0) && (other != 0)) {
+        if (((a == fixed) && (l == first)) || ((l == fixed) && (a == first))) { return 4; }
+        if (a == l) { return 3; }
+        return 1;
+    }
+    if ((one != 0) || (other != 0)) {
+        var single = a;                       # rfs, and vrfc: of the one with one reference, and of the other
+        var double = l;
+        if (one == 0) { single = l; double = a; }
+        if ((double == second) && (single != second)) { return 1; }
+        if ((single == second) && (double != second)) { return 2; }
+        return 4;
+    }
+    if (a == l) { return 4; }
+    return 2;
+}
+# single_ref_p1: is it the last frame
+fn vp9_ctx_single_ref(up, left): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var a = up;
+    var l = left;
+    if (up == 0) { a = left; }
+    if (left == 0) { l = up; }
+    var a0 = load8(a + VP9MI_REF);
+    var a1 = load8(a + VP9MI_REF + 1);
+    var l0 = load8(l + VP9MI_REF);
+    var l1 = load8(l + VP9MI_REF + 1);
+    if ((a0 == 0) && (l0 == 0)) { return 2; }
+    if ((a0 == 0) || (up == 0) || (left == 0)) { a0 = l0; a1 = l1; l0 = 0; }
+    if (l0 == 0) {                            # one of them is inter, or there is one
+        if (a1 == 0) { return 4 * (a0 == 1); }
+        return 1 + ((a0 == 1) || (a1 == 1));
+    }
+    if ((a1 == 0) && (l1 == 0)) { return (2 * (a0 == 1)) + (2 * (l0 == 1)); }
+    if ((a1 != 0) && (l1 != 0)) { return 1 + ((a0 == 1) || (a1 == 1) || (l0 == 1) || (l1 == 1)); }
+    if (a1 != 0) { var r = a0; a0 = l0; l0 = r; l1 = a1; }   # a0: of the one with one reference
+    var has = (l0 == 1) || (l1 == 1);
+    if (a0 == 1) { return 3 + has; }
+    return has;
+}
+# single_ref_p2: is it the golden frame, or the altref
+fn vp9_ctx_golden(up, left): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var o = up | left;
+    var a0 = 0;
+    var a1 = 0;
+    if ((up == 0) || (left == 0)) {
+        a0 = load8(o + VP9MI_REF);
+        a1 = load8(o + VP9MI_REF + 1);
+        if ((a0 == 0) || ((a0 == 1) && (a1 == 0))) { return 2; }
+        if (a1 == 0) { return 4 * (a0 == 2); }
+        return 3 * ((a0 == 2) || (a1 == 2));
+    }
+    a0 = load8(up + VP9MI_REF);
+    a1 = load8(up + VP9MI_REF + 1);
+    var l0 = load8(left + VP9MI_REF);
+    var l1 = load8(left + VP9MI_REF + 1);
+    if ((a0 == 0) && (l0 == 0)) { return 2; }
+    if (a0 == 0) { a0 = l0; a1 = l1; l0 = 0; }
+    if (l0 == 0) {
+        if (a1 != 0) { return 1 + (2 * ((a0 == 2) || (a1 == 2))); }
+        if (a0 == 1) { return 3; }
+        return 4 * (a0 == 2);
+    }
+    if ((a1 == 0) && (l1 == 0)) {
+        if ((a0 == 1) && (l0 == 1)) { return 3; }
+        if (a0 == 1) { return 4 * (l0 == 2); }
+        if (l0 == 1) { return 4 * (a0 == 2); }
+        return (2 * (a0 == 2)) + (2 * (l0 == 2));
+    }
+    if ((a1 != 0) && (l1 != 0)) {
+        if ((a0 == l0) && (a1 == l1)) { return 3 * ((a0 == 2) || (a1 == 2)); }
+        return 2;
+    }
+    if (a1 != 0) { var r = a0; a0 = l0; l0 = r; l1 = a1; }
+    var has = (l0 == 2) || (l1 == 2);
+    if (a0 == 2) { return 3 + has; }
+    if (a0 == 3) { return has; }
+    return 1 + (2 * has);
+}
+
+# read_ref_frames( ), 6.4.17
+fn vp9_read_refs(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (vp9_has_feature(t, m, VP9SF_REF) != 0) {
+        store16(m + VP9MI_REF, vp9_feature(s, load8(m + VP9MI_SEGMENT), VP9SF_REF) & 3);
+        return 0;
+    }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    var two = load64(s + VP9S_REF_MODE);
+    var ctx = 0;
+    if (two == 2) {
+        ctx = vp9_ctx_comp_mode(up, left, load64(s + VP9S_FIXED));
+        two = vp9_read_counted(t, p + VP9P_COMP_MODE + ctx, c + VP9C_COMP_MODE + (ctx * 8));
+    }
+    if (two != 0) {
+        var fixed = load64(s + VP9S_FIXED);
+        var at = load64(s + VP9S_BIAS + (fixed * 8));   # idx
+        ctx = vp9_ctx_comp_ref(up, left, s);
+        two = vp9_read_counted(t, p + VP9P_COMP_REF + ctx, c + VP9C_COMP_REF + (ctx * 8));
+        store8(m + VP9MI_REF + at, fixed);
+        store8(m + VP9MI_REF + 1 - at, load64(s + VP9S_VAR + (two * 8)));
+        return 0;
+    }
+    var ref = 1;
+    ctx = vp9_ctx_single_ref(up, left);
+    if (vp9_read_counted(t, p + VP9P_SINGLE_REF + (ctx * 2), c + VP9C_SINGLE_REF + (ctx * 16)) != 0) {
+        ctx = vp9_ctx_golden(up, left);
+        ref = 2 + vp9_read_counted(t, p + VP9P_SINGLE_REF + (ctx * 2) + 1, c + VP9C_SINGLE_REF + (ctx * 16) + 8);
+    }
+    store16(m + VP9MI_REF, ref);
+    return 0;
+}
+# inter_mode: 10 NEARESTMV to 13 NEWMV
+fn vp9_read_inter_mode(t, ctx): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var v = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_INTER_MODE, s + VP9S_PROBS + VP9P_INTER_MODE + (ctx * 3));
+    vp9_count(s + VP9S_COUNTS + VP9C_INTER_MODE + (ctx * 16), v);
+    return 10 + v;
+}
+# interp_filter
+fn vp9_read_filter(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_FILTER) != 4) { return load64(s + VP9S_FILTER); }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = 3;
+    var l = 3;
+    if (up != 0) { if (load8(up + VP9MI_REF) != 0) { a = load8(up + VP9MI_FILTER); } }
+    if (left != 0) { if (load8(left + VP9MI_REF) != 0) { l = load8(left + VP9MI_FILTER); } }
+    var ctx = 3;
+    if ((l == a) || (a == 3)) { ctx = l; } elif (l == 3) { ctx = a; }
+    var v = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_FILTER, s + VP9S_PROBS + VP9P_FILTER + (ctx * 2));
+    return vp9_counted(s + VP9S_COUNTS + VP9C_FILTER + (ctx * 12), v);
+}
+# The vectors of a small block, for each of its 4x4 or its halves
+fn vp9_read_sub_mvs(t, m, ctx, two): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    var mvs = m + VP9MI_MVS;
+    var across = 1 + (size == 2);
+    var down = 1 + (size == 1);
+    var best[16];   # bytes: BestMv [ 2 ], i64 each, once a NEWMV has asked for them
+    var asked = 0;
+    var mode = 0;
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            mode = vp9_read_inter_mode(t, ctx);
+            var block = (y * 2) + x;
+            var at = mvs + (block * 8);
+            var found[16];   # bytes: 2 i64
+            var list = 0;
+            if ((mode == 13) && (asked == 0)) {
+                asked = 1;
+                while (list <= two) {
+                    vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1, &found);
+                    store64(&best + (list * 8), vp9_best_mv(t, load64(&found)));
+                    list = list + 1;
+                }
+            }
+            # (both of a pair are found before either is written: a vector asks for those of the parts before it alone)
+            store64(at, 0);
+            list = 0;
+            while (list <= two) {
+                var v = 0;
+                if (mode == 13) { v = vp9_read_mv(t, load64(&best + (list * 8))); }
+                elif (mode < 12) { v = vp9_sub_mv(t, block, list, mode - 10); }
+                store32(at + (list * 4), v);
+                list = list + 1;
+            }
+            if (across == 2) { store64(at + 8, load64(at)); }
+            if (down == 2) { store64(at + 16, load64(at)); }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    store8(m + VP9MI_MODE, mode);
+    return 0;
+}
+# inter_block_mode_info( ), 6.4.16
+fn vp9_read_inter_info(t, m): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    vp9_read_refs(t, m);
+    var two = load8(m + VP9MI_REF + 1) != 0;
+    var fits = load64(load64(t + VP9TL_STATE) + VP9S_FITS) | 1;
+    if ((((fits >> load8(m + VP9MI_REF)) & (fits >> load8(m + VP9MI_REF + 1))) & 1) == 0) {
+        if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_REF); }
+        return 0;
+    }
+    var ctx = vp9_mode_context(t);
+    var mode = 12;
+    if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) {
+        if (size < 3) {
+            if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_BLOCK); }
+            return 0;
+        }
+    } elif (size >= 3) { mode = vp9_read_inter_mode(t, ctx); }
+    store8(m + VP9MI_MODE, mode);
+    store8(m + VP9MI_FILTER, vp9_read_filter(t));
+    if (size < 3) { return vp9_read_sub_mvs(t, m, ctx, two); }
+    var pair = 0;
+    if (mode != 12) {
+        var found[16];   # bytes: 2 i64
+        var bests[16];
+        var near = mode == 11;
+        var list = 0;
+        while (list <= two) {   # (both are searched before the first is read: the order the bools stand in)
+            vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1 + near, &found);
+            store64(&bests + (list * 8), vp9_best_mv(t, load64(&found + (near * 8))));
+            list = list + 1;
+        }
+        list = 0;
+        while (list <= two) {
+            var v = load64(&bests + (list * 8));
+            if (mode == 13) { v = vp9_read_mv(t, v); }
+            pair = pair | (v << (list * 32));
+            list = list + 1;
+        }
+    }
+    store64(m + VP9MI_MVS, pair);
+    store64(m + VP9MI_MVS + 8, pair);
+    store64(m + VP9MI_MVS + 16, pair);
+    store64(m + VP9MI_MVS + 24, pair);
+    return 0;
+}
+
+# mode_info( ), 6.4.5, 6.4.6, 6.4.11: into the block's record
+fn vp9_read_mode_info(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    store64(m, load64(t + VP9TL_SIZE));       # (and all 0 that a block does not say)
+    store64(m + 8, 0);
+    store8(m + VP9MI_SEGMENT, vp9_read_segment(t));
+    var skip = vp9_read_skip(t, m);
+    store8(m + VP9MI_SKIP, skip);
+    if (load64(s + VP9S_INTRA) != 0) {
+        store8(m + VP9MI_TX, vp9_read_tx_size(t, 1));
+        return vp9_read_intra_modes(t, m);
+    }
+    var inter = 0;                            # read_is_inter( ), 6.4.13
+    if (vp9_has_feature(t, m, VP9SF_REF) != 0) { inter = vp9_feature(s, load8(m + VP9MI_SEGMENT), VP9SF_REF) != 0; }
+    else {
+        var ctx = vp9_ctx_is_inter(load64(t + VP9TL_UP), load64(t + VP9TL_LEFT));
+        inter = vp9_read_counted(t, s + VP9S_PROBS + VP9P_IS_INTER + ctx, s + VP9S_COUNTS + VP9C_IS_INTER + (ctx * 8));
+    }
+    store8(m + VP9MI_TX, vp9_read_tx_size(t, (skip == 0) || (inter == 0)));
+    if (inter != 0) { return vp9_read_inter_info(t, m); }
+    return vp9_read_intra_modes(t, m);
+}
+
+# --- vp9_token.cyr ---
+
+# @public — drishti VP9: the coefficients of a block (residual( ) and tokens( ), 6.4.21 to 6.4.26, with the contexts
+# of 9.3.2 and the factors of 8.6.1; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/frame.cyr (dr_clip3),
+# src/vpx_bool.cyr, src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr, src/vp9_mv.cyr (the block's record, the tile)
+# and src/vp9_mode.cyr. Every symbol carries the vp9_ prefix.
+#
+# WHICH BLOCKS HAVE COEFFICIENTS (AboveNonzeroContext, LeftNonzeroContext) is a byte for each four samples of a plane,
+# 0 or 1. A transform reads and writes as many of them as it is wide, in one word: what lies outside the frame has no
+# coefficients, and its bytes are written 0, so that who reads them need not ask where the frame ends (the standard
+# asks when it reads).
+#
+# THE VALUES are stored as 8.6.2 has them, with their factor: 32 bits, of which a stream that keeps to the standard
+# needs 20.
+
+# The planes' block sizes: get_plane_block_size( ), 6.4.23, as whether there is one. 1 when a block of `size`, 8x8 or
+# more, has a size in chroma: only twice as high as wide, or as wide as high, is one still
+fn vp9_chroma_fits(size, ssx, ssy): i64 {
+    if (ssx == ssy) { return 1; }
+    var kind = size % 3;            # 0 square, 1 high, 2 wide, from 8x8 on
+    if (ssx != 0) { return kind != 1; }
+    return kind != 2;
+}
+# get_uv_tx_size( ), 6.4.22
+fn vp9_uv_tx(size, tx, ssx, ssy): i64 {
+    if (size < 3) { return 0; }
+    var w = vp9_wide8(size) << (1 - ssx);    # in fours of samples: at least 1
+    var h = vp9_high8(size) << (1 - ssy);
+    if (h < w) { w = h; }
+    var most = 0;
+    while ((most < 3) && ((2 << most) <= w)) { most = most + 1; }
+    if (tx < most) { return tx; }
+    return most;
+}
+
+# 8.6.1: the factors of each segment into VP9TL_FACTORS; without segments all are the frame's
+fn vp9_make_factors(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var depth = ((load64(s + VP9S_DEPTH) - 8) >> 1) * 512;
+    var dc = VP9_T + VP9T_DC_Q + depth;
+    var ac = VP9_T + VP9T_AC_Q + depth;
+    var d = s + VP9S_Q_DELTA;
+    var out = t + VP9TL_FACTORS;
+    var i = 0;
+    while (i < 8) {
+        var q = load64(s + VP9S_Q);          # get_qindex( )
+        if ((load64(s + VP9S_SEG) != 0) && ((load8(s + VP9S_SEG_HAS + i) & 1) != 0)) {
+            var v = vp9_feature(s, i, VP9SF_Q);
+            if (load64(s + VP9S_SEG_ABS) == 0) { v = v + q; }
+            q = dr_clip3(0, 255, v);
+        }
+        store32(out, load16(dc + (dr_clip3(0, 255, q + load64(d)) * 2)));
+        store32(out + 4, load16(ac + (q * 2)));
+        store32(out + 8, load16(dc + (dr_clip3(0, 255, q + load64(d + 8)) * 2)));
+        store32(out + 12, load16(ac + (dr_clip3(0, 255, q + load64(d + 16)) * 2)));
+        out = out + 16;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# read_coef( ), 6.4.26, of the tokens from DCT_VAL_CATEGORY1 (cat 1) to 6: their extra bits on top of the range's
+# first value
+fn vp9_read_extra(b, cat, depth): i64 {
+    if (cat == 1) { return 5 + vbool_dec_bool(b, 159); }
+    var v = 0;
+    var n = cat;
+    var p = 165 | (145 << 8);                # cat_probs
+    if (cat == 3) { p = 173 | (148 << 8) | (140 << 16); }
+    if (cat == 4) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); }
+    if (cat == 5) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); }
+    if (cat == 6) {
+        n = depth - 8;                       # high_bit
+        while (n > 0) { v = (v << 1) + vbool_dec_bool(b, 255); n = n - 1; }
+        v = (v << 1) + vbool_dec_bool(b, 254);
+        v = (v << 1) + vbool_dec_bool(b, 254);
+        v = (v << 1) + vbool_dec_bool(b, 254);
+        v = (v << 1) + vbool_dec_bool(b, 252);
+        v = (v << 1) + vbool_dec_bool(b, 249);
+        v = (v << 1) + vbool_dec_bool(b, 243);
+        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
+        n = 8;
+    }
+    while (n > 0) {
+        v = (v << 1) + vbool_dec_bool(b, p & 255);
+        p = p >> 8;
+        n = n - 1;
+    }
+    return v + 3 + (1 << cat);               # 7, 11, 19, 35, 67
+}
+
+# tokens( ), 6.4.24: the coefficients of a transform into the 32 bits each at coefs, by their positions; those that
+# are 0 are not written. scan: its words (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by
+# its size, whether it is chroma, whether the block is inter; ctx: how many of what is above and on the left have
+# some; f: the factors, dc then ac. How many places the block has a token for, or 0
+fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
+    var b = load64(t + VP9TL_BOOLS);
+    var s = load64(t + VP9TL_STATE);
+    var probs = s + VP9S_PROBS + VP9P_COEF + (at * 4);
+    var counts = s + VP9S_COUNTS + VP9C_TOKEN + (at * 16);
+    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4);
+    var cache = load64(t + VP9TL_CACHE);
+    var half = n == 1024;                    # dqDenom
+    var factor = load32(f);
+    var c = 0;
+    var i = ctx;                             # band and context
+    while (c < n) {
+        var w = load64(scan + (c * 8));
+        if (c > 0) {
+            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
+        }
+        store32(mores + (i * 4), load32(mores + (i * 4)) + 1);
+        if (vbool_dec_bool(b, load8(probs + (i * 4))) == 0) {   # more_coefs
+            vp9_count(counts + (i * 16), 3);
+            return c;
+        }
+        while (vbool_dec_bool(b, load8(probs + (i * 4) + 1)) == 0) {   # ZERO_TOKEN: no more_coefs behind it
+            vp9_count(counts + (i * 16), 0);
+            store8(cache + (w & 65535), 0);
+            factor = load32(f + 4);
+            c = c + 1;
+            if (c == n) { return n; }
+            w = load64(scan + (c * 8));
+            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
+        }
+        var v = 1;
+        var energy = 1;
+        var p = load8(probs + (i * 4) + 2);
+        if (vbool_dec_bool(b, p) == 0) { vp9_count(counts + (i * 16), 1); }
+        else {
+            vp9_count(counts + (i * 16), 2);
+            p = VP9_T + VP9T_PARETO + (p * 8);
+            if (vbool_dec_bool(b, load8(p)) == 0) {
+                v = 2;
+                energy = 2;
+                if (vbool_dec_bool(b, load8(p + 1)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 2)); energy = 3; }
+            } elif (vbool_dec_bool(b, load8(p + 3)) == 0) {
+                energy = 4;
+                v = vp9_read_extra(b, 1 + vbool_dec_bool(b, load8(p + 4)), 8);
+            } else {
+                energy = 5;
+                var cat = 3;
+                if (vbool_dec_bool(b, load8(p + 5)) != 0) { cat = 5 + vbool_dec_bool(b, load8(p + 7)); }
+                else { cat = 3 + vbool_dec_bool(b, load8(p + 6)); }
+                v = vp9_read_extra(b, cat, load64(s + VP9S_DEPTH));
+            }
+        }
+        store8(cache + (w & 65535), energy);
+        v = (v * factor) >> half;
+        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }   # sign_bit
+        store32(coefs + ((w & 65535) * 4), v);
+        #ifdef VBOOL_TRACE
+        store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
+        store64(t + VP9TL_COEF_SUM, (load64(t + VP9TL_COEF_SUM) * 1000003) ^ (w & 65535) ^ ((v & 0xFFFFFFFF) << 16));
+        #endif
+        factor = load32(f + 4);
+        c = c + 1;
+    }
+    return n;
+}
+
+# The scan of a transform (get_scan( ), 6.4.25), its first word: 0 the default, 1 the col scan, 2 the row scan by the
+# block's intra mode; default for chroma, 32x32 and inter blocks
+fn vp9_scan(tx, kind): i64 {
+    var n = 16 << (tx * 2);
+    # (3 * (16 + 64 + ...) words are before the first of a size)
+    return VP9_T + VP9T_SCAN + (((n - 16) + (n * kind)) * 8);
+}
+# Whether any of a transform's `n` bytes at p is not 0, n 1, 2, 4 or 8
+fn vp9_any_nz(p, tx): i64 {
+    if (tx == 0) { return load8(p); }
+    if (tx == 1) { return load16(p) != 0; }
+    if (tx == 2) { return load32(p) != 0; }
+    return load64(p) != 0;
+}
+# ...and all of them made v, 0 or 1, but 0 from the byte `room` on, where the frame ends
+fn vp9_set_nz(p, tx, v, room): i64 {
+    var n = 1 << tx;
+    var w = v * 0x0101010101010101;
+    if (room < n) { w = w & ((1 << (room * 8)) - 1); }
+    if (tx == 0) { store8(p, w); }
+    elif (tx == 1) { store16(p, w); }
+    elif (tx == 2) { store32(p, w); }
+    else { store64(p, w); }
+    return 0;
+}
+
+# residual( ), 6.4.21: the coefficients of every transform of the block. How many of them have any (EobTotal)
+fn vp9_read_residual(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    var size = load64(t + VP9TL_SIZE);
+    var wide = vp9_wide8(size) * 2;          # in fours of samples
+    var high = vp9_high8(size) * 2;
+    var inter = load8(m + VP9MI_REF) != 0;
+    var skip = load8(m + VP9MI_SKIP);
+    var coefs = load64(t + VP9TL_COEFS);
+    var f = t + VP9TL_FACTORS + (load8(m + VP9MI_SEGMENT) * 16);
+    var tx = load8(m + VP9MI_TX);
+    var total = 0;
+    var plane = 0;
+    while (plane < 3) {
+        var ssx = 0;
+        var ssy = 0;
+        if (plane > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
+        if (plane == 1) { tx = vp9_uv_tx(size, tx, ssx, ssy); f = f + 8; }
+        var x0 = (load64(t + VP9TL_COL) * 2) >> ssx;
+        var y0 = (load64(t + VP9TL_ROW) * 2) >> ssy;
+        var above = load64(t + VP9TL_ABOVE_NZ + (plane * 8)) + x0;
+        var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
+        var w = wide >> ssx;
+        var h = high >> ssy;
+        if (skip != 0) {
+            dr_fill(above, 0, w);
+            dr_fill(left, 0, h);
+            plane = plane + 1;
+            continue;
+        }
+        var step = 1 << tx;
+        var n = 16 << (tx * 2);
+        var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
+        var xs = ((load64(s + VP9S_COLS) * 2) >> ssx) - x0;   # what of the block is inside the frame
+        var ys = ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0;
+        if (xs > w) { xs = w; }
+        if (ys > h) { ys = h; }
+        var scan = vp9_scan(tx, 0);
+        var by_mode = (plane == 0) && (inter == 0) && (tx < 3) && (load64(s + VP9S_LOSSLESS) == 0);
+        var y = 0;
+        while (y < ys) {
+            var x = 0;
+            while (x < xs) {
+                if (by_mode != 0) {   # mode2txfm_map (10.2): V, D117, D63 the row scan, H, D153, D207 the col scan
+                    var mode = load8(m + VP9MI_SUB);
+                    if (tx == 0) { mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1)); }
+                    scan = vp9_scan(tx, (0x0211200120 >> (mode * 4)) & 3);
+                }
+                var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
+                var eob = vp9_read_tokens(t, scan, n, at, ctx, f, coefs);
+                var some = eob > 0;
+                vp9_set_nz(above + x, tx, some, xs - x);
+                vp9_set_nz(left + y, tx, some, ys - y);
+                if (some != 0) {
+                    total = total + 1;
+                    dr_fill(coefs, 0, n * 4);
+                }
+                x = x + step;
+            }
+            y = y + step;
+        }
+        plane = plane + 1;
+    }
+    return total;
+}
+
+# --- vp9_dec.cyr ---
+
+# @public — drishti VP9: a frame read: its headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1).
+# Nothing is made of what is read yet: the pictures are 0.11.2's and 0.11.3's (docs/development/roadmap.md), and so is
+# what a player calls.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/vpx_bool.cyr and
+# the whole of VP9 before it. Every symbol carries the vp9_ prefix.
+#
+# WHAT A FRAME IS: one of those vp9_superframe finds in a chunk (src/vp9_hdr.cyr), which is the payload of one IVF
+# frame, or of one WebM or Matroska block.
+#
+# ERRORS stay, as in the other decoders: what comes behind one would be read by probabilities that are not there.
+# vp9_dec_reset goes on from the next frame that needs nothing from before it, a key frame or an intra-only one. What
+# comes before the first of these is VP9_ERR_NO_KEY_FRAME and is passed over: nothing stops.
+#
+# DATA THAT END EARLY are DR_ERR_TRUNCATED, as in libvpx: a header, a tile or a decoder's bools that reach past their
+# bytes.
+#
+# DATA THAT END LATE are VP9_ERR_BAD_BOOLS: behind the last bool of the compressed header and of each tile there is
+# nothing but zeros (exit_bool( ), 9.2.3), and one bit turned in the middle seldom leaves it so. It is what tells most
+# damage: 90% of single bits turned are refused with it, 40% without. libvpx and ffmpeg do not hold a stream to it
+# (docs/sources.md); every stream of libvpx's own suite keeps to it.
+#
+# MEMORY (ADR 0002): what a frame says is kept for this one and the one before it, a record of 48 bytes and a pointer
+# for each 8x8 of each, with two maps of its segments: 114 bytes for 64 luma samples; 8 for each 8x8 across. Room that
+# has to grow leaves the old one behind, and is made twice as large at least.
+#
+# HOW LARGE: a side may have 65536 samples, and a frame 2^28 of them, unless vp9_dec_set_limit says less.
+
+enum Vp9Dec {
+    VP9D_STATE    = 0;      # Vp9State
+    VP9D_TILE     = 8;      # Vp9Tile
+    VP9D_BOOLS    = 16;     # the bool decoder: of the compressed header, then of each tile
+    VP9D_ARENA    = 24;     # what one frame's headers take
+    VP9D_WORK     = 32;     # a block's coefficients and TokenCache
+    VP9D_BLOCKS   = 40;     # two grids, two of the records (VP9TL_GRID, _MIS), then two segment maps
+    VP9D_BLOCKS_ROOM = 48;  # the bytes that are there
+    VP9D_ABOVE    = 56;     # what lies above a row of blocks (VP9TL_ABOVE_NZ and on)
+    VP9D_ABOVE_ROOM = 64;
+    VP9D_TURN     = 72;     # which of the two grids is this frame's, 0 or 1,
+    VP9D_MAP_TURN = 80;     # and which of the maps is written next
+    VP9D_ON       = 88;     # 1 behind the first key or intra-only frame
+    VP9D_ERR      = 96;     # what stopped it
+    VP9D_LIMIT    = 104;    # vp9_dec_set_limit
+    VP9D_SIZE     = 112;
+}
+# With VBOOL_TRACE the words of a tile's bools (src/vpx_bool.cyr) are followed by one with this bit and the tile's
+# number from 1 on, and four more: its bytes, how many coefficients are not 0, and x over them, the low 32 bits first
+enum Vp9Trace {
+    VP9_TR_TILE = 0x80000000;
+}
+enum Vp9DecLimits {
+    VP9_MAX_SAMPLES = 268435456;   # 2^28 luma samples: 16384 x 16384
+}
+
+# A decoder, or 0 out of memory
+fn vp9_dec_new(): i64 {
+    if (vp9_tables() != DR_OK) { return 0; }
+    var d = dr_alloc_keep(VP9D_SIZE);
+    if (d == 0) { return 0; }
+    dr_fill(d, 0, VP9D_SIZE);
+    store64(d + VP9D_STATE, dr_alloc_keep(VP9S_SIZE));
+    store64(d + VP9D_TILE, dr_alloc_keep(VP9TL_BYTES));
+    store64(d + VP9D_BOOLS, dr_alloc_keep(VBOOL_SIZE));
+    store64(d + VP9D_ARENA, dr_arena_new(4096));
+    store64(d + VP9D_WORK, dr_alloc_keep(4096 + 1024));
+    var i = 0;
+    while (i < 5) {
+        if (load64(d + (i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    store64(d + VP9D_LIMIT, VP9_MAX_SAMPLES);
+    vp9_state_init(load64(d + VP9D_STATE));
+    dr_fill(load64(d + VP9D_WORK), 0, 4096);
+    return d;
+}
+# Forget the stream and what stopped it; memory and the limit stay
+fn vp9_dec_reset(d): i64 {
+    vp9_state_init(load64(d + VP9D_STATE));
+    dr_fill(load64(d + VP9D_WORK), 0, 4096);
+    store64(d + VP9D_ON, 0);
+    store64(d + VP9D_ERR, DR_OK);
+    return DR_OK;
+}
+# Refuse frames of more than `samples` luma samples: DR_ERR_OVERSIZE, before anything is taken for them. 0: as at first
+fn vp9_dec_set_limit(d, samples): i64 {
+    if (samples < 0) { return DR_ERR_BOUNDS; }
+    if ((samples == 0) || (samples > VP9_MAX_SAMPLES)) { samples = VP9_MAX_SAMPLES; }
+    store64(d + VP9D_LIMIT, samples);
+    return DR_OK;
+}
+# What stopped it, DR_OK when nothing has
+fn vp9_dec_err(d): i64 { return load64(d + VP9D_ERR); }
+
+# What an error is, in words: this family's, and the shared ones
+fn vp9_err_name(e): cstring {
+    if (e == VP9_ERR_BAD_MARKER) { return "VP9: bad frame marker"; }
+    if (e == VP9_ERR_BAD_SYNC) { return "VP9: bad frame sync code"; }
+    if (e == VP9_ERR_NO_KEY_FRAME) { return "VP9: no key frame yet"; }
+    if (e == VP9_ERR_NO_REF) { return "VP9: a frame that is not there"; }
+    if (e == VP9_ERR_BAD_REF) { return "VP9: a reference of an impossible size or format"; }
+    if (e == VP9_ERR_NO_PROBS) { return "VP9: probabilities that no frame saved"; }
+    if (e == VP9_ERR_BAD_BOOLS) { return "VP9: entropy coded data out of step"; }
+    if (e == VP9_ERR_BAD_BLOCK) { return "VP9: an impossible block size"; }
+    if (e == VP9_ERR_BAD_MV) { return "VP9: a motion vector out of range"; }
+    return dr_err_name(e);
+}
+
+# Room for `need` bytes at the pointer d + at, whose size is behind it. DR_OK, DR_ERR_OOM
+fn vp9_dec_room(d, at, need): i64 {
+    var had = load64(d + at + 8);
+    if (had >= need) { return DR_OK; }
+    if (need < (2 * had)) { need = 2 * had; }
+    var p = dr_alloc_keep(need);
+    if (p == 0) { return DR_ERR_OOM; }
+    store64(d + at, p);
+    store64(d + at + 8, need);
+    return DR_OK;
+}
+# The memory a frame of the size in the state asks for, and where in it everything is
+fn vp9_dec_place(d): i64 {
+    var s = load64(d + VP9D_STATE);
+    var t = load64(d + VP9D_TILE);
+    if ((load64(s + VP9S_W) * load64(s + VP9S_H)) > load64(d + VP9D_LIMIT)) { return DR_ERR_OVERSIZE; }
+    var cols = load64(s + VP9S_COLS);
+    var n = cols * load64(s + VP9S_ROWS);
+    var wide = (cols + 7) & (0 - 8);
+    var e = vp9_dec_room(d, VP9D_BLOCKS, n * ((2 * (8 + VP9MI_BYTES)) + 2));
+    if (e == DR_OK) { e = vp9_dec_room(d, VP9D_ABOVE, wide * 8); }
+    if (e != DR_OK) { return e; }
+    var p = load64(d + VP9D_BLOCKS);
+    var turn = load64(d + VP9D_TURN);
+    store64(t + VP9TL_STATE, s);
+    store64(t + VP9TL_BOOLS, load64(d + VP9D_BOOLS));
+    store64(t + VP9TL_GRID, p + (turn * n * 8));
+    store64(t + VP9TL_PREV, 0);
+    if (load64(s + VP9S_USE_PREV) != 0) { store64(t + VP9TL_PREV, p + ((1 - turn) * n * 8)); }
+    store64(t + VP9TL_MIS, p + (n * 16) + (turn * n * VP9MI_BYTES));
+    p = p + (n * 2 * (8 + VP9MI_BYTES));
+    turn = load64(d + VP9D_MAP_TURN);
+    store64(t + VP9TL_MAP, 0);
+    if (load64(s + VP9S_SEG_MAP) != 0) { store64(t + VP9TL_MAP, p + (turn * n)); }
+    store64(t + VP9TL_PREV_MAP, p + ((1 - turn) * n));
+    if (load64(s + VP9S_CLEAR_MAP) != 0) { dr_fill(p + ((1 - turn) * n), 0, n); }
+    p = load64(d + VP9D_ABOVE);
+    dr_fill(p, 0, wide * 8);   # clear_above_context( )
+    store64(t + VP9TL_ABOVE_NZ, p);
+    store64(t + VP9TL_ABOVE_NZ + 8, p + (wide * 2));
+    store64(t + VP9TL_ABOVE_NZ + 16, p + (wide * 4));
+    store64(t + VP9TL_ABOVE_PART, p + (wide * 6));
+    store64(t + VP9TL_ABOVE_PRED, p + (wide * 7));
+    store64(t + VP9TL_COEFS, load64(d + VP9D_WORK));
+    store64(t + VP9TL_CACHE, load64(d + VP9D_WORK) + 4096);
+    store64(t + VP9TL_ERR, DR_OK);
+    return DR_OK;
+}
+
+# decode_block( ), 6.4.4: a block of `size` whose first 8x8 is at r, c
+fn vp9_dec_block(t, r, c, size): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var cols = load64(s + VP9S_COLS);
+    if (size >= 3) {
+        if (vp9_chroma_fits(size, load64(s + VP9S_SSX), load64(s + VP9S_SSY)) == 0) {
+            if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_BLOCK); }
+            return 0;
+        }
+    }
+    var at = (r * cols) + c;
+    var grid = load64(t + VP9TL_GRID) + (at * 8);
+    var m = load64(t + VP9TL_MIS) + (at * VP9MI_BYTES);
+    store64(t + VP9TL_ROW, r);
+    store64(t + VP9TL_COL, c);
+    store64(t + VP9TL_SIZE, size);
+    store64(t + VP9TL_MI, m);
+    store64(t + VP9TL_UP, 0);                # AvailU, AvailL
+    store64(t + VP9TL_LEFT, 0);
+    if (r > 0) { store64(t + VP9TL_UP, load64(grid - (cols * 8))); }
+    if (c > load64(t + VP9TL_COL0)) { store64(t + VP9TL_LEFT, load64(grid - 8)); }
+    vp9_read_mode_info(t);
+    if (load64(t + VP9TL_ERR) != DR_OK) { return 0; }
+    var total = vp9_read_residual(t);
+    if ((total == 0) && (size >= 3) && (load8(m + VP9MI_REF) != 0)) { store8(m + VP9MI_SKIP, 1); }
+    var wide = vp9_wide8(size);
+    var high = vp9_high8(size);
+    if (wide > (cols - c)) { wide = cols - c; }
+    if (high > (load64(s + VP9S_ROWS) - r)) { high = load64(s + VP9S_ROWS) - r; }
+    var map = load64(t + VP9TL_MAP);
+    if (map != 0) { map = map + at; }
+    while (high > 0) {
+        var x = 0;
+        while (x < wide) { store64(grid + (x * 8), m); x = x + 1; }
+        grid = grid + (cols * 8);
+        if (map != 0) { dr_fill(map, load8(m + VP9MI_SEGMENT), wide); map = map + cols; }
+        high = high - 1;
+    }
+    return 0;
+}
+# decode_partition( ), 6.4.3: the square at r, c of 1 << log 8x8 a side
+fn vp9_dec_partition(t, r, c, log): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var rows = load64(s + VP9S_ROWS);
+    var cols = load64(s + VP9S_COLS);
+    if ((r >= rows) || (c >= cols)) { return 0; }
+    if (load64(t + VP9TL_ERR) != DR_OK) { return 0; }
+    var n = 1 << log;
+    var half = n >> 1;
+    var above = load64(t + VP9TL_ABOVE_PART) + c;
+    var left = t + VP9TL_LEFT_PART + (r & 7);
+    # the context of partition (9.3.2): what is above the first 8x8 is above them all, as far as a square of this size
+    # can tell
+    var ctx = (log * 4) + (((load8(left) >> (3 - log)) & 1) * 2) + ((load8(above) >> (3 - log)) & 1);
+    var p = s + VP9S_PROBS + VP9P_PART + (ctx * 3);
+    if (load64(s + VP9S_INTRA) != 0) { p = VP9_T + VP9T_KF_PART + (ctx * 3); }
+    var b = load64(t + VP9TL_BOOLS);
+    var has_rows = (r + half) < rows;
+    var has_cols = (c + half) < cols;
+    var how = 3;                             # 0 PARTITION_NONE, 1 _HORZ, 2 _VERT, 3 _SPLIT
+    if ((has_rows != 0) && (has_cols != 0)) { how = vp9_read_tree(b, VP9TR_PARTITION, p); }
+    elif (has_cols != 0) { how = 1 + (2 * vbool_dec_bool(b, load8(p + 1))); }
+    elif (has_rows != 0) { how = 2 + vbool_dec_bool(b, load8(p + 2)); }
+    vp9_count(s + VP9S_COUNTS + VP9C_PART + (ctx * 16), how);
+    # subsize_lookup: below the square stand what is half as high, half as wide, and the next smaller square
+    var size = 3 + (log * 3) - how;
+    if ((how == 0) || (log == 0)) { vp9_dec_block(t, r, c, size); }
+    elif (how == 1) {
+        vp9_dec_block(t, r, c, size);
+        if ((has_rows != 0) && (load64(t + VP9TL_ERR) == DR_OK)) { vp9_dec_block(t, r + half, c, size); }
+    } elif (how == 2) {
+        vp9_dec_block(t, r, c, size);
+        if ((has_cols != 0) && (load64(t + VP9TL_ERR) == DR_OK)) { vp9_dec_block(t, r, c + half, size); }
+    } else {
+        vp9_dec_partition(t, r, c, log - 1);
+        vp9_dec_partition(t, r, c + half, log - 1);
+        vp9_dec_partition(t, r + half, c, log - 1);
+        vp9_dec_partition(t, r + half, c + half, log - 1);
+        if (log > 0) { return 0; }
+    }
+    dr_fill(above, 15 >> (log + 1 - (how >> 1)), n);       # as wide as the parts are,
+    dr_fill(left, 15 >> (log + 1 - (how & 1)), n);         # and as high
+    return 0;
+}
+# get_tile_offset( ), 6.4.1
+fn vp9_tile_offset(i, n, log): i64 {
+    var at = ((i * ((n + 7) >> 3)) >> log) << 3;
+    if (at > n) { return n; }
+    return at;
+}
+# decode_tile( ), 6.4.2: the tile in row i and column k of them. DR_OK, or what is wrong with it
+fn vp9_dec_tile(t, i, k): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var b = load64(t + VP9TL_BOOLS);
+    if (vbool_dec_bool(b, 128) != 0) { return VP9_ERR_BAD_BOOLS; }   # the marker (9.2.1)
+    var r = vp9_tile_offset(i, load64(s + VP9S_ROWS), load64(s + VP9S_TILE_ROWS));
+    var end = vp9_tile_offset(i + 1, load64(s + VP9S_ROWS), load64(s + VP9S_TILE_ROWS));
+    store64(t + VP9TL_COL0, vp9_tile_offset(k, load64(s + VP9S_COLS), load64(s + VP9S_TILE_COLS)));
+    store64(t + VP9TL_COL1, vp9_tile_offset(k + 1, load64(s + VP9S_COLS), load64(s + VP9S_TILE_COLS)));
+    while (r < end) {
+        dr_fill(t + VP9TL_LEFT_NZ, 0, 64);   # clear_left_context( )
+        var c = load64(t + VP9TL_COL0);
+        while (c < load64(t + VP9TL_COL1)) {
+            vp9_dec_partition(t, r, c, 3);
+            if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
+            if (load64(t + VP9TL_ERR) != DR_OK) { return load64(t + VP9TL_ERR); }
+            c = c + 8;
+        }
+        r = r + 8;
+    }
+    return vbool_dec_err(b);   # (a tile of no blocks has its marker all the same, 7.4.1)
+}
+# decode_tiles( ), 6.4, from p to end
+fn vp9_dec_tiles(d, p, end): i64 {
+    var s = load64(d + VP9D_STATE);
+    var b = load64(d + VP9D_BOOLS);
+    var log = load64(s + VP9S_TILE_COLS);
+    var n = 1 << (log + load64(s + VP9S_TILE_ROWS));
+    var i = 0;
+    while (i < n) {
+        var size = end - p;
+        if (i < (n - 1)) {
+            if (size < 4) { return DR_ERR_TRUNCATED; }
+            size = (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3);
+            p = p + 4;
+            if (size > (end - p)) { return DR_ERR_TRUNCATED; }
+        }
+        store64(b + VBOOL_WHO, i + 1);
+        vbool_dec_start(b, p, size);
+        #ifdef VBOOL_TRACE
+        store64(load64(d + VP9D_TILE) + VP9TL_COEF_N, 0);
+        store64(load64(d + VP9D_TILE) + VP9TL_COEF_SUM, 7);
+        #endif
+        var e = vp9_dec_tile(load64(d + VP9D_TILE), i >> log, i & ((1 << log) - 1));
+        if (e != DR_OK) { return e; }
+        if (vbool_dec_rest_is_zero(b) == 0) { return VP9_ERR_BAD_BOOLS; }
+        #ifdef VBOOL_TRACE
+        dr_tr_word(VP9_TR_TILE | (i + 1));   # (behind its bools)
+        dr_tr_word(size);
+        dr_tr_word(load64(load64(d + VP9D_TILE) + VP9TL_COEF_N));
+        dr_tr_word(load64(load64(d + VP9D_TILE) + VP9TL_COEF_SUM));
+        dr_tr_word(load64(load64(d + VP9D_TILE) + VP9TL_COEF_SUM) >> 32);
+        #endif
+        p = p + size;
+        i = i + 1;
+    }
+    return DR_OK;
+}
+
+# Whether a frame by its first bits is one that a decode can begin with: a key frame, or an intra-only one (6.2)
+fn vp9_begins(buf, len): i64 {
+    if (len < 1) { return 0; }
+    var v = load8(buf) << 8;
+    if (len > 1) { v = v | load8(buf + 1); }
+    if (((v >> 12) & 3) == 3) { v = v << 1; }   # profile 3 has a bit more
+    if (((v >> 11) & 1) != 0) { return 0; }     # show_existing_frame
+    if (((v >> 10) & 1) == 0) { return 1; }     # frame_type
+    return (((v >> 9) & 1) == 0) && (((v >> 7) & 1) != 0);   # show_frame, and behind error_resilient_mode intra_only
+}
+
+# One frame, buf[ 0..len ), read
+fn vp9_dec_frame(d, buf, len): i64 {
+    if ((buf == 0) || (len < 0)) { return DR_ERR_BOUNDS; }
+    var s = load64(d + VP9D_STATE);
+    if ((load64(d + VP9D_ON) == 0) && (vp9_begins(buf, len) == 0)) { return VP9_ERR_NO_KEY_FRAME; }
+    var br = dr_br_init(buf, len);
+    if (br == 0) { return DR_ERR_OOM; }
+    var e = vp9_read_uncompressed(s, br);
+    if (e != DR_OK) { return e; }
+    var p = buf + ((dr_br_bit_pos(br) + 7) >> 3);
+    if (load64(s + VP9S_EXISTING) != 0) {   # padding_bit, 6.1: nothing but zeros behind it
+        while (p < (buf + len)) { if (load8(p) != 0) { return DR_ERR_FORBIDDEN_BIT; } p = p + 1; }
+        return DR_OK;
+    }
+    e = vp9_dec_place(d);
+    if (e != DR_OK) { return e; }
+    var size = load64(s + VP9S_HDR_SIZE);
+    if (size > (buf + len - p)) { return DR_ERR_TRUNCATED; }
+    var ctx = load64(s + VP9S_CTX);
+    if (((load64(s + VP9S_SAVED_ANY) >> ctx) & 1) == 0) { return VP9_ERR_NO_PROBS; }
+    dr_copy(s + VP9S_PROBS, s + VP9S_SAVED + (ctx * VP9P_SIZE), VP9P_SIZE);
+    dr_fill(s + VP9S_COUNTS, 0, VP9C_SIZE);
+    var b = load64(d + VP9D_BOOLS);
+    store64(b + VBOOL_WHO, 0);
+    vbool_dec_start(b, p, size);
+    if (vbool_dec_bool(b, 128) != 0) { return VP9_ERR_BAD_BOOLS; }
+    vp9_read_compressed(s, b);
+    if (vbool_dec_err(b) != DR_OK) { return vbool_dec_err(b); }
+    if (vbool_dec_rest_is_zero(b) == 0) { return VP9_ERR_BAD_BOOLS; }
+    vp9_make_factors(load64(d + VP9D_TILE));
+    e = vp9_dec_tiles(d, p + size, buf + len);
+    if (e != DR_OK) { return e; }
+    vp9_refresh_probs(s);
+    vp9_refresh_slots(s);
+    store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
+    if (load64(s + VP9S_SEG_MAP) != 0) { store64(d + VP9D_MAP_TURN, 1 - load64(d + VP9D_MAP_TURN)); }
+    store64(d + VP9D_ON, 1);
+    return DR_OK;
+}
+# ...with what stopped the decoder before it: DR_OK, VP9_ERR_NO_KEY_FRAME for a frame that was passed over, or what
+# stopped it now, which every later call says again until vp9_dec_reset. A frame of no bytes is none, and nothing
+# happens.
+fn vp9_dec_read(d, buf, len): i64 {
+    if (load64(d + VP9D_ERR) != DR_OK) { return load64(d + VP9D_ERR); }
+    if (len == 0) { return DR_OK; }
+    dr_arena_reset(load64(d + VP9D_ARENA));
+    var scope = dr_alloc_scope(load64(d + VP9D_ARENA));
+    var e = vp9_dec_frame(d, buf, len);
+    dr_alloc_scope(scope);
+    if (e != VP9_ERR_NO_KEY_FRAME) { store64(d + VP9D_ERR, e); }
+    return e;
+}

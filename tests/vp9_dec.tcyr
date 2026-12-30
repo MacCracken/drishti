@@ -1,0 +1,607 @@
+# tests/vp9_dec.tcyr — the reading of VP9 (src/vp9_dec.cyr, 0.11.1) where a stream is not as it should be: which errors
+# stop it and which do not, where it goes on, the size limit, its memory, what becomes of it when there is none; and
+# what a chunk holds (vp9_superframe, Annex B).
+#
+# The frames are made here, field by field from the standard's 6.2 to 6.4, by the core's bit writer and the bool
+# encoder: pictures of one or four 8x8 without coefficients. What whole streams give is tests/vp9.tcyr's.
+include "src/main.cyr"
+
+# ---- a frame: its header's fields, and its blocks
+var F_Profile = 0;
+var F_Kind = 0;         # 0 a key frame, 1 an intra-only one, 2 an inter one, 3 one that is shown again
+var F_Resilient = 0;
+var F_Reset = 0;        # reset_frame_context
+var F_Ctx = 0;          # frame_context_idx
+var F_W = 8;
+var F_H = 8;
+var F_Ssx = 0;          # in profile 1: 4:4:4, or 4:4:0 with F_Ssy
+var F_Ssy = 0;
+var F_Refresh = 0;      # refresh_frame_flags, of all but a key frame
+var F_Slots = 0;        # ref_frame_idx, 4 bits each, the last frame's the lowest; the slot that is shown again
+var F_Found = 0;        # found_ref of the first: the size is not coded
+var F_Cols = 0;         # how often increment_tile_cols_log2 is 1 (one 0 behind it, if F_ColsEnd)
+var F_ColsEnd = 0;
+var F_Rows = 0;         # tile_rows_log2
+var F_Skips = 0;        # segment 0 is skipped (SEG_LVL_SKIP)
+var F_Part = 0;         # the partition of the 8x8, or of the 16x16 where that is the picture
+var F_Ref = 0;          # what an inter frame's block refers to: 0 none (intra), 1 last, 2 golden, 3 altref
+var F_Mode = 12;        # its mode: 12 ZEROMV, 13 NEWMV with the longest vector there is
+var F_Mark = 0;         # the marker bits: 1 the header's, 2 the tile's
+var F_NoSize = 0;       # header_size_in_bytes 0
+fn fields(kind): i64 {
+    F_Profile = 0; F_Kind = kind; F_Resilient = 0; F_Reset = 0; F_Ctx = 0; F_W = 8; F_H = 8; F_Ssx = 0; F_Ssy = 0;
+    F_Refresh = 1; F_Slots = 0; F_Found = 0; F_Cols = 0; F_ColsEnd = 0; F_Rows = 0; F_Skips = 0; F_Part = 0; F_Ref = 0;
+    F_Mode = 12; F_Mark = 0; F_NoSize = 0;
+    return 0;
+}
+
+var Buf = 0;       # the frame made last, and its bytes
+var Len = 0;
+var HeadLen = 0;   # those of its uncompressed header, and of its compressed one
+var CompLen = 0;
+
+fn put_size(w): i64 {   # frame_size( ), render_size( )
+    dr_bw_put_bits(w, F_W - 1, 16);
+    dr_bw_put_bits(w, F_H - 1, 16);
+    return dr_bw_put_bits(w, 0, 1);
+}
+fn put_color(w): i64 {  # color_config( )
+    dr_bw_put_bits(w, 2, 3);                    # CS_BT_709
+    dr_bw_put_bits(w, 0, 1);
+    if ((F_Profile & 1) != 0) { dr_bw_put_bits(w, (F_Ssx << 2) | (F_Ssy << 1), 3); }
+    return 0;
+}
+fn head(comp): i64 {
+    var w = dr_bw_init(64);
+    dr_bw_put_bits(w, 2, 2);                    # frame_marker
+    dr_bw_put_bits(w, ((F_Profile & 1) << 1) | (F_Profile >> 1), 2);
+    if (F_Profile == 3) { dr_bw_put_bits(w, 0, 1); }   # reserved_zero
+    dr_bw_put_bits(w, F_Kind == 3, 1);          # show_existing_frame
+    if (F_Kind == 3) { dr_bw_put_bits(w, F_Slots, 3); }
+    else {
+        dr_bw_put_bits(w, F_Kind > 0, 1);       # frame_type
+        dr_bw_put_bits(w, F_Kind != 1, 1);      # show_frame
+        dr_bw_put_bits(w, F_Resilient, 1);
+        if (F_Kind == 1) { dr_bw_put_bits(w, 1, 1); }   # intra_only
+        if ((F_Kind > 0) && (F_Resilient == 0)) { dr_bw_put_bits(w, F_Reset, 2); }
+        if (F_Kind < 2) {
+            dr_bw_put_bits(w, 0x498342, 24);
+            if ((F_Kind == 0) || (F_Profile > 0)) { put_color(w); }
+            if (F_Kind == 1) { dr_bw_put_bits(w, F_Refresh, 8); }
+            put_size(w);
+        } else {
+            dr_bw_put_bits(w, F_Refresh, 8);
+            var i = 0;
+            while (i < 3) { dr_bw_put_bits(w, ((F_Slots >> (i * 4)) & 7) << 1, 4); i = i + 1; }   # no sign_bias
+            dr_bw_put_bits(w, F_Found, 1);
+            if (F_Found == 0) { dr_bw_put_bits(w, 0, 2); put_size(w); } else { dr_bw_put_bits(w, 0, 1); }
+            dr_bw_put_bits(w, 0, 1);            # allow_high_precision_mv
+            dr_bw_put_bits(w, 1, 3);            # not switchable: EIGHTTAP
+        }
+        if (F_Resilient == 0) { dr_bw_put_bits(w, 3, 2); }      # refresh_frame_context, parallel
+        dr_bw_put_bits(w, F_Ctx, 2);
+        dr_bw_put_bits(w, 0, 10);               # no loop filter, no deltas
+        dr_bw_put_bits(w, 60, 8);               # base_q_idx
+        dr_bw_put_bits(w, 0, 3);
+        dr_bw_put_bits(w, F_Skips, 1);          # segmentation_enabled: no map, but data
+        if (F_Skips != 0) {
+            dr_bw_put_bits(w, 2, 3);
+            dr_bw_put_bits(w, 1, 4);            # segment 0: the fourth feature, which has no value
+            dr_bw_put_bits(w, 0, 28);
+        }
+        dr_bw_put_bits(w, (1 << F_Cols) - 1, F_Cols);
+        if (F_ColsEnd != 0) { dr_bw_put_bits(w, 0, 1); }
+        dr_bw_put_bits(w, F_Rows > 0, 1);
+        if (F_Rows > 0) { dr_bw_put_bits(w, F_Rows - 1, 1); }
+        dr_bw_put_bits(w, comp, 16);
+    }
+    HeadLen = dr_bw_flush(w);
+    dr_copy(Buf, dr_bw_buf(w), HeadLen);
+    return HeadLen;
+}
+# v by a tree and its probabilities, as vp9_read_tree reads it
+fn put_tree(e, tree, p, v): i64 {
+    var t = VP9_T + VP9T_TREES + tree;
+    var path = 128 + v;                         # from the leaf up: who refers to it
+    var bits = 0;
+    var nodes = 0;
+    var n = 0;
+    while (path != 0) {
+        var i = 0;
+        while (load8(t + i) != path) { i = i + 1; }
+        bits = (bits << 1) | (i & 1);
+        nodes = (nodes << 8) | (i >> 1);
+        path = i & (0 - 2);
+        n = n + 1;
+    }
+    while (n > 0) {
+        vbool_enc_bool(e, load8(p + (nodes & 255)), bits & 1);
+        bits = bits >> 1;
+        nodes = nodes >> 8;
+        n = n - 1;
+    }
+    return 0;
+}
+fn put_block(e, small): i64 {
+    var p = VP9_T + VP9T_DEFAULT;
+    var i = 0;
+    if (F_Skips == 0) { vbool_enc_bool(e, load8(p + VP9P_SKIP), 1); }
+    if (F_Kind < 2) {
+        while (i <= (3 * small)) { put_tree(e, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_YMODE, 0); i = i + 1; }
+        return put_tree(e, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_UVMODE, 0);
+    }
+    vbool_enc_bool(e, load8(p + VP9P_IS_INTER), F_Ref > 0);
+    if (F_Ref == 0) {
+        put_tree(e, VP9TR_INTRA_MODE, p + VP9P_YMODE + 9, 0);
+        return put_tree(e, VP9TR_INTRA_MODE, p + VP9P_UVMODE, 0);
+    }
+    vbool_enc_bool(e, load8(p + VP9P_SINGLE_REF + 4), F_Ref > 1);
+    if (F_Ref > 1) { vbool_enc_bool(e, load8(p + VP9P_SINGLE_REF + 5), F_Ref - 2); }
+    if (F_Skips != 0) { return 0; }
+    put_tree(e, VP9TR_INTER_MODE, p + VP9P_INTER_MODE + 6, F_Mode - 10);
+    if (F_Mode == 13) {                         # its column alone: class 10, every bit 1: 16384 eighths
+        put_tree(e, VP9TR_MV_JOINT, p + VP9P_MV_JOINT, 1);
+        p = p + VP9P_MV + VP9PV_SIZE;
+        vbool_enc_bool(e, load8(p + VP9PV_SIGN), 0);
+        put_tree(e, VP9TR_MV_CLASS, p + VP9PV_CLASS, 10);
+        while (i < 10) { vbool_enc_bool(e, load8(p + VP9PV_BITS + i), 1); i = i + 1; }
+        put_tree(e, VP9TR_MV_FR, p + VP9PV_FR, 3);
+    }
+    return 0;
+}
+fn put_flush(e, at): i64 {
+    var n = vbool_enc_flush(e);
+    dr_copy(at, vbool_enc_buf(e), n);
+    return n;
+}
+fn frame(): i64 {
+    if (F_Kind == 3) { Len = head(0); return Len; }
+    var p = VP9_T + VP9T_DEFAULT;
+    var e = vbool_enc_init(512);
+    vbool_enc_bool(e, 128, F_Mark & 1);
+    vbool_enc_literal(e, 0, 2);                 # tx_mode ONLY_4X4
+    vbool_enc_literal(e, 0, 1);                 # no coef_probs
+    var n = 3;                                  # and no other probability changes: skip,
+    if (F_Kind == 2) { n = 3 + 21 + 4 + 10 + 36 + 48 + 3 + 66 - 4; }   # and an inter frame's, but the filter's and hp's
+    while (n > 0) { vbool_enc_bool(e, 252, 0); n = n - 1; }
+    var comp = Buf + 65536;
+    CompLen = put_flush(e, comp);
+    n = CompLen;
+    if (F_NoSize != 0) { n = 0; }
+    head(n);
+    dr_copy(Buf + HeadLen, comp, CompLen);
+    Len = HeadLen + CompLen;
+    n = (1 << F_Rows) - 1;                      # of so few rows all lie in the last tile
+    while (n > 0) { store32(Buf + Len, 0x01000000); store8(Buf + Len + 4, 0); Len = Len + 5; n = n - 1; }
+    e = vbool_enc_init(512);
+    vbool_enc_bool(e, 128, F_Mark >> 1);
+    var parts = VP9_T + VP9T_KF_PART;
+    if (F_Kind == 2) { parts = p + VP9P_PART; }
+    if (F_W > 8) { put_tree(e, VP9TR_PARTITION, parts + 12, F_Part); put_block(e, 0); }
+    else { put_tree(e, VP9TR_PARTITION, parts, F_Part); put_block(e, F_Part == 3); }
+    Len = Len + put_flush(e, Buf + Len);
+    return Len;
+}
+
+var D = 0;
+fn read(): i64 { return vp9_dec_read(D, Buf, Len); }
+fn again(): i64 { frame(); return read(); }
+# a key frame read behind a reset, its fields left for the next frame's kind
+fn key_then(kind): i64 {
+    vp9_dec_reset(D);
+    fields(0);
+    assert_eq(again(), DR_OK, "a key frame");
+    fields(kind);
+    return 0;
+}
+
+fn test_start() {
+    test_group("where a decode can begin");
+    fields(2);
+    assert_eq(again(), VP9_ERR_NO_KEY_FRAME, "not at an inter frame");
+    fields(3);
+    assert_eq(again(), VP9_ERR_NO_KEY_FRAME, "nor at one that is shown again");
+    F_Profile = 3;
+    assert_eq(again(), VP9_ERR_NO_KEY_FRAME, "of profile 3 neither");
+    assert_eq(vp9_dec_err(D), DR_OK, "nothing stops for them");
+    fields(0);
+    assert_eq(again(), DR_OK, "at a key frame");
+    fields(2);
+    assert_eq(again(), DR_OK, "and an inter frame is read behind it");
+    vp9_dec_reset(D);
+    assert_eq(read(), VP9_ERR_NO_KEY_FRAME, "but not behind a reset");
+    fields(1);
+    assert_eq(again(), VP9_ERR_NO_PROBS, "at an intra-only frame that saves no context there are no probabilities");
+    assert_eq(vp9_dec_err(D), VP9_ERR_NO_PROBS, "and that stops it");
+    vp9_dec_reset(D);
+    F_Reset = 2; F_Ctx = 1;
+    assert_eq(again(), VP9_ERR_NO_PROBS, "nor in one that saves the second, for it is read by the first");
+    vp9_dec_reset(D);
+    F_Ctx = 0;
+    assert_eq(again(), DR_OK, "one that saves the first is read");
+    fields(2);
+    F_Ctx = 1;
+    assert_eq(again(), VP9_ERR_NO_PROBS, "and an inter frame by the second is not");
+    vp9_dec_reset(D);
+    fields(1);
+    F_Reset = 3;
+    assert_eq(again(), DR_OK, "one that saves all four");
+    fields(2);
+    F_Ctx = 3;
+    assert_eq(again(), DR_OK, "leaves any of them");
+    vp9_dec_reset(D);
+    fields(1);
+    F_Resilient = 1;
+    assert_eq(again(), DR_OK, "and so does one that is error resilient");
+    assert_eq(vp9_dec_read(D, Buf, 0), DR_OK, "a frame of no bytes is none");
+    return 0;
+}
+fn test_references() {
+    test_group("frames that are referred to");
+    vp9_dec_reset(D);
+    fields(1);
+    F_Reset = 3; F_Refresh = 4;
+    assert_eq(again(), DR_OK, "one in slot 2");
+    fields(3);
+    F_Slots = 2;
+    assert_eq(again(), DR_OK, "it can be shown");
+    store8(Buf + Len, 0);
+    assert_eq(vp9_dec_read(D, Buf, Len + 1), DR_OK, "with zeros behind it");
+    store8(Buf + Len, 1);
+    assert_eq(vp9_dec_read(D, Buf, Len + 1), DR_ERR_FORBIDDEN_BIT, "and nothing else");
+    var i = 0;
+    while (i < 4) {   # what is not there: shown, and referred to in each of the three places
+        vp9_dec_reset(D);
+        fields(1);
+        F_Reset = 3; F_Refresh = 4;
+        again();
+        fields(2);
+        F_Slots = 0x222;
+        if (i == 3) { fields(3); F_Slots = 1; } else { F_Slots = F_Slots ^ (4 << (i * 4)); }
+        assert_eq(again(), VP9_ERR_NO_REF, "a slot that nothing went into");
+        i = i + 1;
+    }
+    # sizes: a reference may be up to twice as large and down to a sixteenth, each way
+    key_then(2);
+    F_W = 4;
+    assert_eq(again(), DR_OK, "a frame half as wide as its references");
+    key_then(2);
+    F_W = 3;
+    assert_eq(again(), VP9_ERR_BAD_REF, "less than half");
+    key_then(2);
+    F_H = 3;
+    assert_eq(again(), VP9_ERR_BAD_REF, "or less than half as high");
+    vp9_dec_reset(D);
+    fields(0);
+    F_W = 1; F_H = 1;
+    again();
+    fields(2);
+    F_W = 16; F_H = 16; F_Refresh = 0;
+    assert_eq(again(), DR_OK, "sixteen times as large");
+    F_W = 17;
+    assert_eq(again(), VP9_ERR_BAD_REF, "seventeen");
+    vp9_dec_reset(D);
+    fields(0);
+    F_W = 1; F_H = 1;
+    again();
+    fields(2);
+    F_H = 17;
+    assert_eq(again(), VP9_ERR_BAD_REF, "seventeen times as high");
+    # one of three that fits is enough for the frame, and not for a block that refers to another
+    i = 1;
+    while (i < 4) {
+        vp9_dec_reset(D);
+        fields(0);
+        F_W = 1; F_H = 1;
+        again();
+        fields(1);
+        F_Refresh = 2;
+        again();                                # 8x8 in slot 1, 1x1 in the others
+        fields(2);
+        F_Slots = 1 << ((i - 1) * 4);
+        F_W = 4; F_H = 4;
+        F_Ref = i;
+        assert_eq(again(), DR_OK, "all fit");
+        F_W = 3;
+        F_Ref = 1 + (i % 3);
+        assert_eq(again(), DR_OK, "a block of a frame that one does not fit, by another");
+        F_Ref = i;
+        assert_eq(again(), VP9_ERR_BAD_REF, "by that one");
+        i = i + 1;
+    }
+    # formats
+    vp9_dec_reset(D);
+    fields(0);
+    F_Profile = 1;
+    assert_eq(again(), DR_OK, "4:4:4");
+    fields(1);
+    F_Refresh = 2;
+    assert_eq(again(), DR_OK, "an intra-only frame of profile 0 is 4:2:0");
+    fields(2);
+    F_Slots = 0x111; F_Refresh = 0;
+    assert_eq(again(), DR_OK, "and is referred to by such");
+    F_Slots = 0x110;
+    assert_eq(again(), VP9_ERR_BAD_REF, "not together with one of 4:4:4");
+    key_then(2);
+    F_Found = 1; F_Ref = 3;
+    assert_eq(again(), DR_OK, "the size of a reference");
+    var s = load64(D + VP9D_STATE);
+    assert_eq((load64(s + VP9S_W) * 100) + load64(s + VP9S_H), 808, "is the frame's");
+    return 0;
+}
+fn test_data() {
+    test_group("data out of step");
+    key_then(0);
+    F_Mark = 1;
+    assert_eq(again(), VP9_ERR_BAD_BOOLS, "the header's marker bit");
+    assert_eq(vp9_dec_err(D), VP9_ERR_BAD_BOOLS, "stops it");
+    fields(0);
+    assert_eq(again(), VP9_ERR_BAD_BOOLS, "whatever comes");
+    key_then(0);
+    F_Mark = 2;
+    assert_eq(again(), VP9_ERR_BAD_BOOLS, "the tile's");
+    key_then(0);
+    F_NoSize = 1;
+    assert_eq(again(), DR_ERR_BAD_HEADER, "no compressed header");
+    # padding (9.2.3)
+    key_then(0);
+    frame();
+    dr_fill(Buf + Len, 0, 40);
+    assert_eq(vp9_dec_read(D, Buf, Len + 40), DR_OK, "zeros behind the last tile");
+    var i = 0;
+    var seen = 0;
+    while (i < 40) {
+        store8(Buf + Len + i, 1 << (i & 7));
+        if (vp9_dec_read(D, Buf, Len + 40) == VP9_ERR_BAD_BOOLS) { seen = seen + 1; }
+        vp9_dec_reset(D);
+        store8(Buf + Len + i, 0);
+        i = i + 1;
+    }
+    assert_eq(seen, 40, "a bit in any byte of them");
+    store8(Buf + HeadLen + CompLen - 1, load8(Buf + HeadLen + CompLen - 1) | 1);
+    assert_eq(read(), VP9_ERR_BAD_BOOLS, "the last bit of the compressed header");
+    # cut anywhere: an error, or zeros that no bool needed
+    key_then(0);
+    frame();
+    var whole = 0;
+    i = 1;
+    while (i < Len) {
+        var e = vp9_dec_read(D, Buf, i);
+        if (e == DR_OK) { whole = whole + 1; }
+        elif (e != DR_ERR_TRUNCATED) { assert_eq(e, DR_ERR_TRUNCATED, "or it is"); }
+        vp9_dec_reset(D);
+        i = i + 1;
+    }
+    assert_eq(whole, 2, "a tile of so few bools needs two of the four bytes it is flushed with");
+    # a frame of 8x8 in four rows of tiles: three of them have no blocks (7.4.1)
+    key_then(0);
+    F_Rows = 2;
+    assert_eq(again(), DR_OK, "tiles without a block");
+    var at = Buf + HeadLen + CompLen;
+    store8(at + 4, 128);
+    assert_eq(read(), VP9_ERR_BAD_BOOLS, "have a marker bit all the same");
+    vp9_dec_reset(D);
+    store8(at + 4, 0);
+    store8(at + 3, 0);
+    assert_eq(read(), DR_ERR_TRUNCATED, "and at least a byte");
+    vp9_dec_reset(D);
+    frame();
+    store8(at, 1);
+    assert_eq(read(), DR_ERR_TRUNCATED, "one that says it has 16777217");
+    vp9_dec_reset(D);
+    frame();
+    var last = (at + 15) - Buf;
+    assert_eq(vp9_dec_read(D, Buf, last - 2), DR_ERR_TRUNCATED, "cut within a size");
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_read(D, Buf, last), DR_ERR_TRUNCATED, "cut before the last");
+    return 0;
+}
+fn test_blocks() {
+    test_group("blocks that cannot be");
+    vp9_dec_reset(D);
+    fields(0);
+    F_Profile = 1; F_Ssy = 1; F_W = 16; F_H = 16;
+    assert_eq(again(), DR_OK, "16x16 in 4:4:0");
+    F_Part = 1;
+    assert_eq(again(), VP9_ERR_BAD_BLOCK, "16x8 would be 16x4 in chroma");
+    vp9_dec_reset(D);
+    F_Ssx = 1; F_Ssy = 0; F_Part = 0;
+    assert_eq(again(), DR_OK, "16x16 in 4:2:2");
+    F_Part = 2;
+    assert_eq(again(), VP9_ERR_BAD_BLOCK, "8x16 would be 4x16");
+    key_then(2);
+    F_Skips = 1; F_Ref = 1;
+    assert_eq(again(), DR_OK, "an inter block of 8x8 in a segment that is skipped");
+    F_Part = 3;
+    assert_eq(again(), VP9_ERR_BAD_BLOCK, "a smaller one");
+    key_then(2);
+    F_Ref = 1; F_Mode = 13;
+    assert_eq(again(), VP9_ERR_BAD_MV, "a vector 2048 samples long");
+    return 0;
+}
+
+fn test_limits() {
+    test_group("how large");
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_set_limit(D, 63), DR_OK, "one sample fewer than 8x8");
+    fields(0);
+    assert_eq(again(), DR_ERR_OVERSIZE, "is too few");
+    vp9_dec_reset(D);
+    vp9_dec_set_limit(D, 64);
+    assert_eq(again(), DR_OK, "as many as there are");
+    assert_eq(vp9_dec_set_limit(D, 0 - 1), DR_ERR_BOUNDS, "a limit below 0");
+    vp9_dec_set_limit(D, 0);
+    F_W = 65536; F_H = 4097; F_ColsEnd = 1;
+    frame();
+    assert_eq(read(), DR_ERR_OVERSIZE, "2^28 samples and a row");
+    vp9_dec_reset(D);
+    vp9_dec_set_limit(D, VP9_MAX_SAMPLES + 65536);
+    assert_eq(read(), DR_ERR_OVERSIZE, "no limit is above that");
+    vp9_dec_reset(D);
+    F_H = 1;
+    F_Cols = 3;                                 # from 4 on, one at a time: 7 is one too many (7.2.11)
+    assert_eq(again(), DR_ERR_BAD_HEADER, "128 columns of tiles");
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_read(D, 0, 10), DR_ERR_BOUNDS, "no frame");
+    vp9_dec_reset(D);
+    assert_eq(vp9_dec_read(D, Buf, 0 - 1), DR_ERR_BOUNDS, "a length below 0");
+    return 0;
+}
+
+# a chunk of `len` bytes, all 0x21, whose last are what `index` says (its bytes from the last back, `n` of them)
+fn chunk(len, index, n): i64 {
+    dr_fill(Buf, 0x21, len);
+    var i = 0;
+    while (i < n) { store8(Buf + len - 1 - i, index >> (i * 8)); i = i + 1; }
+    return len;
+}
+fn test_chunks() {
+    test_group("what a chunk holds");
+    var f[128];   # bytes: 8 pairs of i64
+    var e = 0;
+    assert_eq(vp9_superframe(Buf, chunk(40, 0, 0), &f, &e), 1, "a frame");
+    assert_eq((load64(&f) * 100) + load64(&f + 8), 40, "all of it");
+    # 0xC1: two frames, sizes of one byte: 0xC1, 5, 31, 0xC1
+    assert_eq(vp9_superframe(Buf, chunk(40, 0xC1051FC1, 4), &f, &e), 2, "two");
+    assert_eq((load64(&f) * 100) + load64(&f + 8), 5, "the first");
+    assert_eq((load64(&f + 16) * 100) + load64(&f + 24), 531, "the second behind it");
+    assert_eq(vp9_superframe(Buf, chunk(41, 0xC1051FC1, 4), &f, &e), 2, "a byte between them and the index");
+    assert_eq(vp9_superframe(Buf, chunk(39, 0xC1051FC1, 4), &f, &e), 0, "a byte fewer than they say");
+    assert_eq(e, DR_ERR_TRUNCATED, "is an error");
+    assert_eq(vp9_superframe(Buf, chunk(40, 0xC10500C1, 4), &f, &e), 0, "a frame of no bytes");
+    assert_eq(e, DR_ERR_TRUNCATED, "is one too");
+    assert_eq(vp9_superframe(Buf, chunk(40, 0xC0051FC1, 4), &f, &e), 1, "an index whose ends differ is none");
+    assert_eq((load64(&f) * 100) + load64(&f + 8), 40, "but part of the frame");
+    assert_eq(e, DR_OK, "and no error");
+    assert_eq(vp9_superframe(Buf, chunk(3, 0xC1, 1), &f, &e), 1, "a chunk too short for the index it ends like");
+    # sizes of two, three and four bytes, the lowest first
+    dr_fill(Buf, 0x21, 400);
+    store32(Buf + 396, 0xC80103C8);             # C8 03 01 C8: 0x0103
+    assert_eq(vp9_superframe(Buf, 400, &f, &e), 1, "a size of two bytes");
+    assert_eq(load64(&f + 8), 259, "the low one first");
+    store64(Buf + 392, 0xD0000103D0212121);     # D0 03 01 00 D0
+    assert_eq(vp9_superframe(Buf, 400, &f, &e), 1, "of three");
+    assert_eq(load64(&f + 8), 259, "alike");
+    store64(Buf + 392, 0xD800000103D82121);     # D8 03 01 00 00 D8
+    assert_eq(vp9_superframe(Buf, 400, &f, &e), 1, "of four");
+    assert_eq(load64(&f + 8), 259, "alike");
+    dr_fill(Buf, 1, 100);                       # eight frames of a byte
+    store8(Buf + 99, 0xC7);
+    store8(Buf + 90, 0xC7);
+    assert_eq(vp9_superframe(Buf, 100, &f, &e), 8, "eight frames");
+    assert_eq((load64(&f + 112) * 100) + load64(&f + 120), 701, "the last");
+    assert_eq(vp9_superframe(Buf, 0, &f, &e), 0, "nothing");
+    assert_eq(e, DR_OK, "is nothing wrong");
+    assert_eq(vp9_superframe(0, 0, &f, &e), 0, "nor is no chunk");
+    assert_eq(e, DR_OK, "of no bytes");
+    vp9_superframe(0, 5, &f, &e);
+    assert_eq(e, DR_ERR_BOUNDS, "no chunk with a length");
+    vp9_superframe(Buf, 0 - 5, &f, &e);
+    assert_eq(e, DR_ERR_BOUNDS, "a length below 0");
+    return 0;
+}
+
+fn sizes(): i64 {
+    var k = 0;
+    while (k < 12) {
+        fields(0);
+        F_W = 1 + ((k * 5) % 12);
+        F_H = 1 + ((k * 7) % 12);
+        if (F_W > 8) { F_H = 16; F_W = 16; } elif (F_H > 8) { F_H = 8; }
+        if (again() != DR_OK) { return vp9_dec_err(D); }
+        fields(2);
+        F_Found = 1;
+        if (F_W > 8) { F_Found = 0; }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn test_memory() {
+    test_group("memory");
+    vp9_dec_reset(D);
+    assert_eq(sizes(), DR_OK, "twelve sizes");
+    var room = load64(D + VP9D_BLOCKS);
+    vp9_dec_reset(D);
+    sizes();
+    assert_eq(load64(D + VP9D_BLOCKS), room, "once they have been there it takes nothing for them");
+    fields(0);
+    frame();
+    var before = dr_alloc_global_bytes();
+    var k = 0;
+    while (k < 300) { read(); k = k + 1; }
+    assert_eq(dr_alloc_global_bytes() - before, 0, "nor for the same frame 300 times");
+    # wider each time, and cut off behind the headers: what is kept at least doubles when it grows
+    room = load64(D + VP9D_BLOCKS_ROOM);
+    var grown = 0;
+    k = 1;
+    while (k <= 200) {
+        fields(0);
+        F_W = 256 + (k * 8); F_ColsEnd = F_W > 504;
+        frame();
+        vp9_dec_reset(D);
+        vp9_dec_read(D, Buf, HeadLen + CompLen);
+        if (load64(D + VP9D_BLOCKS_ROOM) != room) {
+            grown = grown + 1;
+            if (load64(D + VP9D_BLOCKS_ROOM) < (2 * room)) { grown = 100; }
+            room = load64(D + VP9D_BLOCKS_ROOM);
+        }
+        k = k + 1;
+    }
+    assert((grown > 1) && (grown < 9), "it grows a few times for 200 sizes");
+    assert_eq(room < (2 * 114 * 240), 1, "to less than twice 114 bytes for each 8x8");
+    return 0;
+}
+
+var O_Key = 0;     # two frames for it, and how long they are
+var O_KeyLen = 0;
+var O_Inter = 0;
+var O_InterLen = 0;
+fn oom_op(a): i64 {
+    var d = vp9_dec_new();
+    if (d == 0) { return DR_ERR_OOM; }
+    var e = vp9_dec_read(d, O_Key, O_KeyLen);
+    if (e == DR_OK) { e = vp9_dec_read(d, O_Inter, O_InterLen); }
+    return e;
+}
+fn test_oom() {
+    test_group("no memory, and the codes");
+    O_Key = alloc(4096);
+    O_Inter = alloc(4096);
+    fields(0);
+    O_KeyLen = frame();
+    dr_copy(O_Key, Buf, O_KeyLen);
+    fields(2);
+    F_Ref = 1;
+    F_W = 16; F_H = 16;
+    O_InterLen = frame();
+    dr_copy(O_Inter, Buf, O_InterLen);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "each allocation that fails is DR_ERR_OOM");
+    assert_gt(n, 9, "over all there are");
+    var e = VP9_ERR_BAD_MARKER;
+    while (e <= VP9_ERR_BAD_MV) {
+        assert_eq(streq(vp9_err_name(e), dr_err_name(e)), 0, "each of its codes has a name of its own");
+        e = e + 1;
+    }
+    assert(streq(vp9_err_name(DR_ERR_OVERSIZE), dr_err_name(DR_ERR_OVERSIZE)), "the core's as the core has them");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Buf = alloc(131072);
+    dr_alloc_set_poison(1);
+    D = vp9_dec_new();
+    test_start();
+    test_references();
+    test_data();
+    test_blocks();
+    test_limits();
+    test_chunks();
+    test_memory();
+    test_oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -1,0 +1,102 @@
+# drishti VP9 conformance driver (0.11.1) — read a VP9 file drishti did NOT produce and say what is in it, for
+# scripts/conformance-vp9.py to hold to what libvpx (scripts/refs/vpx_ref.py) and a port of the standard
+# (scripts/refs/vp9_ref.py) say. There are no pictures yet.
+#
+# I/O contract (fixed paths, relative to the working directory, which the harness makes one per case):
+#   IN   build/vp9-input.ivf    the stream, an IVF file
+#   OUT  build/vp9-frames.txt   for each frame what VPX_TRACE has of it (scripts/refs/vpx_ref.py), its lines F, h, s,
+#                               b, t, m and c, or X; "E n CODE" for one that is not read
+#   stdout: a SUMMARY line, last: "SUMMARY used=U frames N passed N error E", U 1 when its memory was filled with
+#   garbage, E what stopped the decoder. Exit 0 when the file is whole.
+#
+# After an error it goes on as src/vp9_dec.cyr says: a reset, and what comes before the next frame that a decode can
+# begin with is passed over. With build/vp9-poison there when it begins, all memory but the caller's is filled with
+# garbage before it is used.
+#
+# Build: cyrius build -D VBOOL_TRACE programs/vp9-conformance.cyr build/drishti-vp9-bools
+
+include "src/main.cyr"
+include "tests/vp9/says.cyr"
+
+enum Vp9cConst {
+    VP9C_MAX_INPUT = 268435456;   # 256 MiB
+}
+var Vp9c_Out = 0;
+var Vp9c_Bad = 0;      # 1 when something could not be written
+
+# What say_frame left, into the file
+fn vp9c_write(): i64 {
+    var p = Say_Buf;
+    var n = Say_Len;
+    while (n > 0) {
+        var w = file_write(Vp9c_Out, p, n);
+        if (w <= 0) { Vp9c_Bad = 1; return 0; }
+        p = p + w;
+        n = n - w;
+    }
+    return 0;
+}
+fn vp9c_there(name: cstring): i64 {
+    var fd = file_open(name, 0, 0);
+    if (fd < 0) { return 0; }
+    file_close(fd);
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(VP9C_MAX_INPUT);
+    var len = file_read_all("build/vp9-input.ivf", buf, VP9C_MAX_INPUT);
+    var err = 0;
+    var r = 0;
+    if (len > 0) { r = dr_ivf_reader_init(buf, len, &err); }
+    if (r == 0) { print("no input\n", 9); return 2; }
+    var used = vp9c_there("build/vp9-poison");
+    if (used != 0) { dr_alloc_set_poison(1); }
+    var d = vp9_dec_new();
+    if ((d == 0) || (say_new() != DR_OK)) { print("no memory\n", 10); return 2; }
+    Vp9c_Out = file_open("build/vp9-frames.txt", 577, 420);   # write, create, truncate; 0644
+    if (Vp9c_Out < 0) { print("no output\n", 10); return 2; }
+    var n = 0;
+    var passed = 0;
+    var first = DR_OK;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    var frames[128];   # bytes: 8 pairs of i64
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        var e = DR_OK;
+        var many = vp9_superframe(p, size, &frames, &e);
+        var i = 0;
+        if (e != DR_OK) { many = 1; }   # (its index is wrong: the chunk is lost, and counts as a frame)
+        while (i < many) {
+            if (e == DR_OK) { e = vp9_dec_read(d, p + load64(&frames + (i * 16)), load64(&frames + (i * 16) + 8)); }
+            if (e == VP9_ERR_NO_KEY_FRAME) { passed = passed + 1; }
+            elif (e != DR_OK) {
+                if (first == DR_OK) { first = e; }
+                vp9_dec_reset(d);
+            }
+            say_frame(d, n, e);
+            vp9c_write();
+            e = DR_OK;
+            n = n + 1;
+            i = i + 1;
+        }
+    }
+    Say_Len = 0;
+    say_text("SUMMARY used=");
+    store8(Say_Buf + Say_Len, 48 + used);
+    Say_Len = Say_Len + 1;
+    say_text(" frames");
+    say_num(n);
+    say_text(" passed");
+    say_num(passed);
+    say_text(" error");
+    say_num(first);
+    say_text("\n");
+    print(Say_Buf, Say_Len);
+    if ((Vp9c_Bad != 0) || (dr_tr_err() != DR_OK)) { return 2; }
+    return 0;
+}
+var code = main();
+sys_exit_group(code);

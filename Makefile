@@ -15,6 +15,7 @@
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
 #   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, and 2,000 drawn ones, vs libvpx and ffmpeg
+#   make conformance-vp9 — the VP9 gate: every bool of libvpx's 314 streams, and of 2,000 drawn ones, vs libvpx
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
 #   make dist-check     — dist/drishti.cyr is current with src/ and whole (scripts/dist-check.sh; writes nothing)
@@ -71,7 +72,7 @@ build: check-lib-wiring
 programs: check-lib-wiring
 	@mkdir -p build
 	@fail=0; for f in programs/*.cyr tests/*.bcyr '-D H265_TRACE_BINS programs/h265-conformance.cyr' \
-		'-D VBOOL_TRACE programs/vp8-conformance.cyr'; do \
+		'-D VBOOL_TRACE programs/vp8-conformance.cyr' '-D VBOOL_TRACE programs/vp9-conformance.cyr'; do \
 		out=$$($(CYRIUS) build $$f build/drishti-program 2>&1) || { echo "$$out"; echo "programs: $$f does not build"; fail=1; }; \
 	done; [ $$fail -eq 0 ] && echo "programs: every one builds"
 
@@ -156,6 +157,13 @@ conformance-h265:
 conformance-vp8:
 	@scripts/conformance-vp8.py
 
+# VP9's gate (0.11.1): what is read of the 314 streams libvpx's own suite decodes, 31 MB fetched as VP8's are, of 2,000 drawn from the
+# standard's text (build/vpx-spec/vp9-spec.txt) and of 800 damaged ones, against libvpx's trace. Two minutes. Same exit codes;
+# VP9_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
+.PHONY: conformance-vp9
+conformance-vp9:
+	@scripts/conformance-vp9.py
+
 .PHONY: h264-spec-text h265-spec-text
 h264-spec-text:
 	@scripts/h264-spec-text.py
@@ -237,7 +245,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt \
         build/h265-sums.txt build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv build/h265-out2.yuv \
         build/h265-words build/h265-check build/h265-highest build/h265-again build/vp8-conformance build/vp8-input.ivf \
-        build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words
+        build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words \
+        build/vp9-conformance build/vp9-input.ivf build/vp9-frames.txt build/vp9-poison
 
 .PHONY: clean
 clean:

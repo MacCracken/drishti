@@ -175,8 +175,8 @@ What no code can say, a damaged stream that still decodes, is under **Damage** i
 7. `make dist` to regenerate the bundle, then gate: `make test-all` (version-check, dist-check, dup-check,
    tools-test, build, programs, test, fuzz) and `make lint fmt-check vet`, reporting each exit code (`make build` compiles and
    runs the bundle's consumer, so the bundle must be current first). For whatever touches a decoder or an encoder, the
-   family's cases of `make conformance`, `make conformance-h264`, `make conformance-h265` or `make conformance-vp8` too:
-   `CONFORMANCE_ONLY`, `H264_CONF_ONLY`, `H265_CONF_ONLY` and `VP8_CONF_ONLY` pick them, and the whole gate runs at a release's cut.
+   family's cases of `make conformance`, `make conformance-h264`, `make conformance-h265`, `make conformance-vp8` or
+   `make conformance-vp9` too: `CONFORMANCE_ONLY`, `H264_CONF_ONLY`, `H265_CONF_ONLY`, `VP8_CONF_ONLY` and `VP9_CONF_ONLY` pick them, and the whole gate runs at a release's cut.
 8. Update CHANGELOG + `../development/state.md` + the roadmap.
 
 See [`../adr/template.md`](../adr/template.md) when a non-trivial

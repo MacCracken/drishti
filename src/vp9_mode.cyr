@@ -1,0 +1,464 @@
+# @public — drishti VP9: what a block says before its coefficients: its segment, whether it has any, transform size,
+# intra modes, references, inter modes and filter (6.4.5 to 6.4.17, with the contexts of 9.3.2; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/vpx_bool.cyr,
+# src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr (the block's record, the tile). Every symbol
+# carries the vp9_ prefix.
+
+# One bool by the probability at p, counted at c [ 2 ]
+fn vp9_read_counted(t, p, c): i64 {
+    return vp9_counted(c, vbool_dec_bool(load64(t + VP9TL_BOOLS), load8(p)));
+}
+# seg_feature_active( ), 6.4.9: whether the block's segment has the feature
+fn vp9_has_feature(t, m, feature): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    return (load8(s + VP9S_SEG_HAS + load8(m + VP9MI_SEGMENT)) >> feature) & 1;
+}
+# ...and its value, with its sign
+fn vp9_feature(s, segment, feature): i64 {
+    return (load16(s + VP9S_SEG_DATA + (segment * 8) + (feature * 2)) ^ 32768) - 32768;
+}
+
+# get_segment_id( ), 6.4.14: the smallest of the segments that the frame before has where the block is
+fn vp9_kept_segment(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var cols = load64(s + VP9S_COLS);
+    var size = load64(t + VP9TL_SIZE);
+    var wide = dr_clip3(0, cols - load64(t + VP9TL_COL), vp9_wide8(size));
+    var high = dr_clip3(0, load64(s + VP9S_ROWS) - load64(t + VP9TL_ROW), vp9_high8(size));
+    var p = load64(t + VP9TL_PREV_MAP) + (load64(t + VP9TL_ROW) * cols) + load64(t + VP9TL_COL);
+    var least = 7;
+    while (high > 0) {
+        var x = 0;
+        while (x < wide) {
+            if (load8(p + x) < least) { least = load8(p + x); }
+            x = x + 1;
+        }
+        p = p + cols;
+        high = high - 1;
+    }
+    return least;
+}
+# intra_segment_id( ), 6.4.7, and inter_segment_id( ), 6.4.12
+fn vp9_read_segment(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    var intra = load64(s + VP9S_INTRA);
+    if (load64(s + VP9S_SEG_MAP) == 0) {
+        if (intra != 0) { return 0; }
+        return vp9_kept_segment(t);
+    }
+    var b = load64(t + VP9TL_BOOLS);
+    if ((intra != 0) || (load64(s + VP9S_SEG_TIME) == 0)) { return vp9_read_tree(b, VP9TR_SEGMENT, s + VP9S_SEG_TREE); }
+    var size = load64(t + VP9TL_SIZE);
+    var above = load64(t + VP9TL_ABOVE_PRED) + load64(t + VP9TL_COL);
+    var left = t + VP9TL_LEFT_PRED + (load64(t + VP9TL_ROW) & 7);
+    var said = vbool_dec_bool(b, load8(s + VP9S_SEG_PRED + load8(left) + load8(above)));   # seg_id_predicted
+    dr_fill(above, said, vp9_wide8(size));
+    dr_fill(left, said, vp9_high8(size));
+    if (said != 0) { return vp9_kept_segment(t); }
+    return vp9_read_tree(b, VP9TR_SEGMENT, s + VP9S_SEG_TREE);
+}
+# read_skip( ), 6.4.8
+fn vp9_read_skip(t, m): i64 {
+    if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) { return 1; }
+    var s = load64(t + VP9TL_STATE);
+    var ctx = 0;
+    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
+    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    return vp9_read_counted(t, s + VP9S_PROBS + VP9P_SKIP + ctx, s + VP9S_COUNTS + VP9C_SKIP + (ctx * 8));
+}
+# read_tx_size( ), 6.4.10
+fn vp9_read_tx_size(t, select): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var size = load64(t + VP9TL_SIZE);
+    var most = size / 3;                      # max_txsize_lookup
+    if (most > 3) { most = 3; }
+    var mode = load64(s + VP9S_TX_MODE);
+    if ((select == 0) || (mode < 4) || (most == 0)) {
+        if (mode > 3) { mode = 3; }           # tx_mode_to_biggest_tx_size
+        if (mode < most) { return mode; }
+        return most;
+    }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = most;
+    var l = most;
+    if (up != 0) { if (load8(up + VP9MI_SKIP) == 0) { a = load8(up + VP9MI_TX); } }
+    if (left != 0) { if (load8(left + VP9MI_SKIP) == 0) { l = load8(left + VP9MI_TX); } }
+    if (left == 0) { l = a; }
+    if (up == 0) { a = l; }
+    var ctx = (a + l) > most;
+    var b = load64(t + VP9TL_BOOLS);
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    if (most == 1) { return vp9_read_counted(t, p + VP9P_TX8 + ctx, c + VP9C_TX8 + (ctx * 8)); }
+    var v = 0;
+    if (most == 2) {
+        v = vp9_read_tree(b, VP9TR_TX16, p + VP9P_TX16 + (ctx * 2));
+        return vp9_counted(c + VP9C_TX16 + (ctx * 12), v);
+    }
+    v = vp9_read_tree(b, VP9TR_TX32, p + VP9P_TX32 + (ctx * 3));
+    return vp9_counted(c + VP9C_TX32 + (ctx * 16), v);
+}
+
+# The modes of an intra block's 4x4 (sub_modes): of an intra frame by the modes above and on the left
+# (default_intra_mode), of another by its size; and then the mode of its chroma
+fn vp9_read_intra_modes(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var b = load64(t + VP9TL_BOOLS);
+    var size = load64(t + VP9TL_SIZE);
+    var intra = load64(s + VP9S_INTRA);
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var group = size / 3;                     # size_group_lookup
+    if (group > 3) { group = 3; }
+    var p = s + VP9S_PROBS + VP9P_YMODE + (group * 9);
+    var c = s + VP9S_COUNTS + VP9C_YMODE + (group * 40);
+    var sub = m + VP9MI_SUB;
+    var across = 2;                           # how many 4x4 a mode is for, both ways
+    var down = 2;
+    if ((size == 0) || (size == 1)) { across = 1; }
+    if ((size == 0) || (size == 2)) { down = 1; }
+    var mode = 0;
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            if (intra != 0) {
+                var a = 0;
+                var l = 0;
+                if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
+                if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
+                mode = vp9_read_tree(b, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9));
+            } else { mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, p)); }
+            store8(sub + (y * 2) + x, mode);
+            if (across == 2) { store8(sub + (y * 2) + 1, mode); }
+            if (down == 2) { store16(sub + 2, load16(sub)); }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    store8(m + VP9MI_MODE, mode);
+    if (intra != 0) { mode = vp9_read_tree(b, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_UVMODE + (mode * 9)); }
+    else {
+        c = s + VP9S_COUNTS + VP9C_UVMODE + (mode * 40);
+        mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, s + VP9S_PROBS + VP9P_UVMODE + (mode * 9)));
+    }
+    store8(m + VP9MI_UVMODE, mode);
+    return 0;
+}
+
+# ================================================================ the contexts of the references (9.3.2)
+#
+# Each asks the blocks above and on the left (0 where there is none) for their two references: r0 0 for an intra
+# block, r1 0 where there is one.
+
+# is_inter
+fn vp9_ctx_is_inter(up, left): i64 {
+    if ((up != 0) && (left != 0)) {
+        var a = load8(up + VP9MI_REF) == 0;
+        var l = load8(left + VP9MI_REF) == 0;
+        if ((a != 0) && (l != 0)) { return 3; }
+        return a | l;
+    }
+    if (up != 0) { return 2 * (load8(up + VP9MI_REF) == 0); }
+    if (left != 0) { return 2 * (load8(left + VP9MI_REF) == 0); }
+    return 0;
+}
+# comp_mode; fixed: CompFixedRef
+fn vp9_ctx_comp_mode(up, left, fixed): i64 {
+    if ((up == 0) && (left == 0)) { return 1; }
+    if ((up == 0) || (left == 0)) {
+        var o = up | left;
+        if (load8(o + VP9MI_REF + 1) != 0) { return 3; }
+        return load8(o + VP9MI_REF) == fixed;
+    }
+    var a = load8(up + VP9MI_REF);
+    var l = load8(left + VP9MI_REF);
+    var one = load8(up + VP9MI_REF + 1) == 0;
+    var other = load8(left + VP9MI_REF + 1) == 0;
+    if ((one != 0) && (other != 0)) { return (a == fixed) ^ (l == fixed); }
+    if (one != 0) { return 2 + ((a == fixed) || (a == 0)); }
+    if (other != 0) { return 2 + ((l == fixed) || (l == 0)); }
+    return 4;
+}
+# comp_ref: by the variable reference of each, or its only one
+fn vp9_ctx_comp_ref(up, left, s): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var fixed = load64(s + VP9S_FIXED);
+    var first = load64(s + VP9S_VAR);
+    var second = load64(s + VP9S_VAR + 8);
+    var at = VP9MI_REF + 1 - load64(s + VP9S_BIAS + (fixed * 8));   # VarRefIdx
+    if ((up == 0) || (left == 0)) {
+        var o = up | left;
+        if (load8(o + VP9MI_REF) == 0) { return 2; }
+        if (load8(o + VP9MI_REF + 1) == 0) { return 3 * (load8(o + VP9MI_REF) != second); }
+        return 4 * (load8(o + at) != second);
+    }
+    var one = load8(up + VP9MI_REF + 1) == 0;
+    var other = load8(left + VP9MI_REF + 1) == 0;
+    var a = load8(up + at);
+    var l = load8(left + at);
+    if (one != 0) { a = load8(up + VP9MI_REF); }
+    if (other != 0) { l = load8(left + VP9MI_REF); }
+    if (load8(up + VP9MI_REF) == 0) {
+        if (load8(left + VP9MI_REF) == 0) { return 2; }
+        return 1 + (2 * (l != second));
+    }
+    if (load8(left + VP9MI_REF) == 0) { return 1 + (2 * (a != second)); }
+    if ((a == l) && (a == second)) { return 0; }
+    if ((one != 0) && (other != 0)) {
+        if (((a == fixed) && (l == first)) || ((l == fixed) && (a == first))) { return 4; }
+        if (a == l) { return 3; }
+        return 1;
+    }
+    if ((one != 0) || (other != 0)) {
+        var single = a;                       # rfs, and vrfc: of the one with one reference, and of the other
+        var double = l;
+        if (one == 0) { single = l; double = a; }
+        if ((double == second) && (single != second)) { return 1; }
+        if ((single == second) && (double != second)) { return 2; }
+        return 4;
+    }
+    if (a == l) { return 4; }
+    return 2;
+}
+# single_ref_p1: is it the last frame
+fn vp9_ctx_single_ref(up, left): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var a = up;
+    var l = left;
+    if (up == 0) { a = left; }
+    if (left == 0) { l = up; }
+    var a0 = load8(a + VP9MI_REF);
+    var a1 = load8(a + VP9MI_REF + 1);
+    var l0 = load8(l + VP9MI_REF);
+    var l1 = load8(l + VP9MI_REF + 1);
+    if ((a0 == 0) && (l0 == 0)) { return 2; }
+    if ((a0 == 0) || (up == 0) || (left == 0)) { a0 = l0; a1 = l1; l0 = 0; }
+    if (l0 == 0) {                            # one of them is inter, or there is one
+        if (a1 == 0) { return 4 * (a0 == 1); }
+        return 1 + ((a0 == 1) || (a1 == 1));
+    }
+    if ((a1 == 0) && (l1 == 0)) { return (2 * (a0 == 1)) + (2 * (l0 == 1)); }
+    if ((a1 != 0) && (l1 != 0)) { return 1 + ((a0 == 1) || (a1 == 1) || (l0 == 1) || (l1 == 1)); }
+    if (a1 != 0) { var r = a0; a0 = l0; l0 = r; l1 = a1; }   # a0: of the one with one reference
+    var has = (l0 == 1) || (l1 == 1);
+    if (a0 == 1) { return 3 + has; }
+    return has;
+}
+# single_ref_p2: is it the golden frame, or the altref
+fn vp9_ctx_golden(up, left): i64 {
+    if ((up == 0) && (left == 0)) { return 2; }
+    var o = up | left;
+    var a0 = 0;
+    var a1 = 0;
+    if ((up == 0) || (left == 0)) {
+        a0 = load8(o + VP9MI_REF);
+        a1 = load8(o + VP9MI_REF + 1);
+        if ((a0 == 0) || ((a0 == 1) && (a1 == 0))) { return 2; }
+        if (a1 == 0) { return 4 * (a0 == 2); }
+        return 3 * ((a0 == 2) || (a1 == 2));
+    }
+    a0 = load8(up + VP9MI_REF);
+    a1 = load8(up + VP9MI_REF + 1);
+    var l0 = load8(left + VP9MI_REF);
+    var l1 = load8(left + VP9MI_REF + 1);
+    if ((a0 == 0) && (l0 == 0)) { return 2; }
+    if (a0 == 0) { a0 = l0; a1 = l1; l0 = 0; }
+    if (l0 == 0) {
+        if (a1 != 0) { return 1 + (2 * ((a0 == 2) || (a1 == 2))); }
+        if (a0 == 1) { return 3; }
+        return 4 * (a0 == 2);
+    }
+    if ((a1 == 0) && (l1 == 0)) {
+        if ((a0 == 1) && (l0 == 1)) { return 3; }
+        if (a0 == 1) { return 4 * (l0 == 2); }
+        if (l0 == 1) { return 4 * (a0 == 2); }
+        return (2 * (a0 == 2)) + (2 * (l0 == 2));
+    }
+    if ((a1 != 0) && (l1 != 0)) {
+        if ((a0 == l0) && (a1 == l1)) { return 3 * ((a0 == 2) || (a1 == 2)); }
+        return 2;
+    }
+    if (a1 != 0) { var r = a0; a0 = l0; l0 = r; l1 = a1; }
+    var has = (l0 == 2) || (l1 == 2);
+    if (a0 == 2) { return 3 + has; }
+    if (a0 == 3) { return has; }
+    return 1 + (2 * has);
+}
+
+# read_ref_frames( ), 6.4.17
+fn vp9_read_refs(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (vp9_has_feature(t, m, VP9SF_REF) != 0) {
+        store16(m + VP9MI_REF, vp9_feature(s, load8(m + VP9MI_SEGMENT), VP9SF_REF) & 3);
+        return 0;
+    }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    var two = load64(s + VP9S_REF_MODE);
+    var ctx = 0;
+    if (two == 2) {
+        ctx = vp9_ctx_comp_mode(up, left, load64(s + VP9S_FIXED));
+        two = vp9_read_counted(t, p + VP9P_COMP_MODE + ctx, c + VP9C_COMP_MODE + (ctx * 8));
+    }
+    if (two != 0) {
+        var fixed = load64(s + VP9S_FIXED);
+        var at = load64(s + VP9S_BIAS + (fixed * 8));   # idx
+        ctx = vp9_ctx_comp_ref(up, left, s);
+        two = vp9_read_counted(t, p + VP9P_COMP_REF + ctx, c + VP9C_COMP_REF + (ctx * 8));
+        store8(m + VP9MI_REF + at, fixed);
+        store8(m + VP9MI_REF + 1 - at, load64(s + VP9S_VAR + (two * 8)));
+        return 0;
+    }
+    var ref = 1;
+    ctx = vp9_ctx_single_ref(up, left);
+    if (vp9_read_counted(t, p + VP9P_SINGLE_REF + (ctx * 2), c + VP9C_SINGLE_REF + (ctx * 16)) != 0) {
+        ctx = vp9_ctx_golden(up, left);
+        ref = 2 + vp9_read_counted(t, p + VP9P_SINGLE_REF + (ctx * 2) + 1, c + VP9C_SINGLE_REF + (ctx * 16) + 8);
+    }
+    store16(m + VP9MI_REF, ref);
+    return 0;
+}
+# inter_mode: 10 NEARESTMV to 13 NEWMV
+fn vp9_read_inter_mode(t, ctx): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var v = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_INTER_MODE, s + VP9S_PROBS + VP9P_INTER_MODE + (ctx * 3));
+    vp9_count(s + VP9S_COUNTS + VP9C_INTER_MODE + (ctx * 16), v);
+    return 10 + v;
+}
+# interp_filter
+fn vp9_read_filter(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_FILTER) != 4) { return load64(s + VP9S_FILTER); }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = 3;
+    var l = 3;
+    if (up != 0) { if (load8(up + VP9MI_REF) != 0) { a = load8(up + VP9MI_FILTER); } }
+    if (left != 0) { if (load8(left + VP9MI_REF) != 0) { l = load8(left + VP9MI_FILTER); } }
+    var ctx = 3;
+    if ((l == a) || (a == 3)) { ctx = l; } elif (l == 3) { ctx = a; }
+    var v = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_FILTER, s + VP9S_PROBS + VP9P_FILTER + (ctx * 2));
+    return vp9_counted(s + VP9S_COUNTS + VP9C_FILTER + (ctx * 12), v);
+}
+# The vectors of a small block, for each of its 4x4 or its halves
+fn vp9_read_sub_mvs(t, m, ctx, two): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    var mvs = m + VP9MI_MVS;
+    var across = 1 + (size == 2);
+    var down = 1 + (size == 1);
+    var best[16];   # bytes: BestMv [ 2 ], i64 each, once a NEWMV has asked for them
+    var asked = 0;
+    var mode = 0;
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            mode = vp9_read_inter_mode(t, ctx);
+            var block = (y * 2) + x;
+            var at = mvs + (block * 8);
+            var found[16];   # bytes: 2 i64
+            var list = 0;
+            if ((mode == 13) && (asked == 0)) {
+                asked = 1;
+                while (list <= two) {
+                    vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1, &found);
+                    store64(&best + (list * 8), vp9_best_mv(t, load64(&found)));
+                    list = list + 1;
+                }
+            }
+            # (both of a pair are found before either is written: a vector asks for those of the parts before it alone)
+            store64(at, 0);
+            list = 0;
+            while (list <= two) {
+                var v = 0;
+                if (mode == 13) { v = vp9_read_mv(t, load64(&best + (list * 8))); }
+                elif (mode < 12) { v = vp9_sub_mv(t, block, list, mode - 10); }
+                store32(at + (list * 4), v);
+                list = list + 1;
+            }
+            if (across == 2) { store64(at + 8, load64(at)); }
+            if (down == 2) { store64(at + 16, load64(at)); }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    store8(m + VP9MI_MODE, mode);
+    return 0;
+}
+# inter_block_mode_info( ), 6.4.16
+fn vp9_read_inter_info(t, m): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    vp9_read_refs(t, m);
+    var two = load8(m + VP9MI_REF + 1) != 0;
+    var fits = load64(load64(t + VP9TL_STATE) + VP9S_FITS) | 1;
+    if ((((fits >> load8(m + VP9MI_REF)) & (fits >> load8(m + VP9MI_REF + 1))) & 1) == 0) {
+        if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_REF); }
+        return 0;
+    }
+    var ctx = vp9_mode_context(t);
+    var mode = 12;
+    if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) {
+        if (size < 3) {
+            if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_BLOCK); }
+            return 0;
+        }
+    } elif (size >= 3) { mode = vp9_read_inter_mode(t, ctx); }
+    store8(m + VP9MI_MODE, mode);
+    store8(m + VP9MI_FILTER, vp9_read_filter(t));
+    if (size < 3) { return vp9_read_sub_mvs(t, m, ctx, two); }
+    var pair = 0;
+    if (mode != 12) {
+        var found[16];   # bytes: 2 i64
+        var bests[16];
+        var near = mode == 11;
+        var list = 0;
+        while (list <= two) {   # (both are searched before the first is read: the order the bools stand in)
+            vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1 + near, &found);
+            store64(&bests + (list * 8), vp9_best_mv(t, load64(&found + (near * 8))));
+            list = list + 1;
+        }
+        list = 0;
+        while (list <= two) {
+            var v = load64(&bests + (list * 8));
+            if (mode == 13) { v = vp9_read_mv(t, v); }
+            pair = pair | (v << (list * 32));
+            list = list + 1;
+        }
+    }
+    store64(m + VP9MI_MVS, pair);
+    store64(m + VP9MI_MVS + 8, pair);
+    store64(m + VP9MI_MVS + 16, pair);
+    store64(m + VP9MI_MVS + 24, pair);
+    return 0;
+}
+
+# mode_info( ), 6.4.5, 6.4.6, 6.4.11: into the block's record
+fn vp9_read_mode_info(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    store64(m, load64(t + VP9TL_SIZE));       # (and all 0 that a block does not say)
+    store64(m + 8, 0);
+    store8(m + VP9MI_SEGMENT, vp9_read_segment(t));
+    var skip = vp9_read_skip(t, m);
+    store8(m + VP9MI_SKIP, skip);
+    if (load64(s + VP9S_INTRA) != 0) {
+        store8(m + VP9MI_TX, vp9_read_tx_size(t, 1));
+        return vp9_read_intra_modes(t, m);
+    }
+    var inter = 0;                            # read_is_inter( ), 6.4.13
+    if (vp9_has_feature(t, m, VP9SF_REF) != 0) { inter = vp9_feature(s, load8(m + VP9MI_SEGMENT), VP9SF_REF) != 0; }
+    else {
+        var ctx = vp9_ctx_is_inter(load64(t + VP9TL_UP), load64(t + VP9TL_LEFT));
+        inter = vp9_read_counted(t, s + VP9S_PROBS + VP9P_IS_INTER + ctx, s + VP9S_COUNTS + VP9C_IS_INTER + (ctx * 8));
+    }
+    store8(m + VP9MI_TX, vp9_read_tx_size(t, (skip == 0) || (inter == 0)));
+    if (inter != 0) { return vp9_read_inter_info(t, m); }
+    return vp9_read_intra_modes(t, m);
+}

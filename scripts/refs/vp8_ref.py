@@ -121,6 +121,10 @@ class Reader:
         """whether a bit from behind the data has come in: more shifts than VP9's BoolMaxBits (its 9.2.1), 8 * sz - 8; of no data, any"""
         return bool(self.said) and 8 * (self.at - 2) + self.count > 8 * len(self.data) - 8
 
+    def rest(self):
+        """whether anything but zeros is left behind the last bool: VP9's padding (its 9.2.3)"""
+        return bool(self.value & 255 or any(self.data[self.at:]))
+
     def bool(self, p, name=None):
         split = 1 + (((self.range - 1) * p) >> 8)
         bit = int(self.value >= split << 8)

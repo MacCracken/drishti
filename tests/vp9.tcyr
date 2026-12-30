@@ -1,0 +1,141 @@
+# tests/vp9.tcyr — VP9 read (src/vp9_*.cyr, 0.11.1), held to what a port of the standard and libvpx read.
+#
+# The streams are small ones drawn at random by a port of the standard's parsing process (scripts/refs/vp9_ref.py: what
+# it reads is made up as it asks for it), chosen so that all it saw happen in 2,000 of them happens here: every block
+# size with every transform, every mode, token and class of vector, every context of the references, the four profiles
+# with each of their formats, tiles, segments with their features, references of another size, contexts saved, adapted
+# and begun anew. And the 16 streams of tests/vp9/seeds, twelve of them vpxenc's. What is held is x over the lines of
+# tests/vp9/says.cyr: every field of the headers, every bool with its probability, the coefficients, what is said of
+# each 8x8, the segment map and the saved probabilities. The gate (scripts/conformance-vp9.py) holds libvpx to the same.
+#
+# And the first frame of each drawn stream is cut: by as many bytes as no bool needs, by the port, and it is read; by
+# one more, and it is an error.
+#define VBOOL_TRACE
+include "src/main.cyr"
+include "tests/vp9/says.cyr"
+include "tests/vp9/drawn.cyr"
+
+var D = 0;
+var S_Buf = 0;    # the stream's bytes
+var S_Len = 0;
+var S_Hex = 0;    # a digit's value by its character
+
+fn vd_part(hex: cstring): i64 {
+    var n = strlen(hex) >> 1;
+    var i = 0;
+    while (i < n) {
+        store8(S_Buf + S_Len + i, (load8(S_Hex + load8(hex + (i * 2))) << 4) | load8(S_Hex + load8(hex + (i * 2) + 1)));
+        i = i + 1;
+    }
+    S_Len = S_Len + n;
+    return 0;
+}
+var Frames = 0;   # of the stream read last
+var Sum = 0;      # x over what is said of them
+var Streams = 0;
+var First = 0;    # its first frame, and its bytes
+var FirstLen = 0;
+fn read_stream(buf, len): i64 {
+    var err = 0;
+    var r = dr_ivf_reader_init(buf, len, &err);
+    vp9_dec_reset(D);
+    Frames = 0;
+    Sum = 7;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    var frames[128];   # bytes: 8 pairs of i64
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        var n = vp9_superframe(p, size, &frames, &err);
+        if (err != DR_OK) { return err; }
+        var i = 0;
+        while (i < n) {
+            var f = p + load64(&frames + (i * 16));
+            var bytes = load64(&frames + (i * 16) + 8);
+            if (Frames == 0) { First = f; FirstLen = bytes; }
+            err = vp9_dec_read(D, f, bytes);
+            say_frame(D, Frames, err);
+            Sum = say_fold(Sum, Say_Buf, Say_Len);
+            if (err != DR_OK) { return err; }
+            Frames = Frames + 1;
+            i = i + 1;
+        }
+    }
+    return DR_OK;
+}
+# the first frame without its last c bytes: what the decoder says of it
+fn cut(c): i64 {
+    vp9_dec_reset(D);
+    var e = vp9_dec_read(D, First, FirstLen - c);
+    dr_tr_clear();
+    return e;
+}
+var Cuts = 0;
+fn vd_stream(seed, frames, x, spare): i64 {
+    if (read_stream(S_Buf, S_Len) != DR_OK) { assert_eq(vp9_dec_err(D), DR_OK, "it is read"); }
+    if (Frames != frames) { assert_eq(0 - seed, seed, "its frames"); }
+    if (Sum != x) { assert_eq(0 - seed, seed, "all that is said of them"); }
+    assert_eq(Sum == x, 1, "the stream of a seed");
+    if ((cut(spare) != DR_OK) || (cut(spare + 1) != DR_ERR_TRUNCATED)) {
+        assert_eq(0 - seed, seed, "its first frame with so many bytes, and with one fewer");
+    } else { Cuts = Cuts + 1; }
+    S_Len = 0;
+    Streams = Streams + 1;
+    return 0;
+}
+
+# every line of seeds.tsv that is not a comment: name, frames, x (tab-separated)
+fn seeds(): i64 {
+    var t = alloc(16384);
+    var n = file_read_all("tests/vp9/seeds/seeds.tsv", t, 16383);
+    var path = alloc(256);
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        if ((load8(t + i) != 35) && (load8(t + i) != 10)) {
+            var p = strlen("tests/vp9/seeds/");
+            memcpy(path, "tests/vp9/seeds/", p);
+            while (load8(t + i) != 9) { store8(path + p, load8(t + i)); p = p + 1; i = i + 1; }
+            memcpy(path + p, ".ivf", 5);   # (with its terminating zero)
+            var frames = 0;
+            i = i + 1;
+            while (load8(t + i) != 9) { frames = (frames * 10) + load8(t + i) - 48; i = i + 1; }
+            i = i + 1;
+            var minus = load8(t + i) == 45;
+            var x = 0;
+            i = i + minus;
+            while (load8(t + i) != 9) { x = (x * 10) + load8(t + i) - 48; i = i + 1; }
+            if (minus != 0) { x = 0 - x; }
+            var len = file_read_all(path, S_Buf, 65536);
+            assert_eq(read_stream(S_Buf, len), DR_OK, "a seed is read");
+            assert_eq(Frames, frames, "all its frames");
+            assert_eq(Sum == x, 1, "as libvpx reads them");
+            count = count + 1;
+        }
+        while ((i < n) && (load8(t + i) != 10)) { i = i + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn main() {
+    alloc_init();
+    S_Buf = alloc(65536);
+    S_Hex = alloc(256);
+    var i = 0;
+    while (i < 16) { store8(S_Hex + load8("0123456789abcdef" + i), i); i = i + 1; }
+    say_new();
+    dr_alloc_set_poison(1);   # (nothing it takes is zeros by luck, before the decoder is made)
+    D = vp9_dec_new();
+    test_group("streams drawn by the port");
+    var n = vd_streams();
+    assert_eq(Streams, n, "as many as the port says there are");
+    assert_gt(n, 100, "and that is some");
+    assert_eq(Cuts, n, "each cut to what it needs, and by one byte more");
+    test_group("vpxenc's, and four of the port's for what it does not do");
+    assert_eq(seeds(), 16, "the seeds");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

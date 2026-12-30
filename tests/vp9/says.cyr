@@ -1,0 +1,200 @@
+# tests/vp9/says.cyr — what drishti read of a VP9 frame, in the lines of libvpx's trace (scripts/refs/vpx_ref.py, "THE
+# TRACE of VP9"). For programs/vp9-conformance.cyr, which writes them for the gate, and for the suites, which hold x
+# over them to what a port of the standard says (scripts/refs/vp9_ref.py). Included behind src/main.cyr, built with
+# VBOOL_TRACE.
+#
+# say_new( ) once; then for each frame dr_tr_clear( ), vp9_dec_read( ) and say_frame( ): the text is Say_Buf[
+# 0..Say_Len ).
+
+enum SayConst {
+    SAY_ROOM   = 65536;      # 258 decoders say two lines of at most 60 bytes each, and a frame some more
+    SAY_FACTOR = 1000003;
+}
+var Say_Buf = 0;
+var Say_Len = 0;
+
+fn say_new(): i64 {
+    Say_Buf = alloc(SAY_ROOM);
+    return dr_tr_enable(1048576, 0);
+}
+fn say_text(text: cstring): i64 {
+    var i = 0;
+    while (load8(text + i) != 0) { store8(Say_Buf + Say_Len, load8(text + i)); Say_Len = Say_Len + 1; i = i + 1; }
+    return 0;
+}
+# A blank, and v in decimal
+fn say_num(v): i64 {
+    say_text(" ");
+    if (v < 0) { say_text("-"); v = 0 - v; }
+    var most = 1;
+    while ((v / most) > 9) { most = most * 10; }
+    while (most > 0) {
+        store8(Say_Buf + Say_Len, 48 + ((v / most) % 10));
+        Say_Len = Say_Len + 1;
+        most = most / 10;
+    }
+    return 0;
+}
+# A blank, and v in 16 hexadecimal digits
+fn say_hex(v): i64 {
+    say_text(" ");
+    var i = 60;
+    while (i >= 0) {
+        store8(Say_Buf + Say_Len, load8("0123456789abcdef" + ((v >> i) & 15)));
+        Say_Len = Say_Len + 1;
+        i = i - 4;
+    }
+    return 0;
+}
+# n numbers of the state, i64 each from s + at on
+fn say_nums(s, at, n): i64 {
+    while (n > 0) { say_num(load64(s + at)); at = at + 8; n = n - 1; }
+    return 0;
+}
+# x over n bytes, begun as x
+fn say_fold(x, p, n): i64 {
+    var end = p + n;
+    while (p < end) { x = (x * SAY_FACTOR) ^ load8(p); p = p + 1; }
+    return x;
+}
+
+# x over a context, as vp9_context in vpx_ref.py has it
+fn say_context(p): i64 {
+    var x = say_fold(7, p + VP9P_YMODE, VP9P_FILTER - VP9P_YMODE);
+    var i = 0;
+    while (i < 576) {   # band 0 has three contexts
+        if (((i % 36) < 3) || ((i % 36) >= 6)) { x = say_fold(x, p + VP9P_COEF + (i * 4), 3); }
+        i = i + 1;
+    }
+    return say_fold(x, p + VP9P_FILTER, VP9P_MV + (2 * VP9PV_SIZE) - VP9P_FILTER);
+}
+# x over what is said of each 8x8, as vp9_modes there
+fn say_modes(grid, n): i64 {
+    var x = 7;
+    var i = 0;
+    while (i < n) {
+        var m = load64(grid + (i * 8));
+        x = (x * SAY_FACTOR) ^ load64(m);
+        x = (x * SAY_FACTOR) ^ load8(m + VP9MI_SEGMENT);
+        var k = 0;
+        while (k < 4) {
+            var v = load8(m + VP9MI_SUB + k);
+            if (load8(m + VP9MI_REF) != 0) { v = load64(m + VP9MI_MVS + (k * 8)); }
+            x = (x * SAY_FACTOR) ^ v;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return x;
+}
+# The lines F, h and s
+fn say_header(s, n): i64 {
+    say_text("F");
+    say_num(n);
+    say_num(load64(s + VP9S_TYPE) == VP9_KEY_FRAME);
+    say_num(load64(s + VP9S_SHOW));
+    say_num(load64(s + VP9S_PROFILE));
+    say_nums(s, VP9S_W, 2);
+    say_text("\nh");
+    say_num(load64(s + VP9S_RESILIENT));
+    say_num(load64(s + VP9S_INTRA_ONLY));
+    say_num(load64(s + VP9S_RESET));
+    say_nums(s, VP9S_DEPTH, 5);              # and color_space, color_range, the subsampling
+    say_num(load64(s + VP9S_REFRESH));
+    say_nums(s, VP9S_INDEX, 3);
+    say_nums(s, VP9S_BIAS + 8, 3);
+    say_nums(s, VP9S_RENDER_W, 2);
+    say_nums(s, VP9S_HP, 5);                 # and the filter, refresh_frame_context, parallel, the context
+    say_nums(s, VP9S_LEVEL, 13);             # and sharpness, the deltas, base_q_idx and its deltas
+    say_nums(s, VP9S_TILE_COLS, 2);
+    say_num(load64(s + VP9S_TX_MODE));
+    say_num(load64(s + VP9S_REF_MODE));
+    say_text("\n");
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    var map = load64(s + VP9S_SEG_MAP);
+    say_text("s");
+    say_num(map);
+    say_num(load64(s + VP9S_SEG_TIME));
+    var i = 0;
+    while (i < 10) {
+        var at = VP9S_SEG_TREE + i;
+        if (i > 6) { at = VP9S_SEG_PRED + i - 7; }
+        say_num(map * load8(s + at));
+        i = i + 1;
+    }
+    say_num(load64(s + VP9S_SEG_ABS));
+    i = 0;
+    while (i < 32) {
+        if (((load8(s + VP9S_SEG_HAS + (i >> 2)) >> (i & 3)) & 1) != 0) { say_num(vp9_feature(s, i >> 2, i & 3)); }
+        else { say_text(" -"); }
+        i = i + 1;
+    }
+    say_text("\n");
+    return 0;
+}
+# A line b out of the words from p to end, decoder `who`'s, over `bytes` bytes
+fn say_bools(who, bytes, p, end): i64 {
+    say_text("b");
+    say_num(who);
+    say_num(bytes);
+    say_num((end - p) >> 2);
+    var x = 7;
+    while (p < end) { x = (x * SAY_FACTOR) ^ load32(p); p = p + 4; }
+    say_hex(x);
+    say_text("\n");
+    return 0;
+}
+# The lines b and t out of the words in the trace: the header's bools, then for each tile its own, VP9_TR_TILE and
+# four words more
+fn say_decoders(s): i64 {
+    var p = dr_tr_buf();
+    var end = p + dr_tr_len();
+    var from = p;
+    while ((p < end) && ((load32(p) >> 9) == 0)) { p = p + 4; }
+    say_bools(0, load64(s + VP9S_HDR_SIZE), from, p);
+    from = p;
+    while (p < end) {
+        var w = load32(p);
+        if ((w & VP9_TR_TILE) != 0) {
+            w = w ^ VP9_TR_TILE;
+            say_bools(w, load32(p + 4), from, p);
+            say_text("t");
+            say_num(w);
+            say_num(load32(p + 8));
+            say_hex(load32(p + 12) | (load32(p + 16) << 32));
+            say_text("\n");
+            p = p + 20;
+            from = p;
+        } else { p = p + 4; }
+    }
+    return 0;
+}
+
+# What vp9_dec_read said of frame n: e, and when that is DR_OK what stands in the decoder. The trace is empty behind it
+fn say_frame(d, n, e): i64 {
+    var s = load64(d + VP9D_STATE);
+    Say_Len = 0;
+    if (e != DR_OK) {
+        say_text("E");
+        say_num(n);
+        say_num(e);
+    } elif (load64(s + VP9S_EXISTING) != 0) {
+        say_text("X");
+        say_num(n);
+        say_num(load64(s + VP9S_SHOWN));
+    } else {
+        say_header(s, n);
+        say_decoders(s);
+        var cells = load64(s + VP9S_COLS) * load64(s + VP9S_ROWS);
+        say_text("m");
+        say_hex(say_modes(load64(load64(d + VP9D_TILE) + VP9TL_GRID), cells));
+        var maps = load64(d + VP9D_BLOCKS) + (cells * 2 * (8 + VP9MI_BYTES));
+        say_hex(say_fold(7, maps + ((1 - load64(d + VP9D_MAP_TURN)) * cells), cells));
+        say_text("\nc");
+        var k = 0;
+        while (k < 4) { say_hex(say_context(s + VP9S_SAVED + (k * VP9P_SIZE))); k = k + 1; }
+    }
+    say_text("\n");
+    dr_tr_clear();
+    return 0;
+}

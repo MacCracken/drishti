@@ -1,0 +1,563 @@
+# @public — drishti VP9: what a chunk holds (Annex B), the two headers of a frame (6.2, 6.3), and what of them a decoder
+# keeps from one frame to the next (7.2, 8.10; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/vpx_bool.cyr,
+# src/vp9.cyr (the front of the uncompressed header), src/vp9_tab.cyr and src/vp9_prob.cyr. Every symbol carries the
+# vp9_ prefix.
+#
+# WHAT STAYS (Vp9State): the format of the last key or intra-only frame; the loop filter's deltas; the features of the
+# segments; the four saved contexts; and of each of the eight frames that later ones may refer to its size and format.
+# setup_past_independence( ) (7.2) begins the deltas, the features and the contexts anew: at a key frame, an
+# intra-only one and one that is error resilient.
+#
+# WHAT IS REFUSED: each thing of which the standard says that a stream shall not have it and that would leave the
+# parse without a meaning: a frame that is not there to refer to or to show, three references of which none has a size
+# that can be scaled or one has another format (7.2.5), a context that no frame saved (8.2), a deltaProb of 255 cannot
+# be written. libvpx refuses the same. Not looked at, and by libvpx neither: the zero bits that fill the last byte of
+# the header (6.1.1).
+#
+# SIZES: a side may be of 65536 samples; how many samples a frame may have in all is the decoder's to say.
+
+enum Vp9HdrErr {
+    VP9_ERR_NO_KEY_FRAME = 77;   # it needs a frame before it, and none was decoded: passed over, nothing stops
+    VP9_ERR_NO_REF       = 78;   # it names a frame to refer to or to show that is not there (8.2)
+    VP9_ERR_BAD_REF      = 79;   # no reference has a size that can be scaled (7.2.5), or a block's has not
+    # (8.5.2.3), or one has another format (7.2)
+    VP9_ERR_NO_PROBS     = 80;   # its probabilities are of a context that no frame saved (8.2)
+    VP9_ERR_BAD_BOOLS    = 81;   # the marker bit of a bool decoder is 1 (9.2.1), or behind its last bool is
+    # something else than zeros (9.2.3)
+}
+
+enum Vp9State {
+    # +0 to +127: Vp9FrameHdr (src/vp9.cyr); its format and size stay until a frame says others
+    VP9S_PROFILE     = 0;
+    VP9S_EXISTING    = 8;      # show_existing_frame,
+    VP9S_SHOWN       = 16;     # and frame_to_show_map_idx
+    VP9S_TYPE        = 24;     # frame_type: VP9_KEY_FRAME, VP9_NON_KEY_FRAME
+    VP9S_SHOW        = 32;     # show_frame
+    VP9S_RESILIENT   = 40;     # error_resilient_mode
+    VP9S_DEPTH       = 48;     # BitDepth
+    VP9S_COLOR       = 56;     # color_space
+    VP9S_RANGE       = 64;     # color_range
+    VP9S_SSX         = 72;     # subsampling_x, _y
+    VP9S_SSY         = 80;
+    VP9S_W           = 88;     # FrameWidth, FrameHeight
+    VP9S_H           = 96;
+    VP9S_RENDER_W    = 104;    # renderWidth, renderHeight
+    VP9S_RENDER_H    = 112;
+    VP9S_INTRA_ONLY  = 128;    # intra_only
+    VP9S_INTRA       = 136;    # FrameIsIntra
+    VP9S_RESET       = 144;    # reset_frame_context
+    VP9S_REFRESH     = 152;    # refresh_frame_flags
+    VP9S_INDEX       = 160;    # ref_frame_idx [ 3 ], 0 in an intra frame
+    VP9S_BIAS        = 184;    # ref_frame_sign_bias [ 4 ], by the reference: 1 last, 2 golden, 3 altref
+    VP9S_HP          = 216;    # allow_high_precision_mv
+    VP9S_FILTER      = 224;    # interpolation_filter: 0 EIGHTTAP, 1 _SMOOTH, 2 _SHARP, 3 BILINEAR, 4 SWITCHABLE
+    VP9S_REFRESH_CTX = 232;    # refresh_frame_context
+    VP9S_PARALLEL    = 240;    # frame_parallel_decoding_mode
+    VP9S_CTX         = 248;    # frame_context_idx
+    VP9S_LEVEL       = 256;    # loop_filter_level (6.2.8)
+    VP9S_SHARP       = 264;    # loop_filter_sharpness
+    VP9S_DELTA       = 272;    # loop_filter_delta_enabled
+    VP9S_REF_DELTA   = 280;    # loop_filter_ref_deltas [ 4 ]
+    VP9S_MODE_DELTA  = 312;    # loop_filter_mode_deltas [ 2 ]
+    VP9S_Q           = 328;    # base_q_idx (6.2.9)
+    VP9S_Q_DELTA     = 336;    # delta_q_y_dc, delta_q_uv_dc, delta_q_uv_ac [ 3 ]
+    VP9S_LOSSLESS    = 360;    # Lossless
+    VP9S_SEG         = 368;    # segmentation_enabled (6.2.11)
+    VP9S_SEG_MAP     = 376;    # segmentation_update_map, 0 without segments
+    VP9S_SEG_TIME    = 384;    # segmentation_temporal_update, 0 without a new map
+    VP9S_SEG_ABS     = 392;    # segmentation_abs_or_delta_update: 1 values, 0 what is added to the frame's
+    VP9S_SEG_TREE    = 400;    # segmentation_tree_probs [ 7 ], bytes
+    VP9S_SEG_PRED    = 408;    # segmentation_pred_prob [ 3 ], bytes
+    VP9S_SEG_HAS     = 416;    # FeatureEnabled [ 8 ], bytes: bit j feature j, VP9SF_*
+    VP9S_SEG_DATA    = 424;    # FeatureData [ 8 ][ 4 ], 16 bits each with their sign
+    VP9S_TILE_COLS   = 488;    # tile_cols_log2, tile_rows_log2 (6.2.13)
+    VP9S_TILE_ROWS   = 496;
+    VP9S_HDR_SIZE    = 504;    # header_size_in_bytes
+    VP9S_COLS        = 512;    # MiCols, MiRows (6.2.6)
+    VP9S_ROWS        = 520;
+    VP9S_TX_MODE     = 528;    # tx_mode: 4 TX_MODE_SELECT (6.3.1)
+    VP9S_REF_MODE    = 536;    # reference_mode: 0 single, 1 compound, 2 each block says (6.3.12)
+    VP9S_FIXED       = 544;    # CompFixedRef, CompVarRef [ 2 ] (6.3.18), where blocks may have two references
+    VP9S_VAR         = 552;
+    VP9S_LAST_TYPE   = 568;    # LastFrameType
+    VP9S_LAST_SHOW   = 576;    # 7.2.6: show_frame, and the size, of the last frame that had one
+    VP9S_LAST_W      = 584;
+    VP9S_LAST_H      = 592;
+    VP9S_USE_PREV    = 600;    # UsePrevFrameMvs
+    VP9S_CLEAR_MAP   = 608;    # 1 when PrevSegmentIds are to be 0 before this frame is read (7.2, 7.2.6)
+    VP9S_SLOTS       = 616;    # the frames that may be referred to (8.10) [ 8 ], VP9SL_*
+    VP9S_SAVED_ANY   = 936;    # bit i: the saved context i is there
+    VP9S_FITS        = 944;    # bit i: reference i (1 last, 2 golden, 3 altref) has a size that can be scaled
+    VP9S_PROBS       = 952;    # the context this frame is read with (Vp9Probs)
+    VP9S_SAVED       = 3568;   # the saved ones [ 4 ]
+    VP9S_COUNTS      = 14032;  # Vp9Counts
+    VP9S_SIZE        = 27264;
+}
+# A segment's features (6.2.11)
+enum Vp9Feature {
+    VP9SF_Q    = 0;    # SEG_LVL_ALT_Q
+    VP9SF_L    = 1;    # SEG_LVL_ALT_L
+    VP9SF_REF  = 2;    # SEG_LVL_REF_FRAME
+    VP9SF_SKIP = 3;    # SEG_LVL_SKIP
+}
+enum Vp9Slot {
+    VP9SL_THERE  = 0;    # 1 when a frame is there
+    VP9SL_W      = 8;    # RefFrameWidth, RefFrameHeight
+    VP9SL_H      = 16;
+    VP9SL_FORMAT = 24;   # its BitDepth, and bits 8 and 9 its subsampling
+    VP9SL_SIZE   = 40;
+}
+
+# A new state: nothing decoded
+fn vp9_state_init(s): i64 {
+    dr_fill(s, 0, VP9S_SIZE);
+    return s;
+}
+
+# ================================================================ a chunk (Annex B)
+
+# What of buf[ 0..len ) are frames: how many (at most 8), and for each two i64 at out [ 8 ][ 2 ]: where it begins and
+# how many bytes it has. A chunk without a superframe index is one frame (B.4), also where its last byte looks like
+# one and the first of the index does not agree. DR_ERR_TRUNCATED at *out_err, and 0, for an index whose frames are
+# more than is there, or that has one of no bytes.
+fn vp9_superframe(buf, len, out, out_err): i64 {
+    store64(out_err, DR_OK);
+    if ((buf == 0) || (len < 1)) {
+        if ((buf == 0) && (len != 0)) { store64(out_err, DR_ERR_BOUNDS); }
+        if (len < 0) { store64(out_err, DR_ERR_BOUNDS); }
+        return 0;
+    }
+    store64(out, 0);
+    store64(out + 8, len);
+    var mark = load8(buf + len - 1);
+    if ((mark & 0xE0) != 0xC0) { return 1; }
+    var n = (mark & 7) + 1;
+    var bytes = ((mark >> 3) & 3) + 1;
+    var end = len - 2 - (n * bytes);
+    if (end < 0) { return 1; }
+    if (load8(buf + end) != mark) { return 1; }
+    var p = buf + end + 1;
+    var at = 0;
+    var i = 0;
+    while (i < n) {
+        var size = 0;
+        var k = 0;
+        while (k < bytes) { size = size | (load8(p) << (k * 8)); p = p + 1; k = k + 1; }
+        if ((size == 0) || (size > (end - at))) { store64(out_err, DR_ERR_TRUNCATED); return 0; }
+        store64(out + (i * 16), at);
+        store64(out + (i * 16) + 8, size);
+        at = at + size;
+        i = i + 1;
+    }
+    return n;
+}
+
+# ================================================================ the uncompressed header (6.2)
+
+# s( n ) (4.10.2): a value of n bits, then its sign
+fn vp9_read_signed(br, n): i64 {
+    var v = dr_br_read_bits(br, n);
+    if (dr_br_read_bit(br) != 0) { return 0 - v; }
+    return v;
+}
+# compute_image_size( ), 6.2.6 and 7.2.6
+fn vp9_image_size(s): i64 {
+    var w = load64(s + VP9S_W);
+    var h = load64(s + VP9S_H);
+    var same = (w == load64(s + VP9S_LAST_W)) && (h == load64(s + VP9S_LAST_H));
+    if (same == 0) { store64(s + VP9S_CLEAR_MAP, 1); }
+    store64(s + VP9S_COLS, (w + 7) >> 3);
+    store64(s + VP9S_ROWS, (h + 7) >> 3);
+    store64(s + VP9S_USE_PREV, (same != 0) && (load64(s + VP9S_LAST_SHOW) != 0) && (load64(s + VP9S_RESILIENT) == 0)
+      && (load64(s + VP9S_INTRA) == 0));
+    store64(s + VP9S_LAST_W, w);
+    store64(s + VP9S_LAST_H, h);
+    store64(s + VP9S_LAST_SHOW, load64(s + VP9S_SHOW));
+    return 0;
+}
+# The format of a frame as a slot keeps it
+fn vp9_format(s): i64 {
+    return load64(s + VP9S_DEPTH) | (load64(s + VP9S_SSX) << 8) | (load64(s + VP9S_SSY) << 9);
+}
+# The slot of reference i (0 last, 1 golden, 2 altref)
+fn vp9_slot(s, i): i64 {
+    return s + VP9S_SLOTS + (load64(s + VP9S_INDEX + (i * 8)) * VP9SL_SIZE);
+}
+# frame_size_with_refs( ), 6.2.5, and what 7.2 and 7.2.5 ask of the references
+fn vp9_read_size_with_refs(s, br): i64 {
+    var i = 0;
+    var found = 0;
+    while ((i < 3) && (found == 0)) {
+        found = dr_br_read_bit(br);
+        if (found != 0) {
+            store64(s + VP9S_W, load64(vp9_slot(s, i) + VP9SL_W));
+            store64(s + VP9S_H, load64(vp9_slot(s, i) + VP9SL_H));
+        }
+        i = i + 1;
+    }
+    if (found == 0) { vp9_read_size(s, br); }
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    var w = load64(s + VP9S_W);
+    var h = load64(s + VP9S_H);
+    var fits = 0;
+    i = 0;
+    while (i < 3) {
+        var r = vp9_slot(s, i);
+        if (load64(r + VP9SL_FORMAT) != vp9_format(s)) { return VP9_ERR_BAD_REF; }
+        var rw = load64(r + VP9SL_W);
+        var rh = load64(r + VP9SL_H);
+        if (((2 * w) >= rw) && ((2 * h) >= rh) && (w <= (16 * rw)) && (h <= (16 * rh))) { fits = fits | (2 << i); }
+        i = i + 1;
+    }
+    if (fits == 0) { return VP9_ERR_BAD_REF; }
+    store64(s + VP9S_FITS, fits);
+    return vp9_read_render(s, br);
+}
+# setup_past_independence( ), 7.2, and which contexts begin anew with it (6.2)
+fn vp9_past_independence(s): i64 {
+    dr_fill(s + VP9S_SEG_HAS, 0, 8);
+    dr_fill(s + VP9S_SEG_DATA, 0, 64);
+    store64(s + VP9S_SEG_ABS, 0);
+    store64(s + VP9S_CLEAR_MAP, 1);
+    store64(s + VP9S_REF_DELTA, 1);
+    store64(s + VP9S_REF_DELTA + 8, 0);
+    store64(s + VP9S_REF_DELTA + 16, 0 - 1);
+    store64(s + VP9S_REF_DELTA + 24, 0 - 1);
+    store64(s + VP9S_MODE_DELTA, 0);
+    store64(s + VP9S_MODE_DELTA + 8, 0);
+    dr_fill(s + VP9S_BIAS, 0, 32);
+    var first = load64(s + VP9S_CTX);
+    var n = 0;
+    if (load64(s + VP9S_RESET) == 2) { n = 1; }
+    if ((load64(s + VP9S_TYPE) == VP9_KEY_FRAME) || (load64(s + VP9S_RESILIENT) != 0)
+      || (load64(s + VP9S_RESET) == 3)) {
+        first = 0;
+        n = 4;
+    }
+    while (n > 0) {
+        dr_copy(s + VP9S_SAVED + (first * VP9P_SIZE), VP9_T + VP9T_DEFAULT, VP9P_SIZE);
+        store64(s + VP9S_SAVED_ANY, load64(s + VP9S_SAVED_ANY) | (1 << first));
+        first = first + 1;
+        n = n - 1;
+    }
+    store64(s + VP9S_CTX, 0);
+    return 0;
+}
+# loop_filter_params( ), 6.2.8
+fn vp9_read_loop_filter(s, br): i64 {
+    store64(s + VP9S_LEVEL, dr_br_read_bits(br, 6));
+    store64(s + VP9S_SHARP, dr_br_read_bits(br, 3));
+    store64(s + VP9S_DELTA, dr_br_read_bit(br));
+    if (load64(s + VP9S_DELTA) == 0) { return 0; }
+    if (dr_br_read_bit(br) == 0) { return 0; }
+    var i = 0;
+    while (i < 6) {   # the four of the references, then the two of the modes
+        if (dr_br_read_bit(br) != 0) { store64(s + VP9S_REF_DELTA + (i * 8), vp9_read_signed(br, 6)); }
+        i = i + 1;
+    }
+    return 0;
+}
+# quantization_params( ), 6.2.9
+fn vp9_read_quant(s, br): i64 {
+    store64(s + VP9S_Q, dr_br_read_bits(br, 8));
+    var any = load64(s + VP9S_Q);
+    var i = 0;
+    while (i < 3) {   # read_delta_q( ), 6.2.10
+        var v = 0;
+        if (dr_br_read_bit(br) != 0) { v = vp9_read_signed(br, 4); }
+        store64(s + VP9S_Q_DELTA + (i * 8), v);
+        any = any | v;
+        i = i + 1;
+    }
+    store64(s + VP9S_LOSSLESS, any == 0);
+    return 0;
+}
+# read_prob( ), 6.2.12
+fn vp9_read_prob(br): i64 {
+    if (dr_br_read_bit(br) == 0) { return 255; }
+    return dr_br_read_bits(br, 8);
+}
+# segmentation_params( ), 6.2.11
+fn vp9_read_segments(s, br): i64 {
+    store64(s + VP9S_SEG_MAP, 0);
+    store64(s + VP9S_SEG_TIME, 0);
+    store64(s + VP9S_SEG, dr_br_read_bit(br));
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    var i = 0;
+    if (dr_br_read_bit(br) != 0) {
+        store64(s + VP9S_SEG_MAP, 1);
+        while (i < 7) { store8(s + VP9S_SEG_TREE + i, vp9_read_prob(br)); i = i + 1; }
+        var time = dr_br_read_bit(br);
+        store64(s + VP9S_SEG_TIME, time);
+        i = 0;
+        while (i < 3) {
+            var p = 255;
+            if (time != 0) { p = vp9_read_prob(br); }
+            store8(s + VP9S_SEG_PRED + i, p);
+            i = i + 1;
+        }
+    }
+    if (dr_br_read_bit(br) == 0) { return 0; }
+    store64(s + VP9S_SEG_ABS, dr_br_read_bit(br));
+    i = 0;
+    while (i < 8) {
+        var has = 0;
+        var j = 0;
+        while (j < 4) {
+            var v = 0;
+            if (dr_br_read_bit(br) != 0) {
+                has = has | (1 << j);
+                v = dr_br_read_bits(br, (0x0268 >> (j * 4)) & 15);       # segmentation_feature_bits
+                if ((j < 2) && (dr_br_read_bit(br) != 0)) { v = 0 - v; }   # segmentation_feature_signed
+            }
+            store16(s + VP9S_SEG_DATA + (i * 8) + (j * 2), v);
+            j = j + 1;
+        }
+        store8(s + VP9S_SEG_HAS + i, has);
+        i = i + 1;
+    }
+    return 0;
+}
+# tile_info( ), 6.2.13, 6.2.14. DR_ERR_BAD_HEADER for more than 64 columns, which only a frame wider than 32768 can
+# ask for (7.2.11)
+fn vp9_read_tiles(s, br): i64 {
+    var wide = (load64(s + VP9S_COLS) + 7) >> 3;   # Sb64Cols
+    var n = 0;
+    while ((64 << n) < wide) { n = n + 1; }
+    var most = 1;
+    while ((wide >> most) >= 4) { most = most + 1; }
+    while ((n < (most - 1)) && (dr_br_read_bit(br) != 0)) { n = n + 1; }
+    store64(s + VP9S_TILE_COLS, n);
+    if (n > 6) { return DR_ERR_BAD_HEADER; }
+    n = dr_br_read_bit(br);
+    if (n != 0) { n = 1 + dr_br_read_bit(br); }
+    store64(s + VP9S_TILE_ROWS, n);
+    return DR_OK;
+}
+
+# uncompressed_header( ), 6.2, into the state s. DR_OK or what is wrong with it. With show_existing_frame nothing else
+# of the state changes.
+fn vp9_read_uncompressed(s, br): i64 {
+    var type = load64(s + VP9S_TYPE);
+    var e = vp9_read_front(s, br);
+    if (e != DR_OK) { return e; }
+    if (load64(s + VP9S_EXISTING) != 0) {
+        if (load64(s + VP9S_SLOTS + (load64(s + VP9S_SHOWN) * VP9SL_SIZE)) == 0) { return VP9_ERR_NO_REF; }
+        return DR_OK;
+    }
+    store64(s + VP9S_LAST_TYPE, type);
+    store64(s + VP9S_CLEAR_MAP, 0);
+    store64(s + VP9S_INTRA_ONLY, 0);
+    store64(s + VP9S_INTRA, 1);
+    store64(s + VP9S_RESET, 0);
+    store64(s + VP9S_REFRESH, 255);
+    store64(s + VP9S_HP, 0);
+    store64(s + VP9S_FILTER, 0);
+    dr_fill(s + VP9S_INDEX, 0, 56);   # and ref_frame_sign_bias
+    var i = 0;
+    if (load64(s + VP9S_TYPE) != VP9_KEY_FRAME) {
+        if (load64(s + VP9S_SHOW) == 0) { store64(s + VP9S_INTRA_ONLY, dr_br_read_bit(br)); }
+        store64(s + VP9S_INTRA, load64(s + VP9S_INTRA_ONLY));
+        if (load64(s + VP9S_RESILIENT) == 0) { store64(s + VP9S_RESET, dr_br_read_bits(br, 2)); }
+        if (load64(s + VP9S_INTRA_ONLY) != 0) {
+            e = vp9_read_sync(br);
+            if (e != DR_OK) { return e; }
+            if (load64(s + VP9S_PROFILE) > 0) { e = vp9_read_color(s, br); }
+            else {
+                store64(s + VP9S_DEPTH, 8);
+                store64(s + VP9S_COLOR, VP9_CS_BT_601);
+                store64(s + VP9S_RANGE, 0);
+                store64(s + VP9S_SSX, 1);
+                store64(s + VP9S_SSY, 1);
+            }
+            store64(s + VP9S_REFRESH, dr_br_read_bits(br, 8));
+            if (e == DR_OK) { e = vp9_read_size(s, br); }
+            if (e == DR_OK) { e = vp9_read_render(s, br); }
+        } else {
+            store64(s + VP9S_REFRESH, dr_br_read_bits(br, 8));
+            while (i < 3) {
+                store64(s + VP9S_INDEX + (i * 8), dr_br_read_bits(br, 3));
+                store64(s + VP9S_BIAS + 8 + (i * 8), dr_br_read_bit(br));
+                if (load64(vp9_slot(s, i)) == 0) { return VP9_ERR_NO_REF; }
+                i = i + 1;
+            }
+            e = vp9_read_size_with_refs(s, br);
+            store64(s + VP9S_HP, dr_br_read_bit(br));
+            if (dr_br_read_bit(br) != 0) { store64(s + VP9S_FILTER, 4); }
+            else { store64(s + VP9S_FILTER, (0x3201 >> (dr_br_read_bits(br, 2) * 4)) & 15); }   # literal_to_type
+        }
+        if (e != DR_OK) { return e; }
+    }
+    vp9_image_size(s);
+    store64(s + VP9S_REFRESH_CTX, 0);
+    store64(s + VP9S_PARALLEL, 1);
+    if (load64(s + VP9S_RESILIENT) == 0) {
+        store64(s + VP9S_REFRESH_CTX, dr_br_read_bit(br));
+        store64(s + VP9S_PARALLEL, dr_br_read_bit(br));
+    }
+    store64(s + VP9S_CTX, dr_br_read_bits(br, 2));
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    if ((load64(s + VP9S_INTRA) != 0) || (load64(s + VP9S_RESILIENT) != 0)) { vp9_past_independence(s); }
+    vp9_read_loop_filter(s, br);
+    vp9_read_quant(s, br);
+    vp9_read_segments(s, br);
+    e = vp9_read_tiles(s, br);
+    if ((e != DR_OK) && (dr_br_err(br) == DR_OK)) { return e; }
+    store64(s + VP9S_HDR_SIZE, dr_br_read_bits(br, 16));
+    if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
+    # (as libvpx: only a frame that is shown again has none)
+    if (load64(s + VP9S_HDR_SIZE) == 0) { return DR_ERR_BAD_HEADER; }
+    return DR_OK;
+}
+
+# ================================================================ the compressed header (6.3)
+
+# diff_update_prob( ), 6.3.3 to 6.3.6, of n probabilities at p
+fn vp9_diff_probs(b, p, n): i64 {
+    var end = p + n;
+    while (p < end) {
+        if (vbool_dec_bool(b, 252) != 0) {
+            var v = 0;   # decode_term_subexp( )
+            if (vbool_dec_bool(b, 128) == 0) { v = vbool_dec_literal(b, 4); }
+            elif (vbool_dec_bool(b, 128) == 0) { v = 16 + vbool_dec_literal(b, 4); }
+            elif (vbool_dec_bool(b, 128) == 0) { v = 32 + vbool_dec_literal(b, 5); }
+            else {
+                v = vbool_dec_literal(b, 7);
+                if (v < 65) { v = v + 64; } else { v = (v << 1) - 1 + vbool_dec_bool(b, 128); }   # at most 254
+            }
+            v = load8(VP9_T + VP9T_INV_MAP + v);   # inv_remap_prob( )
+            var m = load8(p) - 1;
+            var far = (m << 1) > 255;
+            if (far != 0) { m = 254 - m; }
+            if (v <= (2 * m)) {   # inv_recenter_nonneg( )
+                if ((v & 1) != 0) { v = m - ((v + 1) >> 1); } else { v = m + (v >> 1); }
+            }
+            if (far != 0) { v = 255 - v; } else { v = 1 + v; }
+            store8(p, v);
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+# update_mv_prob( ), 6.3.17, of n probabilities at p
+fn vp9_mv_probs(b, p, n): i64 {
+    var end = p + n;
+    while (p < end) {
+        if (vbool_dec_bool(b, 252) != 0) { store8(p, (vbool_dec_literal(b, 7) << 1) | 1); }
+        p = p + 1;
+    }
+    return 0;
+}
+# read_coef_probs( ), 6.3.7
+fn vp9_read_coef_probs(b, p, most): i64 {
+    var size = 0;
+    while (size <= most) {
+        if (vbool_dec_bool(b, 128) != 0) {
+            var i = 0;
+            while (i < 144) {   # [ 2 ][ 2 ][ 6 ][ 6 ]; band 0 has three contexts
+                if ((i % 36) == 3) { i = i + 3; }
+                vp9_diff_probs(b, p + (i * 4), 3);
+                i = i + 1;
+            }
+        }
+        p = p + 576;
+        size = size + 1;
+    }
+    return 0;
+}
+# frame_reference_mode( ), 6.3.12, with setup_compound_reference_mode( ), 6.3.18
+fn vp9_read_reference_mode(s, b): i64 {
+    var last = load64(s + VP9S_BIAS + 8);
+    var golden = load64(s + VP9S_BIAS + 16);
+    var altref = load64(s + VP9S_BIAS + 24);
+    if ((golden == last) && (altref == last)) { return 0; }
+    if (vbool_dec_bool(b, 128) == 0) { return 0; }
+    var mode = 1 + vbool_dec_bool(b, 128);
+    var fixed = 1;
+    if (last == golden) { fixed = 3; } elif (last == altref) { fixed = 2; }
+    store64(s + VP9S_FIXED, fixed);
+    var first = 1;
+    if (fixed == 1) { first = 2; }
+    var second = 3;
+    if (fixed == 3) { second = 2; }
+    store64(s + VP9S_VAR, first);
+    store64(s + VP9S_VAR + 8, second);
+    return mode;
+}
+# compressed_header( ), 6.3, by the bool decoder b, into the context VP9S_PROBS. What is wrong with its bools is the
+# decoder's to say
+fn vp9_read_compressed(s, b): i64 {
+    var p = s + VP9S_PROBS;
+    var mode = 0;
+    if (load64(s + VP9S_LOSSLESS) == 0) {   # read_tx_mode( ), 6.3.1
+        mode = vbool_dec_literal(b, 2);
+        if (mode == 3) { mode = 3 + vbool_dec_bool(b, 128); }
+    }
+    store64(s + VP9S_TX_MODE, mode);
+    store64(s + VP9S_REF_MODE, 0);
+    if (mode == 4) {
+        vp9_diff_probs(b, p + VP9P_TX8, 12);   # those of 16x16 and 32x32 stand behind them
+        mode = 3;
+    }
+    vp9_read_coef_probs(b, p + VP9P_COEF, mode);
+    vp9_diff_probs(b, p + VP9P_SKIP, 3);
+    if (load64(s + VP9S_INTRA) != 0) { return 0; }
+    vp9_diff_probs(b, p + VP9P_INTER_MODE, 21);
+    if (load64(s + VP9S_FILTER) == 4) { vp9_diff_probs(b, p + VP9P_FILTER, 8); }
+    vp9_diff_probs(b, p + VP9P_IS_INTER, 4);
+    mode = vp9_read_reference_mode(s, b);
+    store64(s + VP9S_REF_MODE, mode);
+    if (mode == 2) { vp9_diff_probs(b, p + VP9P_COMP_MODE, 5); }   # frame_reference_mode_probs( ), 6.3.13
+    if (mode != 1) { vp9_diff_probs(b, p + VP9P_SINGLE_REF, 10); }
+    if (mode != 0) { vp9_diff_probs(b, p + VP9P_COMP_REF, 5); }
+    vp9_diff_probs(b, p + VP9P_YMODE, 36);
+    vp9_diff_probs(b, p + VP9P_PART, 48);
+    vp9_mv_probs(b, p + VP9P_MV_JOINT, 3);   # mv_probs( ), 6.3.16
+    p = p + VP9P_MV;
+    vp9_mv_probs(b, p, VP9PV_CLASS0_FR);     # sign, class, class0_bit, bits: they stand in this order
+    vp9_mv_probs(b, p + VP9PV_SIZE, VP9PV_CLASS0_FR);
+    vp9_mv_probs(b, p + VP9PV_CLASS0_FR, 9);
+    vp9_mv_probs(b, p + VP9PV_SIZE + VP9PV_CLASS0_FR, 9);
+    if (load64(s + VP9S_HP) != 0) {
+        vp9_mv_probs(b, p + VP9PV_CLASS0_HP, 2);
+        vp9_mv_probs(b, p + VP9PV_SIZE + VP9PV_CLASS0_HP, 2);
+    }
+    return 0;
+}
+
+# ================================================================ behind a frame
+
+# refresh_probs( ), 6.1.2, with 8.4
+fn vp9_refresh_probs(s): i64 {
+    var p = s + VP9S_PROBS;
+    var saved = s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE);
+    if ((load64(s + VP9S_RESILIENT) == 0) && (load64(s + VP9S_PARALLEL) == 0)) {
+        var factor = 112;
+        var intra = load64(s + VP9S_INTRA);
+        if ((intra == 0) && (load64(s + VP9S_LAST_TYPE) == VP9_KEY_FRAME)) { factor = 128; }
+        vp9_adapt_coefs(saved, p, s + VP9S_COUNTS, factor);
+        if (intra == 0) {
+            vp9_adapt_others(saved, p, s + VP9S_COUNTS, load64(s + VP9S_FILTER) == 4, load64(s + VP9S_TX_MODE) == 4,
+              load64(s + VP9S_HP));
+        }
+    }
+    if (load64(s + VP9S_REFRESH_CTX) != 0) { dr_copy(saved, p, VP9P_SIZE); }
+    return 0;
+}
+# 8.10: the slots that the frame goes into
+fn vp9_refresh_slots(s): i64 {
+    var i = 0;
+    while (i < 8) {
+        if (((load64(s + VP9S_REFRESH) >> i) & 1) != 0) {
+            var r = s + VP9S_SLOTS + (i * VP9SL_SIZE);
+            store64(r + VP9SL_THERE, 1);
+            store64(r + VP9SL_W, load64(s + VP9S_W));
+            store64(r + VP9SL_H, load64(s + VP9S_H));
+            store64(r + VP9SL_FORMAT, vp9_format(s));
+        }
+        i = i + 1;
+    }
+    return 0;
+}

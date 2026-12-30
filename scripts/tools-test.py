@@ -86,7 +86,7 @@ class Tree:
 
     def run(self, *cmd, env=None, timeout=120):
         """( exit code, what it printed )."""
-        e = {k: v for k, v in os.environ.items() if not k.startswith(('H264_CONF_', 'H265_CONF_', 'VP8_CONF_', 'CONFORMANCE_', 'BENCH_'))}
+        e = {k: v for k, v in os.environ.items() if not k.startswith(('H264_CONF_', 'H265_CONF_', 'VP8_CONF_', 'VP9_CONF_', 'CONFORMANCE_', 'BENCH_'))}
         e.update(PATH=self.bin + os.pathsep + e['PATH'], **(env or {}))
         r = subprocess.run(cmd, cwd=self.at, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=timeout)
@@ -303,12 +303,13 @@ def programs_compile(at):
     """make programs, which nothing else of CI does: red when a program, a bench or the gate's traced build does not compile, and
     it says which."""
     t = Tree(at, 'Makefile')
-    for f in ('programs/a.cyr', 'programs/h265-conformance.cyr', 'programs/vp8-conformance.cyr', 'tests/b.bcyr'):
+    for f in ('programs/a.cyr', 'programs/h265-conformance.cyr', 'programs/vp8-conformance.cyr', 'programs/vp9-conformance.cyr', 'tests/b.bcyr'):
         t.write(f, '')
     t.stub('cyrius', 'case "$*" in *"$BREAK"*) echo no; exit 1;; esac\n')
     make = ('make', 'programs', 'CYRIUS=cyrius')
     t.green(*make, env={'BREAK': 'nothing'})
-    for f in ('programs/a.cyr', 'tests/b.bcyr', '-D H265_TRACE_BINS programs/h265-conformance.cyr', '-D VBOOL_TRACE programs/vp8-conformance.cyr'):
+    for f in ('programs/a.cyr', 'tests/b.bcyr', '-D H265_TRACE_BINS programs/h265-conformance.cyr', '-D VBOOL_TRACE programs/vp8-conformance.cyr',
+              '-D VBOOL_TRACE programs/vp9-conformance.cyr'):
         t.red('programs: %s does not build' % f, *make, env={'BREAK': f})
 
 
@@ -1373,6 +1374,198 @@ def gate_vp8_command(at):
 
 
 @case
+def gate_vp9(at):
+    """conformance-vp9.py: a stream matches when each of its lines is libvpx's, in both kinds of memory; a drawn one when both have the
+    port's; and of a damaged one no more and no less is refused than the port says, and libvpx says so too but where it is known not to"""
+    g = load('conformance-vp9.py')
+    ref, vpx = g.ref, g.vpx
+    g.WORK, g.PROG, vpx.TRACED, g.SEEDS_AT = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'seeds')
+    ref.SPEC = os.path.join(at, 'text')
+    os.makedirs(vpx.TRACED)
+    os.makedirs(g.SEEDS_AT)
+    chunk = b'\x80'
+    ivf = ref.vp8.ivf([chunk] * 3, 16, 16)
+    for name, b in ((os.path.join(vpx.TRACED, 'vpxdec'), b''), (ref.SPEC, b''), (os.path.join(at, 'v'), ivf), (os.path.join(g.SEEDS_AT, 'v.ivf'), ivf)):
+        with open(name, 'wb') as f:
+            f.write(b)
+    good = [['F 0 1 1 0 8 8', 'h 0 1', 'b 0 9 5 0a', 'b 1 9 5 0b', 't 1 2 0c', 'm 0d 0e', 'c 1 2 3 4'], ['F 1 0 1 0 8 8', 'h 0 2', 'b 0 9 5 1a', 'b 1 9 5 1b', 't 1 2 1c', 'm 1d 1e', 'c 1 2 3 5'], ['X 2 7']]
+    flat = [x for f in good for x in f]
+    v = types.SimpleNamespace(name='v', seeds=range(2), files=lambda: ((os.path.join(at, 'v'), []), None))
+
+    def driver(lines=flat, summary='SUMMARY used=%d frames 3 passed 0 error 0', code=0, used=None, sees=True):
+        with open(g.PROG, 'w') as f:
+            f.write("#!/bin/sh\ncat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(lines))
+            if used is not None:
+                f.write("[ -e build/vp9-poison ] && cat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(used))
+            f.write("u=0; [ -e build/vp9-poison ] && u=%d\nprintf '%s\\n' $u\nexit %d\n" % (sees, summary, code))
+        os.chmod(g.PROG, 0o755)
+    libvpx = {'lines': flat, 'code': 0}
+
+    def trace(stream, **out):
+        if libvpx['lines'] is not None:
+            with open(out['VPX_TRACE'], 'w') as f:
+                f.write(''.join(x + '\n' for x in libvpx['lines']))
+        return libvpx['code']
+    vpx.trace = trace
+
+    def told(sec, **k):
+        driver(**k)
+        return g.case(v, sec)[2:]
+    expect(told('bools') == ('MATCHED', '3 frames, 20 bools'), 'the sound reading: %s' % (told('bools'),))
+    for i in range(len(flat)):
+        expect(told('bools', lines=flat[:i] + [flat[i] + '1'] + flat[i + 1:])[0] == 'REGRESSED', 'line %d is another' % i)
+    for what, k, says in (
+            ('a frame less', dict(lines=flat[:7]), '7 lines, the other 15'), ('another line in used memory alone', dict(used=flat[:-1] + ['X 2 6']), 'in used memory'),
+            ('a stream that stops it', dict(summary='SUMMARY used=%d frames 3 passed 0 error 1'), 'error 1'),
+            ('a frame passed over', dict(summary='SUMMARY used=%d frames 3 passed 1 error 0'), 'passed 1'),
+            ('a driver that fails', dict(code=1), 'exit 1'), ('one that says nothing', dict(summary=''), 'exit 0'),
+            ('one that does not see that its memory is to be used', dict(sees=False), 'SUMMARY used=0')):
+        got = told('bools', **k)
+        expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+    for lines, code in ((flat, 1), (None, 0), ([], 0)):
+        libvpx.update(lines=lines, code=code)
+        expect(told('bools')[0] == 'REGRESSED', 'a libvpx that fails, or says nothing')
+    libvpx.update(lines=flat, code=0)
+    v.files = lambda: (None, 'skip: no network')
+    expect(told('bools') == ('SKIPPED', 'no network'), 'a stream that is not there')
+    v.files = lambda: (None, 'another file')
+    expect(told('bools') == ('REGRESSED', 'another file'), 'a stream that is another')
+
+    ref.Tables, ref.drawn = lambda: None, lambda seed, tables: (b'%d' % seed, good, {('a', seed)})
+    expect(told('random')[0] == 'MATCHED', 'drawn streams: %s' % (told('random'),))
+    other = flat[:9] + ['b 0 9 5 ff'] + flat[10:]
+    got = told('random', lines=other)
+    expect(got[0] == 'REGRESSED' and 'drishti and the port, line 10' in got[1], 'drishti reads another: %s' % (got,))
+    libvpx['lines'] = other
+    got = told('random')
+    expect(got[0] == 'REGRESSED' and 'libvpx' in got[1], 'libvpx reads another: %s' % (got,))
+    libvpx.update(lines=flat, code=1)
+    expect(told('random')[0] == 'REGRESSED', 'libvpx does not read it')
+    libvpx['code'] = 0
+    # what the drawn ones had between them
+    draws = [types.SimpleNamespace(name='r%d' % k, seeds=range(k, k + 1)) for k in range(2)]
+    g.SEEDS, g.THINGS = 1, 2
+    driver()
+    expect(g.variety(draws)[2] == 'REGRESSED', 'none of them judged')
+    for d in draws:
+        expect(g.case(d, 'random')[2] == 'MATCHED', 'a sound one')
+    expect(g.variety(draws)[2] == 'MATCHED', 'all of them: %s' % (g.variety(draws),))
+    for things in (1, 3):
+        g.THINGS = things
+        expect(g.variety(draws)[2] == 'REGRESSED', 'a thing more or less than there was')
+
+    # damaged ones: by the port the second frame is refused, and the third passed over
+    g.HURT = 2
+    end = {'frames': [('read', good[0]), ('refused', 'why'), ('passed', None)]}
+    ref.damaged, ref.outcomes, ref.stray = lambda *a: ivf, lambda stream, tables: list(end['frames']), lambda c: False
+    hurt = good[0] + ['E 1 9', 'E 2 77']
+
+    def judged(says=None, lines=hurt, theirs=good[0] + ['E 1'], code=1):
+        libvpx.update(lines=theirs, code=code)
+        got = told('damaged', lines=lines)
+        expect(got[0] == ('REGRESSED' if says else 'MATCHED') and (says or '') in got[1], '%s: %s' % (says, got))
+    judged()
+    judged(theirs=good[0])                                                # (it ended before it had begun with the frame)
+    judged('its frames are', lines=good[0] + ['E 1 9', 'E 2 9'])
+    judged('its frames are', lines=flat)
+    judged('drishti and the port', lines=good[0][:-1] + ['c 9', 'E 1 9', 'E 2 77'])
+    judged('libvpx reads another frame', theirs=good[0][:-1] + ['c 9', 'E 1'])
+    judged('libvpx reads frame 1', theirs=good[0] + good[1])
+    judged('libvpx reads frame 1', theirs=good[0], code=0)
+    end['frames'][1] = 'refused', ref.PADDING
+    judged(theirs=good[0] + good[1])
+    end['frames'] = [('read', f) for f in good]
+    libvpx.update(lines=flat, code=0)
+    expect(told('damaged')[0] == 'REGRESSED', 'nothing refused at all')
+    mixed = iter([[('read', f) for f in good], [('read', good[0]), ('refused', 'why'), ('passed', None)]] * 9)
+    ref.outcomes = lambda stream, tables: next(mixed)
+    judged('its frames are')                                              # (one of the two is another, whichever the driver says)
+    ref.outcomes = lambda stream, tables: [('read', f) for f in good]
+    judged('another frame before number 3', lines=flat, theirs=good[0] + ['E 1'])
+    judged('libvpx refuses what drishti reads', lines=flat, theirs=flat + ['E 3'])
+    judged('libvpx refuses what drishti reads', lines=flat, theirs=flat, code=1)
+    with open(os.path.join(ROOT, 'src', 'vp9_tab.cyr')) as f:
+        text = f.read()
+    ref.tables = lambda: 'x'
+    expect(told('tables')[0] == 'REGRESSED', "tables that are not the standard's")
+    ref.tables = lambda: text[text.index('tables {\n') + 9:text.index('\n# }\n')]
+    expect(told('tables')[0] == 'MATCHED', 'the tables as they are')
+    os.remove(ref.SPEC)
+    expect(told('tables')[0] == told('random')[0] == told('damaged')[0] == 'SKIPPED', 'without the text')
+    v.files = lambda: ((os.path.join(at, 'v'), []), None)
+    libvpx.update(lines=flat, code=0)
+    expect(told('bools')[0] == 'MATCHED', 'which the streams do not need')
+    os.remove(os.path.join(vpx.TRACED, 'vpxdec'))
+    expect(told('bools')[0] == 'SKIPPED', 'without libvpx')
+
+
+@case
+def gate_vp9_command(at):
+    """conformance-vp9.py from the command line: a driver that did not build, a libvpx of another script, a part that is not all of it"""
+    t = Tree(at, 'scripts')
+    data = b'x'
+    t.write('build/vpx-vectors/v', 'x')
+    t.write('build/vpx-vectors/v.md5', 'y\n')
+    t.write('tests/vp9/vectors.tsv', '# name\nv\t%s\t%s\t1\n' % (hashlib.sha256(data).hexdigest(), hashlib.sha256(b'y\n').hexdigest()))
+    for n in range(16):
+        t.write('tests/vp9/seeds/s%d.ivf' % n, '')
+    g = load('conformance-vp9.py')
+    g.WORK, g.SEEDS_AT, g.PROG, g.vpx.TRACED = t.path('build/work'), t.path('tests/vp9/seeds'), t.path('build/p'), t.path('build/none')
+    built = {'code': 0, 'writes': True}
+
+    def run(how, **k):
+        if built['writes']:
+            open(how[-1], 'w').close()
+        return types.SimpleNamespace(returncode=built['code'], stdout='', stderr='')
+    g.subprocess = types.SimpleNamespace(run=run, DEVNULL=0)
+    g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n) for n in range(314)]
+    g.case = lambda v, sec: (sec, v.name, 'MATCHED', '')
+    g.lib.run = lambda jobs, n: [f(*a) for f, a in jobs]
+    had = []
+
+    def variety(cases):
+        had.append(len(cases))
+        return 'random', 'random-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
+    g.variety = variety
+
+    def main(**env):
+        old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return g.main()
+        finally:
+            for k in env:
+                del os.environ[k]
+            os.environ.update(old)
+    os.makedirs(g.WORK)
+    expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
+    sound = g.case
+    for sec in ('tables', 'bools', 'random', 'variety', 'damaged'):
+        g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
+        expect(main() == 1, 'a red one among %s' % sec)
+        g.case = sound
+    for sec, n in g.CASES.items():
+        g.CASES[sec] = n + 1
+        if sec != 'random':   # (these are made by the number)
+            expect(main() == 1, 'a case of %s fewer than there are to be' % sec)
+        g.CASES[sec] = n
+    expect(main(VP9_CONF_SECTIONS='bolls') == 1, 'a section that there is not')
+    expect(main(VP9_CONF_ONLY='nothing-has-this-name') != 0, 'no case at all')
+    expect(main(VP9_CONF_ONLY='^v1$') == 0, 'one alone')
+    os.makedirs(g.vpx.TRACED)
+    open(os.path.join(g.vpx.TRACED, 'vpxdec'), 'w').close()
+    expect(main() == 1, 'a libvpx that nobody vouches for')
+    with open(os.path.join(g.vpx.TRACED, 'made-by'), 'w') as f:
+        f.write(g.vpx.recipe())
+    expect(main() == 0, 'one that this script made')
+    built['writes'] = False   # (the last build's program is still there)
+    expect(main() == 1, 'a build that writes nothing')
+    built.update(writes=True, code=1)
+    expect(main() == 1, 'a build that fails')
+
+
+@case
 def gate_h265_decode(at):
     """conformance-h265.py: a stream matches by the MD5 of what the streaming decoder writes, and by nothing else. The random
     ones in another order: when it is HM's file."""
@@ -1824,6 +2017,7 @@ def bench_vector_lost(at):
 
 
 def held(c):
+    modules = set(sys.modules)
     with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build'), prefix='tools-test.') as at:
         try:
             c(at)
@@ -1833,6 +2027,10 @@ def held(c):
             print('  %-28s FAILED: %s' % (c.__name__, ex))
         except Exception:   # noqa: BLE001 — a case that breaks is a case that did not hold
             print('  %-28s FAILED:\n%s' % (c.__name__, traceback.format_exc()))
+        finally:
+            for name in set(sys.modules) - modules:   # (what a case put in place of a script's functions is not the next one's)
+                if getattr(sys.modules[name], '__file__', None) and sys.modules[name].__file__.startswith(ROOT):
+                    del sys.modules[name]
     return False
 
 

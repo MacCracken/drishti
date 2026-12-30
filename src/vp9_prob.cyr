@@ -1,0 +1,203 @@
+# @public — drishti VP9: the probabilities a frame is read with, how often each value was read, and what the one makes
+# of the other behind the frame (VP9 6.1.2, 8.3, 8.4, 9.3.3, 10.5; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_copy, dr_fill), src/vpx_bool.cyr
+# and src/vp9_tab.cyr. Every symbol carries the vp9_ prefix.
+#
+# A CONTEXT (Vp9Probs) is one block of bytes. A frame begins with a copy of one of the four that are saved, reads what
+# it changes of it (forward), and behind it, where the header asks for it, each probability is moved from what it was
+# in the saved one towards how often its bool was 0 in this frame (backward).
+#
+# THE COUNTS (Vp9Counts) are of 32 bits: a frame of the most samples that are decoded, 2^28, has less than 2^30 of
+# anything. They are kept for every frame, also one that says it does not need them: it is a load, an addition and a
+# store, and a branch would cost as much.
+#
+# WHERE THE STANDARD IS SILENT. 9.3.4 announces a special case for more_coefs and does not describe one. There is
+# none: it is counted when it is read, as in libvpx and ffmpeg. That mv_hp and mv_class0_hp are counted where they are
+# not read, as the 1 they then are, follows from 9.3, and libvpx does it.
+
+# The probabilities, bytes. The arrays are the standard's but for coef_probs, of which each three have a fourth behind
+# them
+enum Vp9Probs {
+    VP9P_COEF       = 0;       # coef_probs [ 4 ][ 2 ][ 2 ][ 6 ][ 6 ][ 4 ]: transform size, chroma, inter, band, context
+    VP9P_YMODE      = 2304;    # y_mode_probs [ 4 ][ 9 ]
+    VP9P_UVMODE     = 2340;    # uv_mode_probs [ 10 ][ 9 ]
+    VP9P_PART       = 2430;    # partition_probs [ 16 ][ 3 ]
+    VP9P_FILTER     = 2478;    # interp_filter_probs [ 4 ][ 2 ]
+    VP9P_INTER_MODE = 2486;    # inter_mode_probs [ 7 ][ 3 ]
+    VP9P_IS_INTER   = 2507;    # is_inter_prob [ 4 ]
+    VP9P_COMP_MODE  = 2511;    # comp_mode_prob [ 5 ]
+    VP9P_SINGLE_REF = 2516;    # single_ref_prob [ 5 ][ 2 ]
+    VP9P_COMP_REF   = 2526;    # comp_ref_prob [ 5 ]
+    VP9P_TX8        = 2531;    # tx_probs [ TX_8X8 ][ 2 ][ 1 ]
+    VP9P_TX16       = 2533;    # tx_probs [ TX_16X16 ][ 2 ][ 2 ]
+    VP9P_TX32       = 2537;    # tx_probs [ TX_32X32 ][ 2 ][ 3 ]
+    VP9P_SKIP       = 2543;    # skip_prob [ 3 ]
+    VP9P_MV_JOINT   = 2546;    # mv_joint_probs [ 3 ]
+    VP9P_MV         = 2549;    # of the vectors' rows, then of their columns, VP9PV_*
+    VP9P_SIZE       = 2616;
+}
+# ...of one component of the vectors
+enum Vp9ProbsMv {
+    VP9PV_SIGN      = 0;       # mv_sign_prob
+    VP9PV_CLASS     = 1;       # mv_class_probs [ 10 ]
+    VP9PV_CLASS0    = 11;      # mv_class0_bit_prob
+    VP9PV_BITS      = 12;      # mv_bits_prob [ 10 ]
+    VP9PV_CLASS0_FR = 22;      # mv_class0_fr_probs [ 2 ][ 3 ]
+    VP9PV_FR        = 28;      # mv_fr_probs [ 3 ]
+    VP9PV_CLASS0_HP = 31;      # mv_class0_hp_prob
+    VP9PV_HP        = 32;      # mv_hp_prob
+    VP9PV_SIZE      = 33;
+}
+# How often each value was read (8.3), 32 bits each
+enum Vp9Counts {
+    VP9C_TOKEN      = 0;       # by coef_probs' contexts [ 576 ][ 4 ]: a token of 0, of 1, any other; and no more_coefs
+    VP9C_MORE       = 9216;    # [ 576 ]: how often more_coefs was read
+    VP9C_YMODE      = 11520;   # [ 4 ][ 10 ]
+    VP9C_UVMODE     = 11680;   # [ 10 ][ 10 ]
+    VP9C_PART       = 12080;   # [ 16 ][ 4 ]
+    VP9C_FILTER     = 12336;   # [ 4 ][ 3 ]
+    VP9C_INTER_MODE = 12384;   # [ 7 ][ 4 ]
+    VP9C_IS_INTER   = 12496;   # [ 4 ][ 2 ]
+    VP9C_COMP_MODE  = 12528;   # [ 5 ][ 2 ]
+    VP9C_SINGLE_REF = 12568;   # [ 5 ][ 2 ][ 2 ]
+    VP9C_COMP_REF   = 12648;   # [ 5 ][ 2 ]
+    VP9C_TX8        = 12688;   # [ 2 ][ 2 ]
+    VP9C_TX16       = 12704;   # [ 2 ][ 3 ]
+    VP9C_TX32       = 12728;   # [ 2 ][ 4 ]
+    VP9C_SKIP       = 12760;   # [ 3 ][ 2 ]
+    VP9C_MV_JOINT   = 12784;   # [ 4 ]
+    VP9C_MV         = 12800;   # of the rows, then of the columns, VP9CV_*
+    VP9C_SIZE       = 13232;
+}
+enum Vp9CountsMv {
+    VP9CV_SIGN      = 0;       # [ 2 ]
+    VP9CV_CLASS     = 8;       # [ 11 ]
+    VP9CV_CLASS0    = 52;      # [ 2 ]
+    VP9CV_BITS      = 60;      # [ 10 ][ 2 ]
+    VP9CV_CLASS0_FR = 140;     # [ 2 ][ 4 ]
+    VP9CV_FR        = 172;     # [ 4 ]
+    VP9CV_CLASS0_HP = 188;     # [ 2 ]
+    VP9CV_HP        = 196;     # [ 2 ]
+    VP9CV_SIZE      = 216;     # (12 bytes more than there are, so that a component begins at a multiple of 8)
+}
+
+# 9.3.3: a value of the tree `tree` (VP9TR_*) by the probabilities at p
+fn vp9_read_tree(b, tree, p): i64 {
+    tree = VP9_T + VP9T_TREES + tree;
+    var n = 0;
+    while (n < 128) { n = load8(tree + n + vbool_dec_bool(b, load8(p + (n >> 1)))); }
+    return n - 128;
+}
+# One more of the value v of those counted at c
+fn vp9_count(c, v): i64 {
+    c = c + (v * 4);
+    store32(c, load32(c) + 1);
+    return 0;
+}
+# ...and v, a bool or a tree's value that has just been read
+fn vp9_counted(c, v): i64 {
+    c = c + (v * 4);
+    store32(c, load32(c) + 1);
+    return v;
+}
+
+# 8.4.1, merge_prob( ): what a probability is moved to by a bool that was 0 n0 times and 1 n1 times; most: countSat
+fn vp9_merge_prob(pre, n0, n1, most, factor): i64 {
+    var den = n0 + n1;
+    if (den == 0) { return pre; }
+    var prob = ((n0 * 256) + (den >> 1)) / den;
+    if (prob < 1) { prob = 1; }
+    if (prob > 255) { prob = 255; }
+    if (den < most) { factor = (factor * den) / most; }
+    return ((pre * (256 - factor)) + (prob * factor) + 128) >> 8;
+}
+# 8.4.2, merge_probs( ) from the node i of a tree on: from the probabilities at pre into those at p. How often the node
+# was read. (The deepest tree has eleven leaves.)
+fn vp9_merge_tree(tree, i, pre, p, c): i64 {
+    var n = load8(tree + i);
+    var n0 = 0;
+    if (n >= 128) { n0 = load32(c + ((n - 128) * 4)); } else { n0 = vp9_merge_tree(tree, n, pre, p, c); }
+    n = load8(tree + i + 1);
+    var n1 = 0;
+    if (n >= 128) { n1 = load32(c + ((n - 128) * 4)); } else { n1 = vp9_merge_tree(tree, n, pre, p, c); }
+    i = i >> 1;
+    store8(p + i, vp9_merge_prob(load8(pre + i), n0, n1, 20, 128));   # COUNT_SAT, MAX_UPDATE_FACTOR
+    return n0 + n1;
+}
+# ...of `sets` sets at `at` of a context, each of n probabilities, whose tree has one leaf more; their counts at c
+fn vp9_adapt_sets(tree, pre, p, at, c, sets, n): i64 {
+    pre = pre + at;
+    p = p + at;
+    while (sets > 0) {
+        vp9_merge_tree(VP9_T + VP9T_TREES + tree, 0, pre, p, c);
+        pre = pre + n;
+        p = p + n;
+        c = c + ((n + 1) * 4);
+        sets = sets - 1;
+    }
+    return 0;
+}
+
+# 8.4.3: coef_probs of the context p, from those of the saved one it began as
+fn vp9_adapt_coefs(pre, p, c, factor): i64 {
+    var more = c + VP9C_MORE;
+    var i = 0;
+    while (i < 576) {
+        var n0 = load32(c);
+        var n1 = load32(c + 4);
+        var n2 = load32(c + 8);
+        var none = load32(c + 12);
+        store8(p, vp9_merge_prob(load8(pre), none, load32(more) - none, 24, factor));
+        store8(p + 1, vp9_merge_prob(load8(pre + 1), n0, n1 + n2, 24, factor));
+        store8(p + 2, vp9_merge_prob(load8(pre + 2), n1, n2, 24, factor));
+        pre = pre + 4;
+        p = p + 4;
+        c = c + 16;
+        more = more + 4;
+        i = i + 1;
+    }
+    return 0;
+}
+# 8.4.4: all others. switchable: whether the frame's filter is; select: whether its tx_mode is TX_MODE_SELECT; hp:
+# allow_high_precision_mv. What none of its blocks says is as in the saved context
+fn vp9_adapt_others(pre, p, c, switchable, select, hp): i64 {
+    dr_copy(p + VP9P_YMODE, pre + VP9P_YMODE, VP9P_SIZE - VP9P_YMODE);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_IS_INTER, c + VP9C_IS_INTER, 4, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_COMP_MODE, c + VP9C_COMP_MODE, 5, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_COMP_REF, c + VP9C_COMP_REF, 5, 1);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_SINGLE_REF, c + VP9C_SINGLE_REF, 10, 1);
+    vp9_adapt_sets(VP9TR_INTER_MODE, pre, p, VP9P_INTER_MODE, c + VP9C_INTER_MODE, 7, 3);
+    vp9_adapt_sets(VP9TR_INTRA_MODE, pre, p, VP9P_YMODE, c + VP9C_YMODE, 4, 9);
+    vp9_adapt_sets(VP9TR_INTRA_MODE, pre, p, VP9P_UVMODE, c + VP9C_UVMODE, 10, 9);
+    vp9_adapt_sets(VP9TR_PARTITION, pre, p, VP9P_PART, c + VP9C_PART, 16, 3);
+    vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_SKIP, c + VP9C_SKIP, 3, 1);
+    if (switchable != 0) { vp9_adapt_sets(VP9TR_FILTER, pre, p, VP9P_FILTER, c + VP9C_FILTER, 4, 2); }
+    if (select != 0) {
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9P_TX8, c + VP9C_TX8, 2, 1);
+        vp9_adapt_sets(VP9TR_TX16, pre, p, VP9P_TX16, c + VP9C_TX16, 2, 2);
+        vp9_adapt_sets(VP9TR_TX32, pre, p, VP9P_TX32, c + VP9C_TX32, 2, 3);
+    }
+    vp9_adapt_sets(VP9TR_MV_JOINT, pre, p, VP9P_MV_JOINT, c + VP9C_MV_JOINT, 1, 3);
+    pre = pre + VP9P_MV;
+    p = p + VP9P_MV;
+    c = c + VP9C_MV;
+    var i = 0;
+    while (i < 2) {
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_SIGN, c + VP9CV_SIGN, 1, 1);
+        vp9_adapt_sets(VP9TR_MV_CLASS, pre, p, VP9PV_CLASS, c + VP9CV_CLASS, 1, 10);
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_CLASS0, c + VP9CV_CLASS0, 1, 1);
+        vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_BITS, c + VP9CV_BITS, 10, 1);
+        vp9_adapt_sets(VP9TR_MV_FR, pre, p, VP9PV_CLASS0_FR, c + VP9CV_CLASS0_FR, 2, 3);
+        vp9_adapt_sets(VP9TR_MV_FR, pre, p, VP9PV_FR, c + VP9CV_FR, 1, 3);
+        if (hp != 0) {
+            vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_CLASS0_HP, c + VP9CV_CLASS0_HP, 1, 1);
+            vp9_adapt_sets(VP9TR_BINARY, pre, p, VP9PV_HP, c + VP9CV_HP, 1, 1);
+        }
+        pre = pre + VP9PV_SIZE;
+        p = p + VP9PV_SIZE;
+        c = c + VP9CV_SIZE;
+        i = i + 1;
+    }
+    return 0;
+}

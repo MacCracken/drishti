@@ -413,18 +413,34 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   corrupt frame), `vp8/decoder/decodeframe.c` (partitions that are empty or not all there), `vp8/common/alloccommon.c`
   (`vp8_setup_version`: versions 4-7 decoded as 0; ffmpeg warns and decodes them bilinear; drishti refuses them, for 9.1
   gives them no meaning).
-- **"VP9 Bitstream & Decoding Process Specification"** v0.7
-  (Grange / de Rivaz / Hunt, Google) — authoritative for VP9. Sections
-  used: 6.2 uncompressed_header(), 6.2.1 frame_sync_code(), 6.2.2
-  color_config(), 6.2.3 frame_size(), 6.2.4 render_size(), 7.2 frame
-  type semantics, 7.2.2 color_space enumeration and the subsampling
-  conformance rule (never 4:2:0 when profile_low_bit is 1), 9.2 bool
-  decoding (the same arithmetic as VP8's — one implementation serves
-  both; 9.2.1 / 9.2.2's BoolMaxBits sets the end of the buffer, 0.8.12).
-- **libvpx**, of VP9 so far (0.7.0): `vp9/decoder/vp9_decodeframe.c` (`read_uncompressed_header`,
-  `read_bitdepth_colorspace_sampling`: the header rejection set, "4:4:4 color not supported in profile 0 or 2", "4:2:0
-  color not supported in profile 1 or 3"), `vpx_dsp/bitreader.h` (`vpx_reader_has_error`), `vp9/encoder/vp9_encoder.c`
-  (`vp9_level_defs`: 16832 per side at levels 6-6.2; drishti caps at 16384).
+- **"VP9 Bitstream & Decoding Process Specification"** v0.7 of 2017-02-22 (Grange / de Rivaz / Hunt, Google), a draft —
+  authoritative for VP9. Its PDF and the words out of it are in the gitignored `build/vpx-spec/`, pinned by
+  `scripts/refs/vp9_ref.py`, which reads its tables out of them. Read for 0.11.1: 6 (the syntax), 7 (semantics), 8.2 to 8.4
+  (constraints, counts, adaptation), 8.5.2.3 (which references can be scaled), 8.6.1 (the factors), 8.10, 9 (parsing), 10
+  (tables) and Annex B (superframes). Where it is wrong or silent, or asks for more than decoders do:
+  - 9.3.2 has the probabilities of a partition the wrong way round: `kf_partition_probs` are those of intra frames;
+  - 9.3.4 announces a special case for `more_coefs` and describes none. There is none: it is counted when it is read;
+  - `mv_hp` and `mv_class0_hp` are counted where they are not read, as the 1 they then are (9.3, steps 1 and 2; libvpx too);
+  - **behind the last bool of the compressed header and of every tile all is zero** (`exit_bool( )`, 9.2.3). drishti refuses a
+    frame where it is not. **That is stricter than libvpx and ffmpeg**, a decision of 0.11.1: ffmpeg never looks, and
+    libvpx takes what is behind a chunk's last tile for another frame, but not the up to eight bytes its reader has
+    already fetched. Each of the 12,437 decoders in libvpx's 314 streams keeps to it, and it is what tells damage: of
+    2,000 single bits turned in small streams 90% are refused with it and 40% without, where most of the others give
+    other data without a word (`vbool_dec_rest_is_zero` has the two places where it is asked);
+  - a chunk whose last byte looks like the end of a superframe index, without one, is one frame (B.4). libvpx refuses the
+    chunk and ffmpeg gave no picture of it;
+  - an index that gives a frame no bytes, or more than are before it, is refused, all of the chunk; libvpx decodes the
+    frames before the bad one;
+  - bytes that are not zero behind a frame that is shown again are refused (6.1's `padding_bit`); libvpx takes them for
+    another frame, ffmpeg does not look;
+  - `feature_sign` 1 with absolute values "shall" not be (7.2.10) and is taken as it is, as in libvpx: the index is cut to
+    0..255. Nor is it looked at whether the bits that fill the header's last byte are zero (6.1.1).
+- **libvpx**, of VP9: built and traced as for VP8 (`scripts/refs/vpx_ref.py`, THE TRACE of VP9): every field of the headers,
+  every bool with its probability, the coefficients, what is said of each 8x8, the segment map, the saved contexts. All of
+  it is drishti's for the 314 streams (`tests/vp9/vectors.tsv`) and 2,000 drawn ones. Read beside its results:
+  `vp9/decoder/vp9_decodeframe.c`, `vp9_decodemv.c`, `vp9_detokenize.c`, `vp9_decoder.c` (what lasts from frame to frame; the
+  superframe index), `vp9/vp9_dx_iface.c` (what of a chunk becomes a frame), `vpx_dsp/bitreader.h`
+  (`vpx_reader_has_error`: the end of the buffer), `vp9/encoder/vp9_encoder.c` (`vp9_level_defs`).
 - **ffmpeg**, of VP9 so far: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the profile's
   bit split. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
   through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

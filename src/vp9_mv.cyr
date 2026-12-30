@@ -1,0 +1,291 @@
+# @public — drishti VP9: what is kept of a block, and its motion vectors: the candidates its neighbours give (6.5) and
+# what is read on top of them (6.4.18 to 6.4.20; 0.11.1).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/vpx_bool.cyr,
+# src/vp9_tab.cyr, src/vp9_prob.cyr and src/vp9_hdr.cyr. Every symbol carries the vp9_ prefix.
+#
+# A BLOCK (Vp9Mi) is said once, in the record of its first 8x8, and the grid has for each 8x8 of the frame where the
+# record of its block is. The grid and the records of the frame before stay for as long as PrevMvs and PrevRefFrames
+# may be asked for (8.10).
+#
+# A VECTOR is 32 bits: its row's part in the low 16, its column's above, in eighths of a sample. It fits: what is read
+# is refused outside -2^14 to 2^14 (7.4.13), as in libvpx, and a candidate is cut to 128 behind the frame's edge.
+#
+# THE SEARCH stops when it has what was asked for: the standard finds both candidates of both references for every
+# block, and a block that says it does not move has no use for them.
+
+enum Vp9BlockErr {
+    VP9_ERR_BAD_BLOCK = 82;   # a size that leaves none for chroma (7.4.3), or a small one in a skipped segment (7.4.11)
+    VP9_ERR_BAD_MV    = 83;   # a vector outside its range (7.4.13)
+}
+
+# What a block says
+enum Vp9Mi {
+    VP9MI_SIZE    = 0;     # MiSize, 0 to 12: 4x4, 4x8, 8x4, 8x8, 8x16 ... 64x64; bytes from here on
+    VP9MI_MODE    = 1;     # y_mode: 0 to 9 intra (7.4.5), 10 NEARESTMV, 11 NEARMV, 12 ZEROMV, 13 NEWMV; the last
+    # of a small block's
+    VP9MI_UVMODE  = 2;     # uv_mode, of an intra block
+    VP9MI_TX      = 3;     # tx_size
+    VP9MI_REF     = 4;     # ref_frame [ 2 ]: 0 intra, 1 last, 2 golden, 3 altref; the second 0 for none
+    VP9MI_FILTER  = 6;     # interp_filter, of an inter block
+    VP9MI_SKIP    = 7;     # skip, 1 too for an inter block of 8x8 or more that had no coefficients (6.4.4)
+    VP9MI_SEGMENT = 8;     # segment_id
+    VP9MI_SUB     = 12;    # sub_modes [ 4 ], of an intra block
+    VP9MI_MVS     = 16;    # BlockMvs of an inter block [ block ][ refList ], 32 bits each: Mvs are those of block 3
+    VP9MI_BYTES   = 48;
+}
+
+# A tile while it is read: what it is read by, and the block that is
+enum Vp9Tile {
+    VP9TL_STATE     = 0;     # Vp9State
+    VP9TL_BOOLS     = 8;     # the tile's bool decoder
+    VP9TL_COL0      = 16;    # MiColStart, MiColEnd
+    VP9TL_COL1      = 24;
+    VP9TL_GRID      = 32;    # of each 8x8 by rows [ MiRows ][ MiCols ]: where its block's record is, i64
+    VP9TL_PREV      = 40;    # the grid of the frame before, or 0 where UsePrevFrameMvs is
+    VP9TL_MIS       = 48;    # the records, alike
+    VP9TL_MAP       = 56;    # SegmentIds, a byte each, or 0 where no new map is read,
+    VP9TL_PREV_MAP  = 64;    # and PrevSegmentIds
+    VP9TL_ABOVE_NZ  = 72;    # AboveNonzeroContext [ 3 ]: of each plane where its bytes are, one for four samples
+    VP9TL_ABOVE_PART = 96;   # AbovePartitionContext, a byte for each 8x8,
+    VP9TL_ABOVE_PRED = 104;  # and AboveSegPredContext
+    VP9TL_LEFT_NZ   = 112;   # LeftNonzeroContext [ 3 ][ 16 ], bytes: those of the superblock's 64 rows, as the next
+    VP9TL_LEFT_PART = 160;   # LeftPartitionContext [ 8 ]
+    VP9TL_LEFT_PRED = 168;   # LeftSegPredContext [ 8 ]
+    VP9TL_ROW       = 176;   # MiRow, MiCol, MiSize of the block,
+    VP9TL_COL       = 184;
+    VP9TL_SIZE      = 192;
+    VP9TL_MI        = 200;   # its record,
+    VP9TL_UP        = 208;   # and those above and on the left of its first 8x8, 0 where AvailU, AvailL are
+    VP9TL_LEFT      = 216;
+    VP9TL_FACTORS   = 224;   # of each segment (8.6.1) [ 8 ][ 4 ], 32 bits each: luma dc, ac, chroma dc, ac
+    VP9TL_COEFS     = 352;   # room for the coefficients of a block, 1024 of 32 bits, all 0 between blocks,
+    VP9TL_CACHE     = 360;   # and for TokenCache, 1024 bytes
+    VP9TL_ERR       = 368;   # what is wrong with the tile
+    VP9TL_COEF_N    = 376;   # with VBOOL_TRACE, as scripts/refs/vpx_ref.py's line t: how many coefficients are not 0,
+    VP9TL_COEF_SUM  = 384;   # and x over them
+    VP9TL_BYTES     = 392;
+}
+
+# The block sizes' sides in 8x8, a digit of 4 bits each from the smallest on: num_8x8_blocks_wide_lookup, _high (10.2)
+fn vp9_wide8(size): i64 { return (0x8844422211111 >> (size * 4)) & 15; }
+fn vp9_high8(size): i64 { return (0x8484242121111 >> (size * 4)) & 15; }
+
+fn vp9_mv_row(v): i64 { return ((v & 65535) ^ 32768) - 32768; }
+fn vp9_mv_col(v): i64 { return (((v >> 16) & 65535) ^ 32768) - 32768; }
+fn vp9_mv_of(row, col): i64 { return (row & 65535) | ((col & 65535) << 16); }
+
+# clamp_mv_row( ), clamp_mv_col( ), 6.5.4, 6.5.5
+fn vp9_clamp_mv(t, v, border): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var size = load64(t + VP9TL_SIZE);
+    var at = load64(t + VP9TL_ROW);
+    var low = 0 - (at * 64) - border;
+    var row = dr_clip3(low, ((load64(s + VP9S_ROWS) - vp9_high8(size) - at) * 64) + border, vp9_mv_row(v));
+    at = load64(t + VP9TL_COL);
+    low = 0 - (at * 64) - border;
+    var col = dr_clip3(low, ((load64(s + VP9S_COLS) - vp9_wide8(size) - at) * 64) + border, vp9_mv_col(v));
+    return vp9_mv_of(row, col);
+}
+# use_mv_hp( ), 6.5.13: both parts less than 8 samples long
+fn vp9_mv_small(v): i64 {
+    var row = vp9_mv_row(v);
+    var col = vp9_mv_col(v);
+    return (row > (0 - 64)) && (row < 64) && (col > (0 - 64)) && (col < 64);
+}
+# What find_best_ref_mvs( ), 6.5.12, makes of a candidate. Its clamp, to 1248 behind the edge, changes nothing: the
+# candidate has been cut to 128 behind it, and rounding brings it no further out.
+fn vp9_best_mv(t, v): i64 {
+    if ((load64(load64(t + VP9TL_STATE) + VP9S_HP) != 0) && (vp9_mv_small(v) != 0)) { return v; }
+    var row = vp9_mv_row(v);
+    var col = vp9_mv_col(v);
+    if ((row & 1) != 0) { if (row > 0) { row = row - 1; } else { row = row + 1; } }
+    if ((col & 1) != 0) { if (col > 0) { col = col - 1; } else { col = col + 1; } }
+    return vp9_mv_of(row, col);
+}
+
+# The record of the candidate i of a block (mv_ref_blocks, 6.5.1), or 0 where it is not inside the tile's columns and
+# the frame's rows (6.5.2)
+fn vp9_candidate(t, i): i64 {
+    var p = VP9_T + VP9T_MV_REF + (load64(t + VP9TL_SIZE) * 16) + (i * 2);
+    var s = load64(t + VP9TL_STATE);
+    var r = load64(t + VP9TL_ROW) + ((load8(p) ^ 128) - 128);
+    var c = load64(t + VP9TL_COL) + ((load8(p + 1) ^ 128) - 128);
+    if ((r < 0) || (c < load64(t + VP9TL_COL0)) || (c >= load64(t + VP9TL_COL1))) { return 0; }
+    if (r >= load64(s + VP9S_ROWS)) { return 0; }
+    return load64(load64(t + VP9TL_GRID) + (((r * load64(s + VP9S_COLS)) + c) * 8));
+}
+# ModeContext (6.5.1): by the modes of the two nearest candidates
+fn vp9_mode_context(t): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < 2) {
+        var m = vp9_candidate(t, i);
+        if (m != 0) {   # mode_2_counter: 9 for an intra mode, NEARESTMV 0, NEARMV 0, ZEROMV 3, NEWMV 1
+            var mode = load8(m + VP9MI_MODE);
+            if (mode < 10) { n = n + 9; } else { n = n + ((0x1300 >> ((mode - 10) * 4)) & 15); }
+        }
+        i = i + 1;
+    }
+    if (n == 18) { return 6; }                     # counter_to_context: BOTH_INTRA,
+    return (0x5055000031432 >> (n * 4)) & 15;      # and for 0, 1, 2, 3, 4, 6, 9, 10, 12
+}
+
+# One more candidate (add_mv_ref_list( ), 6.5.6) into the list of two at out, which has n; how many it then has
+fn vp9_add_mv(out, n, v): i64 {
+    if (n == 0) { store64(out, v); return 1; }
+    if (load64(out) == v) { return n; }
+    store64(out + 8, v);
+    return 2;
+}
+# if_diff_ref_frame_add_mv( ), 6.5.8: the vectors of a block that refer to another frame than ref, turned where that
+# one lies on the other side
+fn vp9_add_other(t, out, n, m, ref): i64 {
+    var bias = load64(t + VP9TL_STATE) + VP9S_BIAS;
+    var side = load64(bias + (ref * 8));
+    var r0 = load8(m + VP9MI_REF);
+    var r1 = load8(m + VP9MI_REF + 1);
+    if (r0 == 0) { return n; }
+    var first = load32(m + VP9MI_MVS + 24);
+    var v = first;
+    if (r0 != ref) {
+        if (load64(bias + (r0 * 8)) != side) { v = vp9_mv_of(0 - vp9_mv_row(v), 0 - vp9_mv_col(v)); }
+        n = vp9_add_mv(out, n, v);
+        if (n == 2) { return 2; }
+    }
+    if ((r1 == 0) || (r1 == ref)) { return n; }
+    v = load32(m + VP9MI_MVS + 28);
+    if (v == first) { return n; }   # (compared as they stand there)
+    if (load64(bias + (r1 * 8)) != side) { v = vp9_mv_of(0 - vp9_mv_row(v), 0 - vp9_mv_col(v)); }
+    return vp9_add_mv(out, n, v);
+}
+# The candidates themselves: into out [ 2 ], i64 each, until there are `want` of them; how many there are
+fn vp9_search_mvs(t, ref, block, want, out): i64 {
+    var n = 0;
+    var i = 0;
+    var any = 0;
+    var m = 0;
+    var j = 0;
+    while (i < 8) {
+        m = vp9_candidate(t, i);
+        if (m != 0) {
+            any = 1;
+            j = 2;
+            if (load8(m + VP9MI_REF) == ref) { j = 0; } elif (load8(m + VP9MI_REF + 1) == ref) { j = 1; }
+            if (j < 2) {
+                var k = 3;
+                if ((block >= 0) && (i < 2)) {   # idx_n_column_to_subblock [ block ][ on the left, above ], 6.5.11
+                    k = (0x33233121 >> (block * 8)) & 255;
+                    if (load8(VP9_T + VP9T_MV_REF + (load64(t + VP9TL_SIZE) * 16) + (i * 2) + 1) == 0) { k = k >> 4; }
+                    k = k & 15;
+                }
+                n = vp9_add_mv(out, n, load32(m + VP9MI_MVS + (k * 8) + (j * 4)));
+                if (n >= want) { return n; }
+            }
+        }
+        i = i + 1;
+    }
+    var before = load64(t + VP9TL_PREV);
+    if (before != 0) {
+        var s = load64(t + VP9TL_STATE);
+        before = load64(before + (((load64(t + VP9TL_ROW) * load64(s + VP9S_COLS)) + load64(t + VP9TL_COL)) * 8));
+        j = 2;
+        if (load8(before + VP9MI_REF) == ref) { j = 0; } elif (load8(before + VP9MI_REF + 1) == ref) { j = 1; }
+        if (j < 2) {
+            n = vp9_add_mv(out, n, load32(before + VP9MI_MVS + 24 + (j * 4)));
+            if (n >= want) { return n; }
+        }
+    }
+    i = 0;
+    while ((i < 8) && (any != 0)) {
+        m = vp9_candidate(t, i);
+        if (m != 0) {
+            n = vp9_add_other(t, out, n, m, ref);
+            if (n >= want) { return n; }
+        }
+        i = i + 1;
+    }
+    if (before != 0) { n = vp9_add_other(t, out, n, before, ref); }
+    return n;
+}
+# find_mv_refs( ), 6.5.1: RefListMv into out [ 2 ], i64 each, or the first of it with want 1. block: -1, or which 4x4
+# of a small block asks
+fn vp9_find_mvs(t, ref, block, want, out): i64 {
+    store64(out, 0);
+    store64(out + 8, 0);
+    vp9_search_mvs(t, ref, block, want, out);
+    store64(out, vp9_clamp_mv(t, load64(out), 128));   # MV_BORDER
+    if (want > 1) { store64(out + 8, vp9_clamp_mv(t, load64(out + 8), 128)); }
+    return 0;
+}
+# append_sub8x8_mvs( ), 6.5.14: NearestMv (near 0) or NearMv (near 1) of the 4x4 `block` of a small block, whose
+# vectors before it are in its record; list: refList
+fn vp9_sub_mv(t, block, list, near): i64 {
+    var m = load64(t + VP9TL_MI);
+    var ref = load8(m + VP9MI_REF + list);
+    var mvs = m + VP9MI_MVS + (list * 4);
+    var found[16];   # bytes: 2 i64
+    if (block == 0) {
+        vp9_find_mvs(t, ref, 0, near + 1, &found);
+        return load64(&found + (near * 8));
+    }
+    var first = load32(mvs);
+    if (block == 3) { first = load32(mvs + 16); }
+    if (near == 0) { return first; }
+    if (block == 3) {
+        if (load32(mvs + 8) != first) { return load32(mvs + 8); }
+        if (load32(mvs) != first) { return load32(mvs); }
+    }
+    vp9_find_mvs(t, ref, block, 2, &found);
+    if (load64(&found) != first) { return load64(&found); }
+    if (load64(&found + 8) != first) { return load64(&found + 8); }
+    return 0;
+}
+
+# read_mv_component( ), 6.4.20: comp 0 the row's part, 1 the column's; hp: UseHp
+fn vp9_read_mv_part(t, comp, hp): i64 {
+    var b = load64(t + VP9TL_BOOLS);
+    var p = load64(t + VP9TL_STATE) + VP9S_PROBS + VP9P_MV + (comp * VP9PV_SIZE);
+    var c = load64(t + VP9TL_STATE) + VP9S_COUNTS + VP9C_MV + (comp * VP9CV_SIZE);
+    var sign = vp9_counted(c + VP9CV_SIGN, vbool_dec_bool(b, load8(p + VP9PV_SIGN)));
+    var class = vp9_counted(c + VP9CV_CLASS, vp9_read_tree(b, VP9TR_MV_CLASS, p + VP9PV_CLASS));
+    var d = 0;
+    var fr = 0;
+    var last = 1;
+    var mag = 0;
+    if (class == 0) {
+        d = vp9_counted(c + VP9CV_CLASS0, vbool_dec_bool(b, load8(p + VP9PV_CLASS0)));
+        fr = vp9_counted(c + VP9CV_CLASS0_FR + (d * 16), vp9_read_tree(b, VP9TR_MV_FR, p + VP9PV_CLASS0_FR + (d * 3)));
+        if (hp != 0) { last = vbool_dec_bool(b, load8(p + VP9PV_CLASS0_HP)); }
+        vp9_count(c + VP9CV_CLASS0_HP, last);
+    } else {
+        var i = 0;
+        while (i < class) {
+            d = d | (vp9_counted(c + VP9CV_BITS + (i * 8), vbool_dec_bool(b, load8(p + VP9PV_BITS + i))) << i);
+            i = i + 1;
+        }
+        mag = 2 << (class + 2);
+        fr = vp9_counted(c + VP9CV_FR, vp9_read_tree(b, VP9TR_MV_FR, p + VP9PV_FR));
+        if (hp != 0) { last = vbool_dec_bool(b, load8(p + VP9PV_HP)); }
+        vp9_count(c + VP9CV_HP, last);
+    }
+    mag = mag + ((d << 3) | (fr << 1) | last) + 1;
+    if (sign != 0) { return 0 - mag; }
+    return mag;
+}
+# read_mv( ), 6.4.19: the vector that is `best` and what is read. Out of its range it is an error of the tile's
+fn vp9_read_mv(t, best): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var hp = (load64(s + VP9S_HP) != 0) && (vp9_mv_small(best) != 0);
+    var joint = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_MV_JOINT, s + VP9S_PROBS + VP9P_MV_JOINT);
+    vp9_count(s + VP9S_COUNTS + VP9C_MV_JOINT, joint);
+    var row = vp9_mv_row(best);
+    var col = vp9_mv_col(best);
+    if (joint >= 2) { row = row + vp9_read_mv_part(t, 0, hp); }          # MV_JOINT_HZVNZ, HNZVNZ
+    if ((joint & 1) != 0) { col = col + vp9_read_mv_part(t, 1, hp); }    # MV_JOINT_HNZVZ, HNZVNZ
+    if ((row <= (0 - 16384)) || (row >= 16383) || (col <= (0 - 16384)) || (col >= 16383)) {
+        if (load64(t + VP9TL_ERR) == DR_OK) { store64(t + VP9TL_ERR, VP9_ERR_BAD_MV); }
+        return 0;
+    }
+    return vp9_mv_of(row, col);
+}

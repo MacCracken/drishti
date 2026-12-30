@@ -1,11 +1,11 @@
 #!/usr/bin/env -S python3 -P
-"""Make tests/vp8/vectors.tsv: libvpx's own test streams of VP8, pinned (0.11.0).
+"""Make tests/vp8/vectors.tsv and tests/vp9/vectors.tsv: libvpx's own test streams, pinned (0.11.0; VP9's 0.11.1).
 
 Usage: scripts/vpx-manifest.py      (needs ref/libvpx, scripts/refs/vpx_ref.py build, and fetches what is missing)
 
 WHICH: those libvpx's own suite decodes, test/test_vectors.cc of the pinned commit. Each is held to the sha1 in its
 test/test-data.sha1, and so is the .md5 beside it, one MD5 for each picture that is shown. A line of the table: name, sha256 of the
-stream, sha256 of its .md5, how many pictures. The gate (scripts/conformance-vp8.py) fetches by the first two sums alone."""
+stream, sha256 of its .md5, how many pictures. The gates (scripts/conformance-vp8.py, -vp9.py) fetch by the two sums alone."""
 import hashlib
 import importlib.util
 import os
@@ -46,13 +46,15 @@ def got(name, sha1):
 
 def main():
     sums = {n.lstrip('*'): s for s, n in (x.split() for x in libvpx('test/test-data.sha1').splitlines() if x.strip())}
-    names = re.findall(r'"(vp80-[^"]+\.ivf)"', libvpx('test/test_vectors.cc'))
-    with open(os.path.join(ROOT, 'tests', 'vp8', 'vectors.tsv'), 'w') as f:
-        f.write('# libvpx\'s test streams of VP8, by scripts/vpx-manifest.py: name, sha256 of it, sha256 of its .md5, pictures\n')
-        for n in names:
-            stream, md5 = got(n, sums[n]), got(n + '.md5', sums[n + '.md5'])
-            f.write('\t'.join((n, hashlib.sha256(stream).hexdigest(), hashlib.sha256(md5).hexdigest(), str(len(md5.splitlines())))) + '\n')
-    print('%d streams' % len(names))
+    listed = libvpx('test/test_vectors.cc')
+    for codec, which in (('vp8', r'"(vp80-[^"]+\.ivf)"'), ('vp9', r'"(vp9[0-3]-[^"]+\.(?:webm|ivf))"')):
+        names = sorted(set(re.findall(which, listed)))
+        with open(os.path.join(ROOT, 'tests', codec, 'vectors.tsv'), 'w') as f:
+            f.write('# libvpx\'s test streams of %s, by scripts/vpx-manifest.py: name, sha256 of it, sha256 of its .md5, pictures\n' % codec.upper())
+            for n in names:
+                stream, md5 = got(n, sums[n]), got(n + '.md5', sums[n + '.md5'])
+                f.write('\t'.join((n, hashlib.sha256(stream).hexdigest(), hashlib.sha256(md5).hexdigest(), str(len(md5.splitlines())))) + '\n')
+        print('%d streams of %s' % (len(names), codec.upper()))
 
 
 if __name__ == '__main__':
