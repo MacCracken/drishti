@@ -2338,7 +2338,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (103 `[lib]` modules, in `[lib]` dependency order)
+## Source (107 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2450,7 +2450,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2) |
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_dec_*`) | a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), the pictures of intra frames and which slot holds which (0.11.2). Nothing a player calls yet |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 103 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 107 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
