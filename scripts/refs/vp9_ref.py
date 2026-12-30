@@ -4,6 +4,7 @@
   vp9_ref.py tables           the tables of src/vp9_tab.cyr, from the text; the gate holds the file to them
   vp9_ref.py suite            tests/vp9/drawn.cyr: of 2,000 such streams as few as have between them all that the port saw happen in
                               any (`saw`), and x over what it reads of each (`text_sum`)
+  vp9_ref.py leaves           tests/vp9/leaves.cyr: the contexts of the references (9.3.2) for all that can be above and on the left
   vp9_ref.py drawn SEED FILE  a stream drawn at random, which is a valid one: what the port reads is chosen as it asks for it
   vp9_ref.py read FILE        what every frame of a file says, IVF or WebM, in the lines of scripts/refs/vpx_ref.py's trace: that this
                               port reads as libvpx does
@@ -377,6 +378,7 @@ class Stream:
         self.cols, self.rows = (w + 7) >> 3, (h + 7) >> 3
         if not same:
             self.prev_segments = [[0] * self.cols for _ in range(self.rows)]
+        self.resized = w != self.w, h != self.h
         self.use_prev = bool(same and self.last_show and not self.resilient and not (self.frame_type == KEY or self.intra_only))
         self.last_show = self.show
         self.w, self.h = w, h
@@ -674,21 +676,26 @@ class Stream:
             self.left_pred[m.row + i & 7] = said
         return v
 
-    def inter_frame_mode_info(self, m):   # 6.4.11
+    def beside(self):   # what 6.4.11 begins with
         a, v = self.up, self.left
         self.lref, self.aref = v.ref if v else [INTRA, 0], a.ref if a else [INTRA, 0]
         self.lintra, self.aintra = self.lref[0] <= INTRA, self.aref[0] <= INTRA
         self.lsingle, self.asingle = self.lref[1] <= 0, self.aref[1] <= 0
+
+    def ctx_is_inter(self):
+        if self.up and self.left:
+            return 3 if self.lintra and self.aintra else int(self.lintra or self.aintra)
+        return 2 * int(self.aintra if self.up else self.lintra) if self.up or self.left else 0
+
+    def inter_frame_mode_info(self, m):   # 6.4.11
+        self.beside()
         m.segment = self.segment_id(m)
         m.skip = self.read_skip(m)
         only = self.feature(m, REF_FRAME)
         if only is not None:
             inter = int(only != INTRA)
         else:
-            if a and v:
-                ctx = 3 if self.lintra and self.aintra else int(self.lintra or self.aintra)
-            else:
-                ctx = 2 * int(self.aintra if a else self.lintra) if a or v else 0
+            ctx = self.ctx_is_inter()
             inter = self.b.bool(self.p['is_inter'][ctx], 'is_inter')
             self.count['is_inter'][ctx][inter] += 1
             self.saw.add(('is_inter', ctx))
@@ -964,6 +971,7 @@ class Stream:
         places = [(m.row + dr, m.col + dc) for dr, dc in self.t.mv_ref[m.size]]
         for i, (r, c) in enumerate(places):
             if not self.inside(r, c):
+                self.saw.add(('outside', c == self.col1, r == self.rows, self.tile_cols > 0))
                 continue
             other, o = True, self.grid[r][c]
             if i < 2:
@@ -971,6 +979,8 @@ class Stream:
             if ref in o.ref:
                 j = o.ref.index(ref)
                 k = 3
+                if len(set(o.mvs[j])) > 1:
+                    self.saw.add(('of a small block', i, block))
                 if i < 2 and block >= 0:
                     k = ((1, 2), (1, 3), (3, 2), (3, 3))[block][c == m.col]
                 add(o.mvs[j][k], 'near' if i < 2 else 'far')
@@ -1039,6 +1049,8 @@ class Stream:
                         v = any(left[i & 15] for i in range(y, y + step) if i < ys)
                         nonzero = self.tokens(m, plane, tx, index, a + v, inter)
                         total += nonzero
+                        if nonzero and (x + step > xs or y + step > ys):
+                            self.saw.add(('over the edge', x + step > xs and x > x0, y + step > ys and y > y0, plane > 0, tx))
                     for i in range(step):
                         above[x + i] = nonzero
                         left[y + i & 15] = nonzero
@@ -1275,6 +1287,7 @@ class Stream:
         see(('modes', self.tx_mode, self.reference_mode, self.filter, self.hp, kind))
         see(('lossless', self.lossless, bool(self.segments)))
         see(('previous vectors', self.use_prev, kind))
+        see(('resized', self.resized, kind, bool(self.segments)))
         for i, v in enumerate(self.q_delta):
             see(('q delta', i, sign(v)))
         for i, v in enumerate(self.ref_delta + self.mode_delta):
@@ -1403,6 +1416,8 @@ class Drawn:
         if first and kind == 'intra':   # (it has to leave a context to begin with)
             v['resilient'], v['reset'] = [0], [3]
         w, h = self.size() if first or self.r.random() < 0.3 else (s.w, s.h)
+        if not first and r.random() < 0.3:   # (one side alone)
+            w, h = r.choice(((w, s.h), (s.w, h)))
         if kind == 'inter':
             index = [r.choice(fit) for _ in range(3)]
             v['index'], refs = index, [s.slots[i] for i in index]
@@ -1551,6 +1566,46 @@ def packed(frames, r):
 
 
 # ---------------------------------------------------------------- the suite tests/vp9.tcyr: tests/vp9/drawn.cyr
+
+def contexts():
+    """each context of a block's references, by what is above and on the left: none, an intra block, one of one reference, one of two"""
+    s, sides = Stream(Tables()), [None, [0, 0], [1, 0], [2, 0], [3, 0]] + [[a, b] for a in (1, 2, 3) for b in (1, 2, 3) if a != b]
+    out = ['# tests/vp9/leaves.cyr — made by scripts/refs/vp9_ref.py leaves. Not to be edited.',
+           '# vl_contexts( which: 0 is_inter, 1 single_ref_p1, 2 single_ref_p2, 3 comp_mode, 4 comp_ref; CompFixedRef; its',
+           '# sign_bias; a digit for each of 11 blocks above [ and 11 on the left ]: none, an intra one, one that refers to 1, 2',
+           '# or 3, and to 1 and 2, 1 and 3, 2 and 1, 2 and 3, 3 and 1, 3 and 2; in two parts )', 'fn vl_all(): i64 {']
+
+    def side(ref):
+        if ref is None:
+            return None
+        b = Block(0, 0, B8)
+        b.ref = ref
+        return b
+
+    def digits(which, fixed, bias, ctx):
+        d = ''
+        for a in sides:
+            for v in sides:
+                s.up, s.left = side(a), side(v)
+                s.beside()
+                d += str(int(ctx()))
+        return ['    vl_contexts(%d, %d, %d, "%s",' % (which, fixed, bias, d[:66]), '      "%s");' % d[66:]]
+    for i, ctx in enumerate((s.ctx_is_inter, lambda: s.ctx_single(LAST), s.ctx_golden)):
+        out += digits(i, 0, 0, ctx)
+    for fixed in (LAST, GOLDEN, ALTREF):
+        for bias in (0, 1):
+            s.bias = [0] * 4
+            s.bias[fixed] = 1
+            s.compound()   # (the one that lies on the other side is fixed)
+            assert s.fixed == fixed
+            if not bias:
+                s.bias = [0, 1, 1, 1]
+                s.bias[fixed] = 0
+            if not bias:
+                out += digits(3, fixed, 0, s.ctx_comp_mode)
+            out += digits(4, fixed, bias, s.ctx_comp_ref)
+    return '\n'.join(out + ['    return 0;', '}'])
+
 
 BYTES = 900   # of a stream of the suite, at most
 FROM = 2000   # seeds it is chosen among
@@ -1799,6 +1854,8 @@ if __name__ == '__main__':
     elif len(sys.argv) == 4 and sys.argv[1] == 'drawn':
         with open(sys.argv[3], 'wb') as f:
             f.write(drawn(int(sys.argv[2]), Tables())[0])
+    elif sys.argv[1:] == ['leaves']:
+        print(contexts())
     elif sys.argv[1:] == ['suite']:
         print(suite())
     elif sys.argv[1:] == ['tables']:

@@ -254,6 +254,41 @@ fn test_vp9_sizes() {
     return 0;
 }
 
+fn test_vp9_reserved() {
+    # color_config( )'s reserved_zero, by hand: profile 1 (marker 10, profile 1 0, 0, key, show, not resilient: 1010
+    # 0010), the sync code, then color_space and what follows.
+    var e = 0;
+    var b = alloc(16);
+    dr_fill(b, 0, 16);
+    store32(b, 0x428349A2);
+    store8(b + 4, 0xE0);                      # 111 RGB, reserved_zero 0
+    assert(vp9_parse_uncompressed_header(b, 16, &e) != 0, "RGB in profile 1");
+    var h = vp9_parse_uncompressed_header(b, 16, &e);
+    var is = (vp9_hdr_color_range(h) * 100) + vp9_hdr_subsampling_x(h) + vp9_hdr_subsampling_y(h);
+    assert_eq(is, 100, "is full, 4:4:4");
+    store8(b + 4, 0xF0);                      # reserved_zero 1
+    assert_eq(vp9_parse_uncompressed_header(b, 16, &e), 0, "with its reserved bit");
+    assert_eq(e, DR_ERR_FORBIDDEN_BIT, "is refused");
+    store8(b + 4, 0x20);                      # 001 BT.601, range 0, 4:4:4, reserved_zero 0
+    assert(vp9_parse_uncompressed_header(b, 16, &e) != 0, "4:4:4 in profile 1");
+    store8(b + 4, 0x22);                      # reserved_zero 1
+    assert_eq(vp9_parse_uncompressed_header(b, 16, &e), 0, "with its reserved bit");
+    assert_eq(e, DR_ERR_FORBIDDEN_BIT, "is refused too");
+    store8(b, 0xA7);                          # an inter frame that is shown and resilient: 1010 0111
+    dr_alloc_set_poison(1);                   # (what it does not have is 0, not what the memory had)
+    h = vp9_parse_uncompressed_header(b, 1, &e);
+    dr_alloc_set_poison(0);
+    assert(h != 0, "an inter frame's first byte is all of it");
+    is = (vp9_hdr_frame_type(h) * 100) + (vp9_hdr_show_frame(h) * 10) + vp9_hdr_error_resilient(h);
+    assert_eq(is, 111, "its three flags");
+    is = vp9_hdr_show_existing(h) + vp9_hdr_show_map_idx(h) + vp9_hdr_bit_depth(h) + vp9_hdr_color_space(h);
+    assert_eq(is, 0, "no more");
+    is = vp9_hdr_width(h) + vp9_hdr_height(h) + vp9_hdr_render_width(h) + vp9_hdr_render_height(h);
+    assert_eq(is, 0, "and no size");
+    assert_eq(vp9_hdr_bits_consumed(h), 8, "eight bits");
+    return 0;
+}
+
 # every allocation it makes can fail
 fn vp9_hdr_oom_op(a): i64 {
     var l = 0;
@@ -281,6 +316,7 @@ fn main() {
     test_vp9_bw_crosscheck();
     test_vp9_subsampling_profiles();
     test_vp9_sizes();
+    test_vp9_reserved();
     test_group("out of memory, and the codes");
     test_vp9_hdr_oom();
     return assert_summary();

@@ -67,7 +67,7 @@ PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
 CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
-THINGS = 1372    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
+THINGS = 1459    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
 # why a frame is refused that libvpx reads: it hardly looks at what is behind the bools of a decoder, nor at whether the sizes of an index
 # are those of what is before it (docs/sources.md)

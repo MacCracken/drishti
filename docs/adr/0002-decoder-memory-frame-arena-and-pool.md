@@ -177,6 +177,16 @@ pictures takes 111 MB.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 
+## Amendment (0.11.1): what is kept of a VP9 frame
+
+`vp9_dec_*` reads a frame and makes no picture yet; a frame pool comes with the pictures (0.11.2). An arena rewound at every
+frame holds the header's bit reader. What a frame says of its blocks is kept for it and the frame before, whose vectors are
+candidates (8.10): a record of 48 bytes and a pointer for each 8x8 of both, and two segment maps, 114 bytes for 64 luma
+samples; beside that 8 bytes for each 8x8 across, 27 KB of state and 5 KB for a block. The room grows with the largest frame, at
+least twofold, and leaves the old one behind, so that all of it is less than four times what the largest frame needs.
+`tests/vp9_dec.tcyr` holds the figures. A frame has at most 2^28 luma samples, 478 MB of this, or what
+`vp9_dec_set_limit` says.
+
 ## Amendment (0.11.0): the VP8 decoder
 
 `vp8_decoder_*` follows the decision in its simplest form: an arena rewound at every frame, which only the frame tag's record

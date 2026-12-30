@@ -1,7 +1,8 @@
 # Spec-literal reference ports
 
-Python ports transcribed **directly from the spec text** (AV1's, from 0.9.0 H.264's, from 0.10.0 H.265's and from
-0.11.0 VP8's), never from drishti's Cyrius. They generate the known answers and digests the Cyrius suites assert against, so
+Python ports transcribed **directly from the spec text** (AV1's, from 0.9.0 H.264's, from 0.10.0 H.265's, from
+0.11.0 VP8's and from 0.11.1 VP9's), never from drishti's Cyrius. They generate the known answers and digests the
+Cyrius suites assert against, so
 the ground truth stays *independent* of the code under test — a self-consistent bug in
 drishti cannot make a test pass, because the expected values did not come from drishti.
 
@@ -129,3 +130,4 @@ test's constants came from, makes regeneration a command instead of an exercise,
 the derivation reviewable next to the code. That is worth a few kilobytes.
 | `vp8_ref.py` | all of a VP8 frame that is read (RFC 6386 9, 10, 11, 13, 16, 17, 19), the tables out of the RFC's text, the transforms (14); and it draws streams, by asking itself for what it reads. `said` lists where libvpx or ffmpeg read something otherwise than the RFC's own decoder | `src/vp8_prob.cyr` (`tables`), `tests/vp8.tcyr` (`suite`: 106 streams with the sums of their bools, the pictures libvpx or ffmpeg make of them, and how far each partition may be cut), `make conformance-vp8` (`random`, `damaged`, `large`), `tests/vp8/seeds` (four of them) |
 | `vp8_pic_ref.py` | the pictures of a VP8 stream (12, 14.5, 15, 18, 9.7), a sample at a time: intra and inter prediction, the residue, the loop filter with its levels and limits, which picture becomes which | `tests/vp8_recon.tcyr` (`suite`: each function by itself, at the ends of its numbers' ranges), `make conformance-vp8` (`random`, `damaged`, `large`: every picture) |
+| `vp9_ref.py` | all of a VP9 frame that is read (6, 7.2, 8.2 to 8.4, 8.6.1, 8.10, 9, Annex B of the standard), the tables out of its text (which `text` takes out of the PDF), WebM files; and it draws streams, by asking itself for what it reads, and says of damaged ones what is to be refused (`outcomes`) | `src/vp9_tab.cyr` (`tables`), `tests/vp9.tcyr` (`suite`: the fewest of 2,000 streams that have between them all that any has, with a sum over every line that is said of them), `tests/vp9_dec.tcyr` (`leaves`: the references' contexts for every pair of neighbours), `make conformance-vp9` (`random`, `damaged`), `tests/vp9/seeds` (four of them) |
