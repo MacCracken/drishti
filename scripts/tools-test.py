@@ -1431,7 +1431,8 @@ def gate_vp9(at):
     v.files = lambda: (None, 'another file')
     expect(told('bools') == ('REGRESSED', 'another file'), 'a stream that is another')
 
-    ref.Tables, ref.drawn = lambda: None, lambda seed, tables: (b'%d' % seed, good, {('a', seed)})
+    ref.Tables, ref.drawn = lambda: None, lambda seed, tables, large: (b'%d' % seed, good, {('large' if large else 'a', seed)})
+    v.kind = 'random'
     expect(told('random')[0] == 'MATCHED', 'drawn streams: %s' % (told('random'),))
     other = flat[:9] + ['b 0 9 5 ff'] + flat[10:]
     got = told('random', lines=other)
@@ -1443,7 +1444,7 @@ def gate_vp9(at):
     expect(told('random')[0] == 'REGRESSED', 'libvpx does not read it')
     libvpx['code'] = 0
     # what the drawn ones had between them
-    draws = [types.SimpleNamespace(name='r%d' % k, seeds=range(k, k + 1)) for k in range(2)]
+    draws = [types.SimpleNamespace(name='r%d' % k, seeds=range(k, k + 1), kind='random') for k in range(2)]
     g.SEEDS, g.THINGS = 1, 2
     driver()
     expect(g.variety(draws)[2] == 'REGRESSED', 'none of them judged')
@@ -1453,11 +1454,21 @@ def gate_vp9(at):
     for things in (1, 3):
         g.THINGS = things
         expect(g.variety(draws)[2] == 'REGRESSED', 'a thing more or less than there was')
+    g.LARGE, g.FAR = 1, {"('large', 0)", "('large', 1)"}
+    for d in draws:
+        d.name, d.kind = 'l' + d.name, 'large'
+    expect(g.variety(draws)[:3] == ('large', 'large-all', 'REGRESSED'), 'no large one judged')
+    for d in draws:
+        expect(g.case(d, 'large')[2] == 'MATCHED', 'a sound large one')
+    expect(g.variety(draws)[2] == 'MATCHED', 'all of them: %s' % (g.variety(draws),))
+    g.FAR.add('what none has')
+    expect('and none has what none has' in g.variety(draws)[3] and g.variety(draws)[2] == 'REGRESSED', 'large ones that lack something')
 
     # damaged ones: by the port the second frame is refused, and the third passed over
     g.HURT = 2
     end = {'frames': [('read', good[0]), ('refused', 'why'), ('passed', None)]}
     ref.damaged, ref.outcomes, ref.stray = lambda *a: ivf, lambda stream, tables: list(end['frames']), lambda c: False
+    g.CODES['why'] = (9,)
     hurt = good[0] + ['E 1 9', 'E 2 77']
 
     def judged(says=None, lines=hurt, theirs=good[0] + ['E 1'], code=1):
@@ -1468,12 +1479,25 @@ def gate_vp9(at):
     judged(theirs=good[0])                                                # (it ended before it had begun with the frame)
     judged('its frames are', lines=good[0] + ['E 1 9', 'E 2 9'])
     judged('its frames are', lines=flat)
+    judged('it has error 8 for: why', lines=good[0] + ['E 1 8', 'E 2 77'])
     judged('drishti and the port', lines=good[0][:-1] + ['c 9', 'E 1 9', 'E 2 77'])
     judged('libvpx reads another frame', theirs=good[0][:-1] + ['c 9', 'E 1'])
     judged('libvpx reads frame 1', theirs=good[0] + good[1])
     judged('libvpx reads frame 1', theirs=good[0], code=0)
     end['frames'][1] = 'refused', ref.PADDING
-    judged(theirs=good[0] + good[1])
+    judged('it has error 9 for', theirs=good[0] + good[1])
+    judged(lines=good[0] + ['E 1 81', 'E 2 77'], theirs=good[0] + good[1])
+    # a chunk that libvpx alone refuses: what is before it is judged, and nothing behind it
+    end['frames'][1] = 'refused', 'why'
+    last = iter([False, True] * 9)
+    ref.stray = lambda c: next(last)
+    judged(theirs=good[0])
+    ref.stray = lambda c: next(last)
+    last = iter([False, True] * 9)
+    judged('libvpx reads another frame before number 1', theirs=['F 0 9'])
+    ref.stray = lambda c: True
+    judged(theirs=[])
+    ref.stray = lambda c: False
     end['frames'] = [('read', f) for f in good]
     libvpx.update(lines=flat, code=0)
     expect(told('damaged')[0] == 'REGRESSED', 'nothing refused at all')
@@ -1525,7 +1549,7 @@ def gate_vp9_command(at):
 
     def variety(cases):
         had.append(len(cases))
-        return 'random', 'random-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
+        return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
 
     def main(**env):
@@ -1539,15 +1563,15 @@ def gate_vp9_command(at):
                 del os.environ[k]
             os.environ.update(old)
     os.makedirs(g.WORK)
-    expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
+    expect(main() == 0 and had == [40, 8], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in ('tables', 'bools', 'random', 'variety', 'damaged'):
+    for sec in ('tables', 'bools', 'random', 'variety', 'damaged', 'large'):
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
     for sec, n in g.CASES.items():
         g.CASES[sec] = n + 1
-        if sec != 'random':   # (these are made by the number)
+        if sec not in ('random', 'large'):   # (these are made by the number)
             expect(main() == 1, 'a case of %s fewer than there are to be' % sec)
         g.CASES[sec] = n
     expect(main(VP9_CONF_SECTIONS='bolls') == 1, 'a section that there is not')
@@ -1965,6 +1989,18 @@ print(getattr(g, sys.argv[1] if len(sys.argv) > 1 else 'hm_units')(types.SimpleN
 
 
 @case
+def held_or_not(at):
+    """this program: a case that fails, breaks or ends the program did not hold, and the next one is run"""
+    for e, holds in ((None, True), (AssertionError('x'), False), (ValueError('x'), False), (SystemExit(0), False)):
+        def some(at, e=e):
+            if e:
+                raise e
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = held(some)
+        expect(got == holds and ('FAILED' in out.getvalue()) != holds, '%r: %s, %s' % (e, got, out.getvalue()))
+
+
+@case
 def verdict_of_nothing(at):
     """conflib.py: a section short of its cases, a case twice, nothing judged and skips alone are no pass; a filtered run
     says what it was; a case that throws is a regression that names its stream."""
@@ -2025,7 +2061,7 @@ def held(c):
             return True
         except AssertionError as ex:
             print('  %-28s FAILED: %s' % (c.__name__, ex))
-        except Exception:   # noqa: BLE001 — a case that breaks is a case that did not hold
+        except (Exception, SystemExit):   # noqa: BLE001 — a case that breaks, or ends the program, is a case that did not hold
             print('  %-28s FAILED:\n%s' % (c.__name__, traceback.format_exc()))
         finally:
             for name in set(sys.modules) - modules:   # (what a case put in place of a script's functions is not the next one's)

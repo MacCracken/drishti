@@ -17,9 +17,12 @@ SECTIONS:
            garbage: the same.
   random   2,000 streams, fifty a case, drawn by the port for what the 314 do not have. drishti's lines and libvpx's are the
            port's. One case more counts what the port saw happen in all of them: no more and no less than when the figure was written.
+  large    the same of 16 streams whose frames are up to 65,536 samples wide or high, two a case; there are 32 and 64 columns of tiles in
+           some, and vectors with candidates in every part of what is behind the first 1,024 blocks of eight, across and down.
   damaged  the 16 streams of tests/vp9/seeds, each 50 times with bits turned and frames cut, lost or exchanged. The port says which
            frames are to be refused: drishti refuses those and no other, and has the port's lines of the rest. libvpx has them too up
-           to the first that is refused, and refuses that one as well, but where the port says why it does not (LAXER).
+           to the first that is refused, and refuses that one as well, but where the port says why it does not (LAXER). The code that
+           drishti refuses a frame with is the one for the port's reason (CODES).
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -29,7 +32,7 @@ a stream, no libvpx, no text of the standard). VP9_CONF_ALLOW_SKIP=1 accepts a p
 
 ENVIRONMENT:
   VP9_CONF_ONLY      a regex: run only the cases whose name matches
-  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged (default all)
+  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged,large (default all)
   VP9_CONF_JOBS      parallel cases (default: the CPU count)
   VP9_CONF_KEEP=1    keep the work directories (build/vp9-conformance/)
 """
@@ -64,14 +67,26 @@ vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp9-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16}
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 9}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
+LARGE = 2        # large streams a case, of all but the last
 THINGS = 1459    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
 # why a frame is refused that libvpx reads: it hardly looks at what is behind the bools of a decoder, nor at whether the sizes of an index
 # are those of what is before it (docs/sources.md)
 LAXER = {ref.PADDING, 'index', 'something behind a frame that is shown again'}
+# what the large streams have to have between them, as the port notes it
+FAR = {"('tiles', %d, %d)" % (c, r) for c in (5, 6) for r in (0, 1, 2)} | {"('candidate behind', %d, 0)" % k for k in range(1, 8)} | {
+    "('candidate behind', 0, %d)" % k for k in range(1, 8)}
+# the codes of src/drishti.cyr for the port's reasons, 81 for each other one. A tile that goes on behind its last bool has garbage in it,
+# and drishti says that it ends early (1) where the port names the garbage.
+CODES = {'the header ends early': (1,), 'a compressed header that ends early': (1,), 'a tile that ends early': (1,), 'bools behind the end': (1,), 'index': (1,),
+         'reserved_zero': (3,), 'something behind a frame that is shown again': (3,), '4:2:0 in profile 1 or 3, or reserved_zero': (3, 6),
+         'RGB in profile 0 or 2': (6,), 'header_size_in_bytes': (6,), 'tile_cols_log2': (6,), 'frame_marker': (75,), 'frame_sync_code': (76,),
+         'no frame to show': (78,), 'a reference that is not there': (78,), 'no reference of a size that can be scaled': (79,), 'a reference of another format': (79,),
+         ref.NO_PROBS: (80,), 'a block whose chroma has no size': (1, 82), 'a small block in a segment that is skipped': (1, 82),
+         'a block that refers to a frame whose size cannot be scaled': (1, 79), 'a vector out of its range': (1, 83)}
 
 
 def manifest():
@@ -142,7 +157,7 @@ def bools_case(v, wd):
 def random_case(v, wd):
     tables, frames, seen, sums = ref.Tables(), 0, set(), set()
     for seed in v.seeds:
-        stream, wrote, saw = ref.drawn(seed, tables)
+        stream, wrote, saw = ref.drawn(seed, tables, v.kind == 'large')
         want = [x for f in wrote for x in f]
         seen |= saw
         sums.add(hashlib.sha256(stream).hexdigest())
@@ -163,15 +178,19 @@ def random_case(v, wd):
 
 
 def variety(cases):
-    """what the random streams had between them, when all of them were judged"""
-    seen, streams = set(), set()
+    """what the random streams had between them, or the large ones, when all of them were judged"""
+    seen, streams, sec = set(), set(), cases[0].kind
     for v in cases:
         path = os.path.join(WORK, 'had-' + v.name)
         if not os.path.exists(path):
-            return 'random', 'random-all', 'REGRESSED', 'not all of them were judged'
+            return sec, sec + '-all', 'REGRESSED', 'not all of them were judged'
         with open(path) as f:
             a, b = json.load(f)
         seen, streams = seen | set(a), streams | set(b)
+    if sec == 'large':
+        lack = sorted(FAR - seen)
+        return sec, 'large-all', 'REGRESSED' if lack or len(streams) != len(cases) * LARGE else 'MATCHED', (
+            '%d different streams' % len(streams) + (', and none has %s' % ', '.join(lack) if lack else ''))
     got = '%d different streams, %d things in them' % (len(streams), len(seen))
     right = (len(streams), len(seen)) == (len(cases) * SEEDS, THINGS)
     return 'random', 'random-all', 'MATCHED' if right else 'REGRESSED', got if right else got + ', not %d and %d' % (len(cases) * SEEDS, THINGS)
@@ -188,7 +207,7 @@ def by_frame(lines):
 
 def damaged_case(v, wd):
     tables, did, laxer, whole = ref.Tables(), dict.fromkeys(('read', 'passed', 'refused'), 0), 0, 0
-    others = []
+    others, strays = [], 0
     for name in sorted(os.listdir(SEEDS_AT)):
         if name.endswith('.ivf'):
             with open(os.path.join(SEEDS_AT, name), 'rb') as f:
@@ -213,6 +232,9 @@ def damaged_case(v, wd):
             return 'mutant %d: its frames are %s and not %s' % (k, said, [w for w, _ in want])
         for w in said:
             did[w] += 1
+        for x, (w, y) in zip(mine, want):
+            if w == 'refused' and int(x[0].split()[2]) not in CODES.get(y, (81,)):
+                return 'mutant %d: it has error %s for: %s' % (k, x[0].split()[2], y)
         bad = gate8.first_difference([y for x, (w, _) in zip(mine, want) if w == 'read' for y in x], [y for w, x in want if w == 'read' for y in x])
         if bad:
             return 'mutant %d: drishti and the port, %s' % (k, bad)
@@ -220,12 +242,18 @@ def damaged_case(v, wd):
         theirs, code = traced(wd, os.path.join(wd, 'build', 'vp9-input.ivf'))
         theirs = by_frame(theirs)
         first = next((i for i, w in enumerate(said) if w != 'read'), len(said))
-        stray = next((i for i, c in enumerate(ref.chunks(stream)) if ref.stray(c)), None)
-        if stray is not None:   # (it refuses a chunk whose last byte looks like that of an index: B.4 has it be a frame)
-            continue
-        if theirs[:first] != mine[:first]:
-            return 'mutant %d: libvpx reads another frame before number %d' % (k, first)
-        if first == len(said):
+        # (it refuses a chunk whose last byte looks like that of an index and is not: B.4 has it be a frame)
+        stray = at = 0
+        for c in ref.chunks(stream):
+            if ref.stray(c):
+                stray = 1
+                break
+            at += len(ref.superframe(c) or [c])
+        if theirs[:min(first, at)] != mine[:min(first, at)]:
+            return 'mutant %d: libvpx reads another frame before number %d' % (k, min(first, at))
+        if stray and at <= first:
+            strays += 1
+        elif first == len(said):
             whole += 1
             if code or len(theirs) != first:
                 return 'mutant %d: libvpx refuses what drishti reads (exit %d, %d frames)' % (k, code, len(theirs))
@@ -236,11 +264,11 @@ def damaged_case(v, wd):
     if not did['read'] or not did['refused']:
         return 'not every kind of frame was there: %s' % did
     return True, '%d frames read, %d refused, %d passed over; of %d streams %d have nothing refused, and of %d libvpx is known to refuse less' % (
-        did['read'], did['refused'], did['passed'], HURT, whole, laxer)
+        did['read'], did['refused'], did['passed'], HURT, whole, laxer) + (', and %d end where it refuses more' % strays if strays else '')
 
 
-RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case}
-NEED = {'tables': ('text',), 'bools': ('libvpx',), 'random': ('libvpx', 'text'), 'damaged': ('libvpx', 'text')}
+RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case}
+NEED = {'tables': ('text',), 'bools': ('libvpx',), 'random': ('libvpx', 'text'), 'damaged': ('libvpx', 'text'), 'large': ('libvpx', 'text')}
 
 
 def case(v, sec):
@@ -281,15 +309,17 @@ def main():
         return 1
     draws = [gate8.Seeds('random', k, SEEDS) for k in range(CASES['random'] - 1)]
     of = {'tables': [gate8.Whole('spec')], 'bools': manifest(), 'random': draws,
-          'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')]}
+          'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
+          'large': [gate8.Seeds('large', k, LARGE) for k in range(CASES['large'] - 1)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws:
+    for v in draws + of['large']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP9_CONF_JOBS', str(os.cpu_count() or 4))))
-    if 'random' in sections and re.search(only, 'random-all'):
-        ran = [r for r in results if r[0] == 'random']
-        results.append(('random', 'random-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else variety(draws))
+    for sec in ('random', 'large'):
+        if sec in sections and re.search(only, sec + '-all'):
+            ran = [r for r in results if r[0] == sec]
+            results.append((sec, sec + '-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else variety(of[sec]))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP9_CONF_ONLY=' + only + (', ' + partial if partial else '')

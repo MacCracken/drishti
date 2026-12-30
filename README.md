@@ -102,7 +102,7 @@ and why. A frame cut short is an error, not a guess. Its speed has not been work
 **VP9, read.** All of its syntax in the four profiles, 8 to 12 bits, every chroma format: superframes, both headers, the
 probabilities with their adaptation, partitions, segments, modes, references, vectors with their candidates, coefficients.
 There is no picture yet, and nothing for a player to call: those are 0.11.2's and 0.11.3's. What is read of libvpx's 314
-streams, of 2,000 drawn by a port of the standard's text and of 800 damaged ones is held to libvpx and to that port,
+streams, of 2,016 drawn by a port of the standard's text and of 800 damaged ones is held to libvpx and to that port,
 bool by bool. A stream is held to the standard's rule that nothing but zeros stands behind entropy coded data, which
 others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42 would be.
 

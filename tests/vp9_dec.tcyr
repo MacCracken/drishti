@@ -728,7 +728,15 @@ fn test_limits() {
     vp9_dec_set_limit(D, 64);
     assert_eq(again(), DR_OK, "as many as there are");
     assert_eq(vp9_dec_set_limit(D, 0 - 1), DR_ERR_BOUNDS, "a limit below 0");
+    vp9_dec_set_limit(D, 256);
+    fields(2);
+    F_Ref = 1; F_W = 16; F_H = 16;
+    assert_eq(again(), DR_OK, "an inter frame that is larger, and not too large");
+    vp9_dec_set_limit(D, 255);
+    assert_eq(again(), DR_ERR_OVERSIZE, "and one that is");
+    vp9_dec_reset(D);
     assert_eq(vp9_dec_set_limit(D, 0), DR_OK, "0 is as at first");
+    key_then(0);
     F_W = 65536; F_H = 4097; F_ColsEnd = 1;
     frame();
     assert_eq(read(), DR_ERR_OVERSIZE, "2^28 samples and a row");
@@ -743,6 +751,59 @@ fn test_limits() {
     assert_eq(vp9_dec_read(D, 0, 10), DR_ERR_BOUNDS, "no frame");
     vp9_dec_reset(D);
     assert_eq(vp9_dec_read(D, Buf, 0 - 1), DR_ERR_BOUNDS, "a length below 0");
+    assert_eq(vp9_dec_read(0, Buf, 10), DR_ERR_BOUNDS, "no decoder");
+    assert_eq(vp9_dec_reset(0), DR_ERR_BOUNDS, "none to begin anew");
+    assert_eq(vp9_dec_set_limit(0, 64), DR_ERR_BOUNDS, "none to limit");
+    assert_eq(vp9_dec_err(0), DR_ERR_BOUNDS, "none to ask");
+    return 0;
+}
+
+# what the counts are after n more bytes of tokens than nothing, each from k on: how many are not k more than at first
+fn counts_from(k): i64 {
+    var s = load64(D + VP9D_STATE);
+    var t = load64(D + VP9D_TILE);
+    var b = load64(D + VP9D_BOOLS);
+    var f = 8 | (8 << 32);                      # the factors
+    var i = 0;
+    while (i < VP9C_SIZE) { store32(s + VP9S_COUNTS + i, k); i = i + 4; }
+    i = 0;
+    while (i < 64) { store8(Buf + i, (i * 37) ^ 90); i = i + 1; }
+    vbool_dec_start(b, Buf, 64);
+    i = 0;
+    while (i < 8) {
+        vp9_read_tokens(t, VP9_T + VP9T_SCAN, 16, 0, i % 3, &f, load64(D + VP9D_WORK));
+        i = i + 1;
+    }
+    dr_fill(load64(D + VP9D_WORK), 0, 64);
+    return 0;
+}
+fn test_counts() {
+    test_group("counts");                       # a frame of 2^28 samples can have 2^30 of a kind
+    key_then(0);
+    var c = load64(D + VP9D_STATE) + VP9S_COUNTS;
+    var had = alloc(VP9C_SIZE);
+    counts_from(0);
+    dr_copy(had, c, VP9C_SIZE);
+    var some = 0;
+    var i = 0;
+    while (i < VP9C_SIZE) { some = some + (load32(had + i) != 0); i = i + 4; }
+    assert_gt(some, 20, "tokens count");
+    var bits = 8;
+    while (bits < 32) {
+        counts_from((1 << bits) - 1);
+        var off = 0;
+        i = 0;
+        while (i < VP9C_SIZE) { off = off + (load32(c + i) != (load32(had + i) + (1 << bits) - 1)); i = i + 4; }
+        assert_eq(off, 0, "past any number of bits");
+        store32(c + 8, (1 << bits) - 1);
+        vp9_count(c, 2);
+        assert_eq(load32(c + 8), 1 << bits, "one of a value more");
+        assert_eq(vp9_counted(c, 2), 2, "is the value");
+        assert_eq(load32(c + 8), (1 << bits) + 1, "and counts");
+        some = vp9_merge_prob(90, 96, 160, 24, 112);
+        assert_eq(vp9_merge_prob(90, 3 << bits, 5 << bits, 24, 112), some, "many weigh as so many");
+        bits = bits + 1;
+    }
     return 0;
 }
 
@@ -789,6 +850,13 @@ fn test_chunks() {
     store64(Buf + 392, 0xD800000103D82121);     # D8 03 01 00 00 D8
     assert_eq(vp9_superframe(Buf, 400, &f, &e), 1, "of four");
     assert_eq(load64(&f + 8), 259, "alike");
+    var big = alloc(16910080);                  # (its last bytes alone are looked at)
+    store64(big + 16910072, 0xD0040302D0212121);
+    assert_eq(vp9_superframe(big, 16910080, &f, &e), 1, "a third byte");
+    assert_eq(load64(&f + 8), 262914, "is worth 65536");
+    store64(big + 16910072, 0xD801020304D82121);
+    assert_eq(vp9_superframe(big, 16910080, &f, &e), 1, "and a fourth");
+    assert_eq(load64(&f + 8), 16909060, "2^24");
     dr_fill(Buf, 1, 100);                       # eight frames of a byte
     store8(Buf + 99, 0xC7);
     store8(Buf + 90, 0xC7);
@@ -800,6 +868,8 @@ fn test_chunks() {
     assert_eq(e, DR_OK, "of no bytes");
     vp9_superframe(0, 5, &f, &e);
     assert_eq(e, DR_ERR_BOUNDS, "no chunk with a length");
+    assert_eq(vp9_superframe(Buf, 40, 0, &e), 0, "no room for what is in it");
+    assert_eq(e, DR_ERR_BOUNDS, "is an error");
     vp9_superframe(Buf, 0 - 5, &f, &e);
     assert_eq(e, DR_ERR_BOUNDS, "a length below 0");
     return 0;
@@ -866,6 +936,12 @@ fn oom_op(a): i64 {
     if (d == 0) { return DR_ERR_OOM; }
     var e = vp9_dec_read(d, O_Key, O_KeyLen);
     if (e == DR_OK) { e = vp9_dec_read(d, O_Inter, O_InterLen); }
+    if (e != DR_OK) {                           # it stays, until a reset, and then there is memory
+        if ((vp9_dec_err(d) != e) || (vp9_dec_read(d, O_Key, O_KeyLen) != e)) { return 97; }
+        vp9_dec_reset(d);
+        if (vp9_dec_read(d, O_Key, O_KeyLen) != DR_OK) { return 98; }
+        if (vp9_dec_read(d, O_Inter, O_InterLen) != DR_OK) { return 98; }
+    }
     return e;
 }
 fn test_oom() {
@@ -911,6 +987,7 @@ fn main() {
     vl_all();
     test_new();
     test_limits();
+    test_counts();
     test_chunks();
     test_memory();
     test_oom();

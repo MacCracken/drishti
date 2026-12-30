@@ -969,6 +969,8 @@ class Stream:
             if len(found) < 2 and v not in found:
                 found.append(v)
                 self.saw.add(('candidate', len(found), why))
+                if max(m.row, m.col) > 1023:
+                    self.saw.add(('candidate behind', m.row >> 10, m.col >> 10))
         places = [(m.row + dr, m.col + dc) for dr, dc in self.t.mv_ref[m.size]]
         for i, (r, c) in enumerate(places):
             if not self.inside(r, c):
@@ -1361,7 +1363,7 @@ def ended(b):
 class Drawn:
     """what is chosen of a stream; all else is drawn by the probabilities it is coded with"""
 
-    def __init__(self, seed, tables):
+    def __init__(self, seed, tables, large=False):
         self.r = r = random.Random(seed)
         self.s = Stream(tables)
         self.format = self.any_format()
@@ -1373,6 +1375,9 @@ class Drawn:
         self.node = 0
         self.plain = r.random() < 0.3                   # no segments, no resilience: the vectors of the frame before are used
         self.second = r.random() < 0.5                  # references on both sides, so that blocks may have two
+        if large:   # (few blocks for so many samples)
+            self.shape = r.choice(('across', 'down', 'columns'))
+            self.tokens, self.parts = r.choice(('few', 'none')), r.choice((0.8, 0.95))
 
     def any_format(self):
         r = self.r
@@ -1381,6 +1386,12 @@ class Drawn:
 
     def size(self):
         r = self.r
+        if self.shape == 'across':
+            return r.choice((65536, r.randint(40000, 65535))), r.randint(1, 70)
+        if self.shape == 'down':
+            return r.randint(1, 70), r.choice((65536, r.randint(20000, 65535)))
+        if self.shape == 'columns':
+            return r.randint(8192, 24000), r.randint(1, 100)
         if self.shape == 'tiny':
             return r.randint(1, 20), r.randint(1, 20)
         if self.shape == 'wide':
@@ -1430,6 +1441,8 @@ class Drawn:
             w, h = size
             v['refresh'] = [r.choice((0, 1, 1, 2, 4, 3, 1 << r.randrange(8), r.getrandbits(8)))]
         v['width'], v['height'] = [w - 1], [h - 1]
+        if self.shape == 'columns':
+            v['tile_cols'] = [1] * r.choice((5, 6))
         if self.plain:
             v['segments'] = [0]
         elif r.random() < 0.6:
@@ -1529,11 +1542,11 @@ class Drawn:
         return out + made[-1].data, s.told()
 
 
-def drawn(seed, tables):
-    """(an IVF file, by frame the lines of vpx_ref.py's trace, what was seen in it)"""
-    d = Drawn(seed, tables)
+def drawn(seed, tables, large=False):
+    """(an IVF file, by frame the lines of vpx_ref.py's trace, what was seen in it); large: of up to 65,536 samples a side"""
+    d = Drawn(seed, tables, large)
     chunk, chunks_, lines = [], [], []
-    n = d.r.randint(2, 8)
+    n = d.r.randint(2, 4 if large else 8)
     for i in range(n):
         f, said = d.frame(i == 0)
         said[0] = '%s %d %s' % (said[0][0], i, said[0][2:])
@@ -1545,7 +1558,7 @@ def drawn(seed, tables):
             chunk = []
     if chunk:
         chunks_.append(packed(chunk, d.r))
-    size = tuple(int(x) for x in lines[0][0].split()[5:7])
+    size = tuple(min(int(x), 65535) for x in lines[0][0].split()[5:7])   # (an IVF file has 16 bits for it)
     return vp8.ivf(chunks_, *size).replace(b'VP80', b'VP90', 1), lines, {tuple(int(v) if isinstance(v, bool) else v for v in x) for x in d.s.saw}
 
 

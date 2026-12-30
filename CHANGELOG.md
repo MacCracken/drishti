@@ -13,10 +13,10 @@ others 0.11.3's. AV1, H.264, H.265 and VP8 are as they were.
 - **The reading of VP9**, seven new modules, `src/vp9_*.cyr`: the frames of a chunk (`vp9_superframe`, Annex B), both headers,
   the probabilities with their adaptation (8.4), tiles, partitions, segments, modes, references of another size, vectors with
   their candidates, coefficients with their factors. What reads a frame (`vp9_dec_*`) is not for callers yet.
-- **`make conformance-vp9`**, VP9's own gate: 372 cases in under two minutes. libvpx, built with a trace, says of each frame
+- **`make conformance-vp9`**, VP9's own gate: 381 cases in about two minutes. libvpx, built with a trace, says of each frame
   every field, bool, coefficient, block, segment map and saved probability; drishti's lines are held to its. Beside the 314
-  streams there are 2,000 that a port of the standard's text draws for what those do not have, and 800 damaged ones, of which
-  the port says what is to be refused.
+  streams there are 2,000 that a port of the standard's text draws for what those do not have, 16 of frames up to 65,536
+  samples a side, and 800 damaged ones, of which the port says what is to be refused, and why.
 - Suites of its own (`tests/vp9.tcyr`, `tests/vp9_dec.tcyr`) and a fuzzer from real seeds (`tests/vp9_corpus.fcyr`;
   `FUZZ_HARNESS=vp9 scripts/fuzz-campaign.sh`).
 - `docs/sources.md` says where the standard's text is wrong or silent, and where libvpx and ffmpeg are laxer than it. One of
@@ -28,8 +28,11 @@ others 0.11.3's. AV1, H.264, H.265 and VP8 are as they were.
 
 - `vp9_parse_uncompressed_header` reads sizes of up to 65,536 samples a side, as the header has them; it refused more than
   16,384 (`DR_ERR_OVERSIZE`), which is for a decoder to say.
+- `vp8_parse_frame_hdr` and `vp9_parse_uncompressed_header` answer `DR_ERR_BOUNDS` where there is no buffer; they read at
+  address 0.
 - The self-checks of the gates (`scripts/tools-test.py`) load the scripts anew for each case, so that none runs with what another
-  put in place of their functions.
+  put in place of their functions; and a case that ends the program counts as failed, where it ended the run with exit 0. The
+  drivers of VP8's and VP9's gates look whether their memory is full of garbage before they say so.
 
 ## [0.11.0] - 2026-12-29
 

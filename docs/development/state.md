@@ -14,7 +14,8 @@ picture yet.
 - **How it is judged.** A port of the standard's text (`scripts/refs/vp9_ref.py`), written before the Cyrius and held to
   libvpx on 313 of the streams (the last is too long for it), draws 2,000 others for what the 314 do not have: 1,459 things
   between them, every format of the four profiles, up to 16 columns of tiles, references of another size, contexts begun anew
-  and left. drishti, libvpx and the port agree on every line of all of them, and drishti and libvpx on 1,149 streams of vpxenc's
+  and left; and 16 more with frames of up to 65,536 samples a side and 64 columns. drishti, libvpx and the port agree on every
+  line of all of them, and drishti and libvpx on 1,149 streams of vpxenc's
   with settings drawn at random.
 - **A decision.** Behind the last bool of a decoder the standard has nothing but zeros. libvpx and ffmpeg do not ask for it;
   drishti does. Every stream of libvpx's suite keeps to it, and of 6,400 single bits turned 90% are refused with it and 42%
@@ -22,7 +23,13 @@ picture yet.
 - **What planted faults found.** Of 5,373 small ones 392 were seen by no suite. Those that could matter have tests now: wrong
   headers at the decoder itself, tile columns where they change, references that differ in one thing of their format, vectors at
   the ends of their range, every context of the references for every pair of neighbours. The rest change nothing.
-@@REVIEW
+- **What two fresh reviews found.** No stream read wrongly, in some 6,000 more of three generators and 87 encodes of features
+  not tried before, held to libvpx; and nothing out of place in 1.6 x 10^10 checked loads and stores. What they did find: an
+  intra-only frame by a context that no frame saved stopped the decoder again behind a reset, where it is to be passed over;
+  three places where the standard and decoders differ were not on the page; and eight planted faults that nothing saw. One
+  changes nothing; the others were in frames wider or higher than any stream has, counts past 16 bits, the limit for frames
+  that are not key frames, and memory that runs out: the gate has a section `large` for the first, the suites the rest. The
+  gate asks for the code of each refusal too now.
 - **Speed.** Neither measured nor worked on: that is 0.11.4's.
 - **Gates at the cut:** @@GATES
 
