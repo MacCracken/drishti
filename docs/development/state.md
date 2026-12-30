@@ -2776,9 +2776,79 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-> ### Picking this up cold — the next task, concretely
->
-> **Where we are (0.8.12, cut 2026-12-13): the AV1 arc is CLOSED, and its P(-1) pass is done.** drishti decodes AV1
+### Picking up at 0.11.4 (handoff of 2026-12-30)
+
+**Where we are.** 0.11.3 is cut (77ed5c0), pushed and tagged by the user; CI was green. AV1, H.264 and H.265 are closed; VP8 decodes
+since 0.11.0 and VP9 since 0.11.3. Nothing is half done, and `main` has everything. **The next release is 0.11.4, and it begins
+when the user says so.** The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
+
+**What the user has decided for this arc (2026-12-29), and it stands:**
+- Decode all of both formats; encode VP8, and VP9's profile 0. Both decoders come before both encoders. The count of releases is
+  eleven, the last the P(-1) pass; each is started on the user's word.
+- Each finished bite is committed locally. **No push and no tag**: those are the user's (`CLAUDE.md`). Never `gh`; `curl` where needed.
+- libvpx may be built in the gitignored `ref/`; nothing of it enters the repository. No SIMD and no threads before v1.0.
+- **The bar for decoding speed: at most 1.5 times the CPU time of libvpx without its SIMD**, one thread, for both decoders. How good
+  the encoders must be is set with the user at 0.11.8.
+- Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
+
+**0.11.4: both decoders are hardened and fast enough to use.** Harden first and speed up after, as H.265 did (0.10.5, 0.10.6), so that
+what is made fast is already held. Each point below is open today:
+1. **Memory, with a proof** (ADR 0002). VP9's pool takes up to 32.65 times the largest picture where sizes grow: a frame that has to
+   grow leaves its old planes behind, and ten are held (`grow9.cyr`, below). `vp9_decoder_new` never tells the pool the largest it will be
+   asked for (`dr_frame_pool_set_most`), and `vp9_decoder_set_frame_size_limit` counts width times height where a picture is made in
+   whole superblocks: 65,536 x 1 takes 64 times what the limit let through. VP8's bound is proved (less than 60 bytes a sample).
+2. **Streams nobody judges yet.** The 33 invalid ones of libvpx's suite (`build/vpx-vectors/invalid-*`): all end in an error in both
+   decoders today and none crashes, but no gate holds that. Then joined streams, and vpxenc's streams of every setting as a section of
+   both gates (0.10.4's `x265` section is the model). VP8 and VP9 have corpus fuzzers, `damaged` sections and a sweep of failing
+   allocations over small streams already.
+3. **Where VP9 goes on behind an error**: drishti at a key frame, or at an intra-only one that begins its contexts anew; libvpx at any
+   intra-only one, by contexts that may be out of date. Decide it and say it in `docs/api.md`.
+4. **Speed.** By cycles, of the streams below (2026-12-30, before any work; `speed.sh`):
+
+   | VP8 | times libvpx without SIMD | VP9 | times libvpx without SIMD |
+   |---|---|---|---|
+   | comprehensive-001, -008, -014 | 3.59, 3.32, 2.97 | quantizer-00, -20, -50 | 3.09, 2.56, 2.29 |
+   | inter-1418, segmentation-1401 | 2.95, 3.10 | aq2 (100 pictures) | 1.81 |
+   | sharpness-1428, -1438 | 3.32, 3.14 | resize, 4:4:4, 10 bits | 2.04, 2.09, 2.52 |
+
+   VP9's key frames alone take 3.3 to 3.8 times. **The loop filters come first**: of VP8's sharpness-1428 `vp8_loop_normal` and the two
+   small functions it calls for every sample are 53%, `vp8_six` 16%; of VP9's aq2 `vp9_loop_picture` is 36%, `vp9_mc_across` 21%,
+   `vp9_mc_down` 13%. Both filters go a sample at a time; H.265's (`src/h265_deblock.cyr`) and `vp9_inter.cyr` show how four go in a
+   word. In such code a lane whose result is thrown away still carries into the next. A kernel is held by the old one against the
+   new over random and extreme blocks, and by the port's leaves (`tests/vp9_recon.tcyr`).
+5. **`make bench-vpx`**, which holds the bar (`scripts/h265-bench.py` with `programs/bench-h265.cyr` is the model), and VP8's and VP9's
+   parts of `docs/benchmarks.md`.
+
+**Left to the user, and open:** behind the last bool of VP9's compressed header and of every tile drishti takes nothing but zeros
+(9.2.3), stricter than libvpx and ffmpeg (0.11.1; two places, `vbool_dec_rest_is_zero`; `docs/sources.md` has the figures and the risk);
+and VP8 cuts a segment's quantizer index before the deltas are added, as libvpx does and the RFC's own decoder does not (0.11.0).
+
+**What there is to work with.** `docs/guides/verification.md` is how a change is held; `docs/guides/releasing.md` how a release is cut,
+step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` (made by `scripts/refs/vpx_ref.py build`),
+`build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each tool
+is**: against libvpx in a minute, a planted fault, a profile, the speed table, the cut. The reviewers' instrumented decoders are in
+`build/review-0110` to `-0113` (`w/HOW.txt`; `grow9.cyr` in `review-0113/w/inst`). A new worktree needs `ref`, `build/vpx-vectors`,
+`build/vpx-spec` and `build/vpx-tools` linked from the main checkout. The worktree `agent-ad9756151b77e4e28` is where 0.11.0 to
+0.11.3 were made; nothing in it is needed any more.
+
+**What went wrong before, so that it need not again.**
+- Values of more than 8 + BitDepth bits in a VP9 transform have no defined picture (8.6.2): drishti, libvpx and its SIMD each make
+  another. Before calling a difference a fault, ask the port: it says `p -`.
+- ffmpeg is no judge of VP9's intra-only frames with a `frame_context_idx` other than 0, nor of several things in VP8
+  (`docs/sources.md`). vpxenc asks questions on its standard input (`yes |`), and with `--resize-allowed=1` and two passes it now and
+  then writes a stream that libvpx itself cannot decode.
+- vpxdec goes by an IVF file's fourcc and gives up at once on a wrong one: a speed measured so means nothing.
+- A suite in memory full of garbage hides faults of a filter with thresholds, for nothing there is flat: run it in used memory too.
+- A buffer's size needs a case that uses all of it. A sum over 16-bit pieces must include the top ones, or `>>` for `>>>` passes.
+- `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
+
+**After 0.11.4** come the encoders. For them there are: the bool encoder (`vbool_enc_*`; what it writes at the end is VP8's, and
+VP9's padding, 9.2.3, which keeps a frame's last byte from looking like an index, is still to do), the rate controller that AV1 and
+H.264 share (`src/rc.cyr`, ADR 0004), and H.264's encoder as the nearest model (`src/h264_enc.cyr`, `h264_me.cyr`, `h264_ftx.cyr`).
+
+### What the closed arcs left that still holds
+
+> **Where AV1 stands (0.8.12, cut 2026-12-13): the AV1 arc is CLOSED, and its P(-1) pass is done.** drishti decodes AV1
 > conformance-clean against libaom (every frame of the 242 published vectors, every profile, depth, format and tool)
 > and encodes it round-trip clean: every picture and clip it codes decodes in `aomdec`, dav1d and drishti to exactly
 > its reconstruction, at every size and in every format. 0.8.12 audited, hardened, refactored and optimized the
@@ -2788,13 +2858,7 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 > slow next to dav1d and aomenc (`docs/benchmarks.md`): one thread, no SIMD. What is NOT done or measured is listed
 > under HONEST STATUS in `docs/development/roadmap.md`; read it before any claim of "complete".
 >
-> **NOW: 0.11.4, both decoders hardened and fast enough to use** (roadmap § 0.11.x, agreed with the user 2026-12-29: eleven
-> releases, both decoders before both encoders). VP8 decodes since 0.11.0 and VP9 since 0.11.3. The bar for speed is the user's:
-> at most 1.5 times libvpx's CPU time without its SIMD (`ref/libvpx-c`), where VP9 stands at 1.9 to 2.6 times on seven streams, by
-> cycles, and key frames alone at 3.3 to 3.8; VP8 has not been measured. The bound of VP9's memory is open where sizes change
-> (ADR 0002, 0.11.2). The streams of both, their standards and a probe of what they use are in the gitignored
-> `build/vpx-vectors/`, `build/vpx-spec/` and `build/vpx-plan/`; libvpx is built and traced by `scripts/refs/vpx_ref.py`, whose
-> trace has every picture, hidden ones too. H.265 closed at 0.10.7 with its P(-1)
+> **Where H.265 stands.** H.265 closed at 0.10.7 with its P(-1)
 > pass; what the auditors and reviewers made, each finding with its probe and its verdict, is in the gitignored
 > `build/p1-0107/` (`audit/md`, `audit/work/<ID>`, `review/verdicts.md`, `review/work`). From 0.10.7: what the decoder does
 > where a stream is not whole is one set of rules, and to change one means to change its row
@@ -3444,21 +3508,12 @@ in 0.7.26.)
 Full per-codec arc plan + the audit/freeze arcs in
 [`roadmap.md`](roadmap.md). Nothing else in flight.
 
-## Working rhythm (handoff)
+## Working rhythm
 
-Each bite = **one coherent subsystem per patch release**: spec-derive
-(cite sections inline, cross-check ≥2 impls) → implement in a
-family-prefixed flat module (wire into `src/main.cyr` **and**
-`cyrius.cyml [lib].modules` in dependency order) → hand-tested
-known-answers (round-trip via the symbol encoder for entropy-coded
-paths) → adversarial multi-agent spec-review → update docs (CHANGELOG,
-this file, roadmap, sources, README) → bump `VERSION` +
-`drishti_version()` + `tests/drishti.tcyr` → regenerate `dist/` → run the
-full gate. **The user handles all git (commit + push) and cuts each
-release** — leave the tree all-green. Large tables (Q/scan/CDF): extract
-from the spec markdown, generate the Cyrius fill code, verify with a
-weighted checksum + a structural sweep + the adversarial per-value diff
-(never hand-transcribe thousands of values). Reference material for the
-block-decode arc lives in the scratchpad spec files
-(`10.additional.tables.md` etc., re-fetch from the AV1-spec repo if the
-scratchpad was cleaned).
+A release is a batch of bites with one stated outcome ([roadmap](roadmap.md), § *How releases are cut*). Each bite is one coherent
+piece: derived from the standard (the section cited beside the code, two implementations read beside it) → written in a flat module
+with its family's prefix, wired into `src/main.cyr` **and** `cyrius.cyml [lib].modules` in dependency order → given known answers by a
+port of the standard's text in `scripts/refs/`, never by the Cyrius → broken on purpose, a fault at a time, until the suites see
+what matters → committed locally where the user has allowed it. A fresh review comes before the cut, and the cut goes by
+[`docs/guides/releasing.md`](../guides/releasing.md). **The user pushes, tags, and starts each release.** Large tables are generated
+out of the standard's text and held to it by the gate, never typed.

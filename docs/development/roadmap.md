@@ -31,6 +31,7 @@ item. These rules exist so no arc does that again.
    continues on the next bite of the same release. A bite is not a release.
 5. **No new labels.** Findings are named for what BREAKS ("inter-frame symbol desync"), not with
    codes. The retired codes are decoded in the legend under § 0.8.x.
+6. **The steps of a cut**, in their order, are in [`docs/guides/releasing.md`](../guides/releasing.md) (0.11.3).
 
 ## The path to 1.0 — minor arc per codec
 
