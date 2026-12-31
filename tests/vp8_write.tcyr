@@ -1,0 +1,386 @@
+# tests/vp8_write.tcyr — VP8 written (src/vp8_write.cyr, 0.11.5), by what is read back.
+#
+# The streams of tests/vp8/drawn.cyr, which a port of RFC 6386 drew and which have every syntax element in them, are
+# read to what their frames say and written again: the decoder then makes the pictures that libvpx makes of the first
+# ones, and to write a second time what was written changes no byte. What the bools cost is held to their number of
+# bits, the table to one made elsewhere; what is counted to what the cost does when a probability changes. And memory
+# that ends. Partitions too long for their sizes are tests/vp8_write_long.tcyr's.
+include "src/main.cyr"
+include "tests/vp8/again.cyr"
+include "tests/vp8/drawn.cyr"
+
+var D = 0;
+var S_Buf = 0;    # the stream's bytes
+var S_Len = 0;
+var S_Hex = 0;    # a digit's value by its character
+var Arena = 0;
+var Counts = 0;   # VP8W_COUNT's
+var Streams = 0;
+var Frames = 0;
+var Bad = 0;      # frames not the same when written twice
+var Lost = 0;     # macroblocks whose modes vp8_same_modes says otherwise
+var Alike = 0;    # and how many there were
+var Cost = 0;     # of all first partitions, 1/256 of a bit, as they are weighed,
+var Spent = 0;    # and as they were written, without what a flush adds
+var Costs = 0;    # the same of token partitions
+var Spents = 0;
+var Wrong = 0;    # probabilities whose count is not what the cost says
+var Asked = 0;    # and how many there were with a count
+
+fn vd_part(hex: cstring): i64 {
+    var n = strlen(hex) >> 1;
+    var i = 0;
+    while (i < n) {
+        store8(S_Buf + S_Len + i, (load8(S_Hex + load8(hex + (i * 2))) << 4) | load8(S_Hex + load8(hex + (i * 2) + 1)));
+        i = i + 1;
+    }
+    S_Len = S_Len + n;
+    return 0;
+}
+fn vd_cut(i, spare): i64 { return 0; }
+fn fold(x, v): i64 { return (x * 1000003) ^ v; }
+fn apart(a, b): i64 {
+    if (a < b) { return b - a; }
+    return a - b;
+}
+
+# what the frame costs, 1/256 of a bit, but for its header: its modes (1), its tokens (2) or both (3)
+fn weigh(f, what): i64 {
+    var w[32];   # bytes: VP8W_SIZE
+    dr_fill(&w, 0, 32);
+    store64(&w + VP8W_PROBS, load64(f + VP8F_STATE) + VP8S_PROBS);
+    var above = dr_alloc(load64(f + VP8F_COLS) * 16);
+    dr_fill(above, 0, load64(f + VP8F_COLS) * 16);
+    if ((what & 1) != 0) { vp8_write_modes(&w, f); }
+    var y = 0;
+    while ((y < load64(f + VP8F_ROWS)) && (what > 1)) { vp8_write_row(&w, f, y, above); y = y + 1; }
+    return load64(&w + VP8W_COST);
+}
+# ...and the header alone
+fn weigh_header(f): i64 {
+    var w[32];
+    dr_fill(&w, 0, 32);
+    vp8_write_header(&w, load64(f + VP8F_STATE), load64(f + VP8F_OLD));
+    return load64(&w + VP8W_COST);
+}
+# With each probability changed in turn the frame costs as much more as its counts say
+fn counted(f): i64 {
+    dr_fill(Counts, 0, VP8P_SIZE * 8);
+    if (vp8_count_frame(f, Counts) != DR_OK) { Wrong = Wrong + 1; }
+    var all = weigh(f, 3);
+    var p = load64(f + VP8F_STATE) + VP8S_PROBS;
+    var i = 0;
+    while (i < VP8P_SIZE) {
+        var was = load8(p + i);
+        var n0 = load32(Counts + (i * 8));
+        var n1 = load32(Counts + (i * 8) + 4);
+        Asked = Asked + ((n0 + n1) != 0);
+        var to = 0;
+        while (to < 2) {   # (two others, for two numbers)
+            var new = 1 + (to * 199);
+            store8(p + i, new);
+            var more = n0 * (load16(VP8_COST + (new * 2)) - load16(VP8_COST + (was * 2)));
+            more = more + (n1 * (load16(VP8_COST + ((256 - new) * 2)) - load16(VP8_COST + ((256 - was) * 2))));
+            if (weigh(f, 3) != (all + more)) { Wrong = Wrong + 1; }
+            to = to + 1;
+        }
+        store8(p + i, was);
+        i = i + 1;
+    }
+    return 0;
+}
+# the modes a macroblock of a key frame without B_PRED counts as (11.3) are those the decoder has given it
+fn alike(f): i64 {
+    if (load64(load64(f + VP8F_STATE) + VP8S_KEY) == 0) { return 0; }
+    var m = alloc(VP8MB_SIZE);
+    var y = 0;
+    while (y < load64(f + VP8F_ROWS)) {
+        var x = 0;
+        while (x < load64(f + VP8F_COLS)) {
+            var q = vp8_whole_mb(f, x, y);
+            if (load8(q + VP8MB_YMODE) != VP8_B_PRED) {
+                dr_fill(m, 0xA5, VP8MB_SIZE);
+                vp8_same_modes(m, load8(q + VP8MB_YMODE));
+                Lost = Lost + (memeq(m + VP8MB_BMODES, q + VP8MB_BMODES, 16) == 0);
+                Alike = Alike | (1 << load8(q + VP8MB_YMODE));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+# x over the samples of a picture as it is shown
+fn picture(x, f): i64 {
+    var c = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var i = 0;
+            while (i < dr_frame_plane_width(f, c)) { x = fold(x, dr_frame_get(f, c, i, y)); i = i + 1; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return x;
+}
+# a frame again, out of R_Whole's state as it was before: its bytes behind `out`, *out_len of them
+fn vd_stream(seed, frames, bools, bytes, y): i64 {
+    var err = 0;
+    var r = dr_ivf_reader_init(S_Buf, S_Len, &err);
+    var sum = 7;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    var got = 0;
+    var two = 0;
+    var n = 0;
+    vp8_decoder_reset(D);
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        dr_arena_reset(Arena);
+        var scope = dr_alloc_scope(Arena);
+        var out = r_frame(R_Dec, R_Whole, p, size, &got, &err);
+        if (out == 0) { assert_eq(err, DR_OK, "a frame is written"); return 0; }
+        var again = vp8_write_frame(R_Whole, &two, &err);
+        if ((two != got) || (memeq(again, out, got) == 0)) { Bad = Bad + 1; }
+        alike(R_Whole);
+        # (where at least three bytes were shifted out a flush adds 16 bits, less those that do not make a byte: 12 and
+        # a half)
+        var first = (load8(out) | (load8(out + 1) << 8) | (load8(out + 2) << 16)) >> 5;
+        Cost = Cost + weigh(R_Whole, 1) + weigh_header(R_Whole);
+        Spent = Spent + (2048 * first) - 3200;
+        var second = got - first - 3 - (7 * load64(load64(R_Whole + VP8F_STATE) + VP8S_KEY));
+        if ((load64(load64(R_Whole + VP8F_STATE) + VP8S_PARTS) == 1) && (second > 8)) {
+            Costs = Costs + weigh(R_Whole, 2);
+            Spents = Spents + (2048 * second) - 3200;
+        }
+        if ((Streams < 3) && (n < 2)) { counted(R_Whole); }
+        dr_alloc_scope(scope);
+        var f = vp8_decoder_decode(D, out, got, &err);
+        if (err != DR_OK) { assert_eq(err, DR_OK, "it decodes"); return 0; }
+        if (f != 0) { sum = picture(sum, f); }
+        n = n + 1;
+    }
+    Frames = Frames + n;
+    if ((n != frames) || (sum != y)) { assert_eq(0 - seed, seed, "its frames, and their pictures"); }
+    assert_eq(sum, y, "the pictures of a seed");
+    S_Len = 0;
+    Streams = Streams + 1;
+    return 0;
+}
+
+# ---- the header by itself: states drawn at random, each by what the one before it leaves the reader with
+
+var Draw_x = 88172645463325252;
+fn draw(n): i64 {
+    Draw_x = Draw_x ^ (Draw_x << 13);
+    Draw_x = Draw_x ^ (Draw_x >> 7);
+    Draw_x = Draw_x ^ (Draw_x << 17);
+    return (Draw_x >> 20) % n;
+}
+fn some(p, n, most, often): i64 {   # n numbers of 64 bits at p, each another one (of a sign, up to most) now and then
+    while (n > 0) {
+        if (draw(often) == 0) { store64(p, draw((2 * most) + 1) - most); }
+        p = p + 8;
+        n = n - 1;
+    }
+    return 0;
+}
+fn chances(p, n, often, vectors): i64 {   # ...and n probabilities; those of vectors are 1 or even
+    while (n > 0) {
+        if (draw(often) == 0) {
+            var x = draw(256);
+            if (vectors != 0) { x = x & 254; if (x == 0) { x = 1; } }
+            store8(p, x);
+        }
+        p = p + 1;
+        n = n - 1;
+    }
+    return 0;
+}
+fn another(s): i64 {
+    var often = 1 << draw(6);
+    store64(s + VP8S_KEY, draw(8) == 0);
+    if (load64(s + VP8S_KEY) != 0) {
+        vp8_state_key(s);
+        store64(s + VP8S_COLOR, draw(2));
+        store64(s + VP8S_CLAMP, draw(2));
+    }
+    store64(s + VP8S_SEG, draw(2));
+    store64(s + VP8S_SEG_MAP, draw(2) * load64(s + VP8S_SEG));
+    if (load64(s + VP8S_SEG) != 0) {
+        if (draw(often) == 0) { store64(s + VP8S_SEG_ABS, draw(2)); }
+        some(s + VP8S_SEG_Q, 4, 127, often);
+        some(s + VP8S_SEG_LF, 4, 63, often);
+    }
+    var i = 0;
+    while ((i < 3) && (load64(s + VP8S_SEG_MAP) != 0)) {
+        store64(s + VP8S_SEG_PROB + (i * 8), draw(2) * 255);
+        if (draw(2) == 0) { store64(s + VP8S_SEG_PROB + (i * 8), draw(256)); }
+        i = i + 1;
+    }
+    store64(s + VP8S_SIMPLE, draw(2));
+    store64(s + VP8S_LEVEL, draw(64));
+    store64(s + VP8S_SHARP, draw(8));
+    store64(s + VP8S_ADJUST, draw(2));
+    if (load64(s + VP8S_ADJUST) != 0) { some(s + VP8S_LF_REF, 8, 63, often); }
+    store64(s + VP8S_PARTS, 1 << draw(4));
+    store64(s + VP8S_Q, draw(128));
+    i = 0;
+    while (i < 5) { store64(s + VP8S_Q_DELTA + (i * 8), draw(2) * (draw(31) - 15)); i = i + 1; }
+    if (load64(s + VP8S_KEY) == 0) {
+        store64(s + VP8S_NEW_GF, draw(2));
+        store64(s + VP8S_NEW_ARF, draw(2));
+        store64(s + VP8S_COPY_GF, draw(4) * (1 - load64(s + VP8S_NEW_GF)));
+        store64(s + VP8S_COPY_ARF, draw(4) * (1 - load64(s + VP8S_NEW_ARF)));
+        store64(s + VP8S_SIGN + 16, draw(2));
+        store64(s + VP8S_SIGN + 24, draw(2));
+        store64(s + VP8S_P_INTRA, draw(256));
+        store64(s + VP8S_P_LAST, draw(256));
+        store64(s + VP8S_P_GF, draw(256));
+        chances(s + VP8S_PROBS + VP8P_YMODE, 7, often, 0);
+        chances(s + VP8S_PROBS + VP8P_MV, 38, often, 1);
+    }
+    store64(s + VP8S_KEEP, draw(2));
+    store64(s + VP8S_NEW_LAST, 1);
+    if (load64(s + VP8S_KEY) == 0) { store64(s + VP8S_NEW_LAST, draw(2)); }
+    chances(s + VP8S_PROBS + VP8P_COEF, 1056, often * 4, 0);
+    store64(s + VP8S_SKIP, draw(2));
+    if (load64(s + VP8S_SKIP) != 0) { store64(s + VP8S_P_SKIP, draw(256)); }
+    return 0;
+}
+# what a header of an inter frame costs when it says nothing new: a flag for each thing that could be
+fn least(s): i64 {
+    var even = 1 + 1 + 6 + 3 + 1 + 2 + 7 + 5 + 2 + 2 + 1 + 1 + 1 + 24 + 2;
+    var i = 0;
+    while (i < 5) { even = even + ((load64(s + VP8S_Q_DELTA + (i * 8)) != 0) * 5); i = i + 1; }
+    even = even + (2 * (load64(s + VP8S_NEW_GF) == 0)) + (2 * (load64(s + VP8S_NEW_ARF) == 0));
+    even = even + (2 * load64(s + VP8S_SEG)) + load64(s + VP8S_ADJUST) + (8 * load64(s + VP8S_SKIP));
+    var cost = even * 256;
+    i = 0;
+    while (i < 1056) { cost = cost + load16(VP8_COST + (load8(VP8_T + VP8T_COEF_UPDATE + i) * 2)); i = i + 1; }
+    i = 0;
+    while (i < 38) { cost = cost + load16(VP8_COST + (load8(VP8_T + VP8T_MV_UPDATE + i) * 2)); i = i + 1; }
+    return cost;
+}
+fn headers() {
+    test_group("frame headers");
+    var s = alloc(VP8S_SIZE);
+    var old = alloc(VP8S_SIZE);
+    var there = alloc(VP8S_SIZE);
+    var f = alloc(VP8F_SIZE);
+    store64(f + VP8F_STATE, s);
+    store64(f + VP8F_OLD, old);
+    var w[32];
+    dr_fill(&w, 0, 32);
+    dr_fill(s, 0, VP8S_SIZE);
+    vp8_state_key(s);
+    var wrong = 0;
+    var dear = 0;
+    var keys = 0;
+    var i = 0;
+    while (i < 3000) {
+        dr_copy(old, s, VP8S_SIZE);
+        another(s);
+        keys = keys + load64(s + VP8S_KEY);
+        if (load64(s + VP8S_KEY) != 0) { vp8_state_key(old); }
+        dr_copy(there, old, VP8S_SIZE);
+        store64(there + VP8S_KEY, load64(s + VP8S_KEY));
+        var e = vbool_enc_init(1024);
+        store64(&w + VP8W_ENC, e);
+        vp8_write_header(&w, s, old);
+        var b = vbool_dec_init(vbool_enc_buf(e), vbool_enc_flush(e));
+        if (vp8_read_header(there, b) != DR_OK) { wrong = wrong + 1; }
+        if (load64(s + VP8S_KEY) != 0) { store64(there + VP8S_COPY_GF, 0); }
+        if (memeq(there, s, VP8S_SAVED) == 0) { wrong = wrong + 1; }
+        # the same once more, by a reader that knows it all
+        if (load64(s + VP8S_KEY) == 0) {
+            dr_copy(old, s, VP8S_SIZE);
+            store64(s + VP8S_SEG_MAP, 0);
+            if (weigh_header(f) != least(s)) { dear = dear + 1; }
+            store64(s + VP8S_SEG_MAP, load64(old + VP8S_SEG_MAP));
+        }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "3,000 of them are read as they were");
+    assert_gt(keys, 300, "(some of key frames)");
+    assert_eq(dear, 0, "and what is not new is not sent");
+    return 0;
+}
+
+fn costs() {
+    test_group("what a bool costs");
+    var h = 0xCBF29CE484222325;
+    var n = 0;
+    while (n <= 256) { h = (h ^ load16(VP8_COST + (n * 2))) * 0x100000001B3; n = n + 1; }
+    # round( 256 * log2( 256 / n ) ), 2048 for 0: an FNV-1a sum of them by python's math.log2
+    assert_eq(h, 0x5835E809DC32E410, "each of the 257");
+    var w[32];
+    dr_fill(&w, 0, 32);
+    vp8_put(&w, "\x01", 0);
+    assert_eq(load64(&w + VP8W_COST), 2048, "a 0 by a probability of 1 / 256: eight bits");
+    vp8_put(&w, "\x01", 1);
+    assert_eq(load64(&w + VP8W_COST), 2049, "a 1 by it: next to nothing");
+    vp8_put_bits(&w, 5, 3);
+    assert_eq(load64(&w + VP8W_COST), 2049 + 768, "three at even odds: three bits");
+    return 0;
+}
+
+fn oom_op(a): i64 {
+    var err = 0;
+    var len = 0;
+    var r = dr_ivf_reader_init(S_Buf, S_Len, &err);
+    if (r == 0) { return err; }
+    var p = 0;
+    var pts = 0;
+    dr_ivf_next_frame(r, &p, &len, &pts);
+    if (r_begin() != DR_OK) { return DR_ERR_OOM; }
+    R_Room = 0;
+    r_frame(R_Dec, R_Whole, p, len, &len, &err);
+    if (err != DR_OK) { return err; }
+    var counts = dr_alloc(VP8P_SIZE * 8);
+    if (counts == 0) { return DR_ERR_OOM; }
+    return vp8_count_frame(R_Whole, counts);
+}
+fn oom() {
+    test_group("out of memory");
+    var n = 0;
+    # (two token partitions, a key frame: the first of drawn.cyr's)
+    vd_part("444b494600002000565038300b0009001e0000000100000005000000000000002600000000000000000000001603009d012a0bc0");
+    vd_part("09c0b7c2f7ce1f9cc3d666c6d29021c3091149101300ecf8cc00000000005300000001000000000000001705000acbefa268ff5f");
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "a frame written: every failure is DR_ERR_OOM");
+    assert_gt(n, 10, "...over every allocation it makes");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    S_Buf = alloc(4096);
+    S_Hex = alloc(256);
+    Counts = alloc(VP8P_SIZE * 8);
+    var i = 0;
+    while (i < 16) { store8(S_Hex + load8("0123456789abcdef" + i), i); i = i + 1; }
+    dr_alloc_set_poison(1);
+    D = vp8_decoder_new();
+    Arena = dr_arena_new(1 << 16);
+    assert_eq(r_begin(), DR_OK, "it begins");
+    costs();
+    headers();
+    test_group("streams drawn by the port, written again");
+    var n = vd_streams();
+    assert_eq(Streams, n, "as many as there are");
+    assert_eq(Bad, 0, "to write a frame twice gives the same bytes");
+    assert_eq(Lost, 0, "what a macroblock's blocks count as is what the decoder has");
+    assert_eq(Alike, 15, "(of each mode)");
+    assert_gt(Cost, 30000000, "headers and modes of 14 KB");
+    assert_gt(Cost, apart(Cost, Spent) * 100, "cost what they take, within a hundredth");
+    assert_gt(Costs, 6000000, "and tokens of 3 KB");
+    assert_gt(Costs, apart(Costs, Spents) * 100, "...too");
+    assert_gt(Asked, 300, "of the probabilities so many are used");
+    assert_eq(Wrong, 0, "each probability is counted as often as it is used");
+    oom();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -1,0 +1,176 @@
+# @public — drishti core: how far two blocks of samples are apart (0.11.5): the sum of absolute differences, of absolute
+# transformed differences, and the squared error. For encoders of 8-bit video, whatever they encode.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on nothing. dr_sad and dr_satd were src/h264_me.cyr's
+# until VP8's encoder asked for the same.
+#
+# A block is at an address, its rows so many bytes apart; its samples have 16 bits each, as a DrFrame's planes have,
+# 0 to 255. Four of them are one word of four lanes. w is a multiple of 4, h too.
+
+enum DrMetric {
+    DR_LANE_ONE  = 0x0001000100010001;
+    DR_LANE_FF   = 0x00FF00FF00FF00FF;
+    DR_LANE_100  = 0x0100010001000100;
+    DR_LANE_TOP  = 0x8000800080008000;
+    DR_LANE_EVEN = 0x0000FFFF0000FFFF;   # the even lanes, as 32-bit ones
+    DR_LOW_32    = 0x00000000FFFFFFFF;
+    DR_SATD_BIAS = 0x0400040010001000;   # dr_satd's biases: 4096 in lanes 0 and 1, 1024 in lanes 2 and 3
+    DR_SATD_UP   = 0x6800580068005800;   # ... and what makes them 32768 in each lane of its last sums
+    DR_MOST      = 4611686018427387904;  # 2^62: a `most` that no sum reaches
+}
+
+# Each distortion is asked for with the least that is too much, `most`: once four rows more bring it there, it stops and
+# returns what it has, which is `most` at least. (A caller that only asks whether a candidate beats the best so far gets
+# the same answer as from the whole sum; one that wants the sum gives a `most` no sum reaches.)
+
+# The sum of absolute differences of two w x h blocks of u16 samples of 0 .. 255 (w and h 4, 8 or 16). Four at a time:
+# t = a + 256 - b in each lane, bit 8 set where a >= b; there t's low byte is the difference, elsewhere 256 - t is. A
+# lane sums 64 of them at most, 16320, and all four 65280.
+fn dr_sad(a, as, b, bs, w, h, most): i64 {
+    var acc = 0;
+    var sum = 0;
+    var t = 0;
+    var n = 0;
+    var y = 0;
+    var wide = w * 2;
+    while (y < h) {
+        var x = 0;
+        while (x < wide) {   # a column of four words: rows y .. y + 3
+            var pa = a + x;
+            var pb = b + x;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
+            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
+            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
+            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
+            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            x = x + 8;
+        }
+        sum = (acc * DR_LANE_ONE) >> 48;
+        if (sum >= most) { return sum; }
+        a = a + (4 * as);
+        b = b + (4 * bs);
+        y = y + 4;
+    }
+    return sum;
+}
+
+# The sum of absolute transformed differences of two w x h blocks (as dr_sad's): of each 4x4 block the 16 sums H d
+# H, H the 4x4 matrix of +-1 (Hadamard's), their magnitudes; the total halved, rounded down.
+#
+# FOUR LANES OF 16 BITS a word, each the value and a bias that keeps it positive wherever lanes are taken apart. One
+# bias, added to the first row's differences, goes through every butterfly: the four sums down the columns have 4096 in
+# lanes 0 and 1 and 1024 in 2 and 3 (values within +-1020), so lanes 0, 1 plus and less lanes 2, 3 have 5120 and 3072
+# (+-2040), and the last sums and differences 10240 or 6144, and 0.
+#
+# THE MAGNITUDES. The 16 sums of a block add up to 16 times its first difference d00 (every other sample is added as
+# often as it is taken away), so the sum of their magnitudes, twice the positive ones' less all, is twice ( the positive
+# ones' sum - 8 d00 ): half of it is that. A lane holding v + 32768 has bit 15 set where v >= 0, the rest then v.
+fn dr_satd(a, as, b, bs, w, h, most): i64 {
+    var as2 = as << 1;
+    var bs2 = bs << 1;
+    var as3 = as2 + as;
+    var bs3 = bs2 + bs;
+    var sum = 0;
+    while (h > 0) {
+        var pos = 0;     # the positive sums, a lane 4080 at most in each of 4 words of each of 4 blocks: 65280
+        var first = 0;   # in lane 0 the blocks' d00
+        var x = w;
+        while (x > 0) {
+            # the four rows' differences; then down the columns
+            var d0 = (load64(a) - load64(b)) + DR_SATD_BIAS;
+            var d1 = load64(a + as) - load64(b + bs);
+            var d2 = load64(a + as2) - load64(b + bs2);
+            var d3 = load64(a + as3) - load64(b + bs3);
+            first = first + d0;
+            var s0 = d0 + d1;
+            var s1 = d0 - d1;
+            var s2 = d2 + d3;
+            var s3 = d2 - d3;
+            d0 = s0 + s2;
+            d1 = s1 + s3;
+            d2 = s0 - s2;
+            d3 = s1 - s3;
+            # lanes 0 and 1 of two rows, and 2 and 3; their sums and differences
+            s0 = ((d0 << 32) >> 32) | (d1 << 32);
+            s1 = (d0 >> 32) | ((d1 >> 32) << 32);
+            s2 = ((d2 << 32) >> 32) | (d3 << 32);
+            s3 = (d2 >> 32) | ((d3 >> 32) << 32);
+            d0 = s0 + s1;
+            d1 = s0 - s1;
+            d2 = s2 + s3;
+            d3 = s2 - s3;
+            # the even lanes of a sum and a difference, and the odd ones
+            s0 = (d0 & DR_LANE_EVEN) | ((d1 & DR_LANE_EVEN) << 16);
+            s1 = ((d0 >> 16) & DR_LANE_EVEN) | (d1 & (DR_LANE_EVEN << 16));
+            s2 = (d2 & DR_LANE_EVEN) | ((d3 & DR_LANE_EVEN) << 16);
+            s3 = ((d2 >> 16) & DR_LANE_EVEN) | (d3 & (DR_LANE_EVEN << 16));
+            d0 = s0 + s1 + DR_SATD_UP;
+            d1 = (s0 - s1) + DR_LANE_TOP;
+            d2 = s2 + s3 + DR_SATD_UP;
+            d3 = (s2 - s3) + DR_LANE_TOP;
+            pos = pos + (d0 & (((d0 >> 15) & DR_LANE_ONE) * 32767)) + (d1 & (((d1 >> 15) & DR_LANE_ONE) * 32767));
+            pos = pos + (d2 & (((d2 >> 15) & DR_LANE_ONE) * 32767)) + (d3 & (((d3 >> 15) & DR_LANE_ONE) * 32767));
+            a = a + 8;
+            b = b + 8;
+            x = x - 4;
+        }
+        pos = (pos & DR_LANE_EVEN) + ((pos >> 16) & DR_LANE_EVEN);
+        first = (((first - (w << 10)) & 65535) ^ 32768) - 32768;   # its bias off: a block 4096
+        sum = sum + (pos & DR_LOW_32) + (pos >> 32) - (first << 3);
+        if (sum >= most) { return sum; }
+        a = a + (as << 2) - (w << 1);
+        b = b + (bs << 2) - (w << 1);
+        h = h - 4;
+    }
+    return sum;
+}
+
+# The squared error of two w x h blocks. Two of a word's four differences at a time: y = | d0 | + | d1 | * 2^21
+# squared is d0^2 + 2 | d0 d1 | * 2^21 + d1^2 * 2^42, whose middle part stays out of the third one for sixteen of
+# them, 16 * 130050 below 2^21, and the first out of the middle.
+fn dr_sse(a, as, b, bs, w, h): i64 {
+    var acc = 0;
+    var t = 0;
+    var n = 0;
+    var sum = 0;
+    var wide = w * 2;
+    while (h > 0) {
+        var x = 0;
+        while (x < wide) {   # a column of four words: eight squares, each of two
+            var pa = a + x;
+            var pb = b + x;
+            var k = 4;
+            acc = 0;
+            while (k > 0) {
+                t = (load64(pa) + DR_LANE_100) - load64(pb);   # (dr_sad's)
+                n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
+                t = ((t ^ (n * 511)) & DR_LANE_FF) + n;
+                n = (t & 255) | ((t & 0xFF0000) << 5);
+                t = ((t >> 32) & 255) | ((t >> 48) << 21);
+                acc = acc + (n * n) + (t * t);
+                pa = pa + as;
+                pb = pb + bs;
+                k = k - 1;
+            }
+            sum = sum + (acc & 0x1FFFFF) + (acc >> 42);
+            x = x + 8;
+        }
+        a = a + (4 * as);
+        b = b + (4 * bs);
+        h = h - 4;
+    }
+    return sum;
+}

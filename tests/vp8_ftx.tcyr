@@ -1,0 +1,185 @@
+# tests/vp8_ftx.tcyr — VP8's forward transforms and quantizer (src/vp8_ftx.cyr, 0.11.5), held to
+# scripts/refs/vp8_fwd_ref.py: 4,000 drawn blocks of every kind (noise, near their prediction, flat, as far apart as
+# they can be) by quantizers from the finest to the coarsest at four roundings, with and without a first coefficient;
+# 2,000 blocks of Y2. And what the decoder makes of the levels is the block again, as near as the step allows.
+include "src/main.cyr"
+
+var Draw_x = 0;
+fn draw(n): i64 {
+    Draw_x = Draw_x ^ (Draw_x << 13);
+    Draw_x = Draw_x ^ (Draw_x >> 7);
+    Draw_x = Draw_x ^ (Draw_x << 17);
+    return (Draw_x >> 20) % n;
+}
+fn fold(h, v): i64 { return (h ^ v) * 0x100000001B3; }
+
+# a block of samples and its prediction, 32 bytes each
+var Src_p = 0;
+var Prd_p = 0;
+fn put(p, i, v): i64 { return store16(p + (i * 2), v); }
+# a block and its prediction, their rows 8 bytes apart (vp8_fwd_ref.py block)
+fn block(kind): i64 {
+    var i = 0;
+    var v = 0;
+    if (kind == 0) {
+        while (i < 16) { put(Src_p, i, draw(256)); i = i + 1; }
+        i = 0;
+        while (i < 16) { put(Prd_p, i, draw(256)); i = i + 1; }
+    } elif (kind == 1) {
+        while (i < 16) { put(Prd_p, i, draw(256)); i = i + 1; }
+        i = 0;
+        while (i < 16) { put(Src_p, i, dr_clip3(0, 255, load16(Prd_p + (i * 2)) + draw(17) - 8)); i = i + 1; }
+    } elif (kind == 2) {
+        var a = draw(256);
+        var b = draw(256);
+        if (draw(8) == 0) { a = 255 * draw(2); b = 255 * draw(2); }
+        while (i < 16) { put(Src_p, i, a); put(Prd_p, i, b); i = i + 1; }
+    } else {
+        while (i < 16) { v = 255 * draw(2); put(Src_p, i, v); put(Prd_p, i, 255 - v); i = i + 1; }
+    }
+    return 0;
+}
+fn factor(i, ac): i64 {   # vp8_fwd_ref.py FACTORS
+    if (i == 0) { return 4; }
+    if (i == 1) { return 4 + ac; }
+    if (i == 2) { return 20 + (2 * ac); }
+    if (i == 3) { return 58 + (21 * ac); }
+    if (i == 4) { return 157 + (127 * ac); }
+    if (i == 5) { return 8; }
+    if (i == 6) { return 314 + (126 * ac); }
+    return 132 + (152 * ac);
+}
+fn rounding(i): i64 { return load8("\x40\x15\x2B\x40" + i) * (i > 0); }   # 0, 21, 43, 64
+
+fn blocks() {
+    test_group("4x4 blocks");
+    Draw_x = 88172645463325252;
+    var t = alloc(32);
+    var lev = alloc(32);
+    var c = alloc(32);
+    var q = alloc(VP8Q_SIZE);
+    var rec = alloc(32);
+    var h = 0xCBF29CE484222325;
+    var hd = 0xCBF29CE484222325;
+    var behind = 0;
+    var none = 0;
+    var back = 0;     # blocks that come back too far off
+    var top = 0;
+    var i = 0;
+    while (i < 4000) {
+        block(i & 3);
+        vp8_fdct(Src_p, 8, Prd_p, 8, t);
+        var k = 0;
+        while (k < 16) {
+            var w = load16(t + (k * 2)) - 32768;
+            h = fold(h, w);
+            if (w > top) { top = w; }
+            k = k + 1;
+        }
+        k = draw(8);
+        var dc = factor(k, 0);
+        var ac = factor(k, 1);
+        var round = rounding(draw(4));
+        vp8_quant_set(q, dc, ac, 8, round);
+        var first = draw(2);
+        dr_fill(lev, 0xA5, 32);
+        dr_fill(c, 0, 32);
+        var got = vp8_quant(t, q, first, lev, c);
+        k = 0;
+        while (k < 16) {
+            hd = fold(hd, vp8_s16(load16(lev + (k * 2))));
+            hd = fold(hd, vp8_s16(load16(c + (k * 2))));
+            k = k + 1;
+        }
+        hd = fold(hd, got);
+        behind = behind + (got > 1);
+        none = none + (got == 0);
+        if ((round == 64) && (first == 0)) {
+            # each coefficient is off by half a step at most, and the block, half as long as they are, by a quarter of
+            # their error; and by half a sample for the inverse's last rounding, and its others
+            dr_copy(rec, Prd_p, 32);
+            vp8_idct_add(rec, 8, c);
+            var most = ((15 * ac * ac) + (dc * dc)) / 16;
+            if (dr_sse(rec, 8, Src_p, 8, 4, 4) > (most + 64 + (2 * ac))) { back = back + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(h, 0x739905B050126F51, "8 W of 4,000 blocks");
+    assert_eq(hd, 0x893C8091BEFA3107, "their levels, what these come to, and which places have some");
+    assert_eq(behind, 2438, "blocks with levels behind the first place");
+    assert_eq(none, 1102, "...and with none at all");
+    assert_eq(top, 16320, "and one as far apart as can be");
+    assert_eq(back, 0, "each comes back within what its step allows");
+    return 0;
+}
+
+fn y2() {
+    test_group("Y2");
+    var d = alloc(128);
+    var lev = alloc(32);
+    var c = alloc(32);
+    var q = alloc(VP8Q_SIZE);
+    var out = alloc(512);
+    var h = 0xCBF29CE484222325;
+    var most = 0;
+    var far = 0;
+    var i = 0;
+    while (i < 2000) {
+        var edge = 16320 >> (4 * (i % 3));
+        var k = 0;
+        while (k < 16) {
+            if ((i & 1) != 0) { store64(d + (k * 8), draw((2 * edge) + 1) - edge); }
+            else { store64(d + (k * 8), edge * ((2 * draw(2)) - 1)); }
+            k = k + 1;
+        }
+        k = 0;
+        while ((k < 16) && ((i % 50) == 0)) { store64(d + (k * 8), edge); k = k + 1; }
+        var was = alloc(128);
+        dr_copy(was, d, 128);
+        vp8_fwht(d);
+        k = 5 + draw(2);
+        var round = rounding(draw(4));
+        vp8_quant_set(q, factor(k, 0), factor(k, 1), 16, round);
+        dr_fill(lev, 0xA5, 32);
+        dr_fill(c, 0, 32);
+        var got = vp8_quant_y2(d, q, lev, c);
+        var j = 0;
+        while (j < 16) {
+            var n = vp8_s16(load16(lev + (j * 2)));
+            h = fold(fold(h, load64(d + (j * 8))), n);
+            if (n < 0) { n = 0 - n; }
+            if (n > most) { most = n; }
+            var by = factor(k, j != 0);
+            if (vp8_s16(load16(c + (j * 2))) != (vp8_s16(load16(lev + (j * 2))) * by)) { far = far + 1000; }
+            j = j + 1;
+        }
+        h = fold(h, got);
+        if ((k == 5) && (round == 64)) {   # (factors of 8, half a step sixteen times over 8, and a rounding: 9)
+            dr_fill(out, 0, 512);
+            vp8_inv_walsh(c, out);
+            j = 0;
+            while (j < 16) {
+                var off = (vp8_s16(load16(out + (j * 32))) * 8) - load64(was + (j * 8));
+                if ((off > 72) || (off < (0 - 72))) { far = far + 1; }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    assert_eq(h, 0x4C5A6D7A912A2426, "16 Y of 2,000, and their levels");
+    assert_eq(most, 2040, "of which the largest is one that a token can say");
+    assert_eq(far, 0, "and they come back");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Src_p = alloc(32);
+    Prd_p = alloc(32);
+    blocks();
+    y2();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

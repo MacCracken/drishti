@@ -1,0 +1,144 @@
+# tests/metric.tcyr — how far two blocks are apart (src/metric.cyr): the sums by lanes against the same made a sample at
+# a time, over noise and over what fills every lane, at every size; and where each stops when told what is too much.
+include "src/main.cyr"
+
+var Lcg = 0;
+fn lcg(): i64 {
+    Lcg = ((Lcg * 1103515245) + 12345) & 2147483647;
+    return Lcg >> 8;
+}
+
+fn fx_sad(a, b, w, h): i64 {   # 48 bytes a row in a, 32 in b
+    var s = 0;
+    var i = 0;
+    while (i < (w * h)) {
+        var d = load16(a + ((i / w) * 48) + ((i % w) * 2)) - load16(b + ((i / w) * 32) + ((i % w) * 2));
+        if (d < 0) { d = 0 - d; }
+        s = s + d;
+        i = i + 1;
+    }
+    return s;
+}
+fn fx_h(i, j): i64 {   # Hadamard's 4 x 4 matrix: -1 where an odd number of bits of i & j is set
+    var n = (i & j & 1) + ((i & j) >> 1);
+    if (n == 1) { return 0 - 1; }
+    return 1;
+}
+fn fx_satd(a, b, w, h): i64 {
+    var sum = 0;
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var u = 0;
+            while (u < 16) {
+                var t = 0;
+                var k = 0;
+                while (k < 16) {
+                    var i = k / 4;
+                    var j = k % 4;
+                    var d = load16(a + ((y + i) * 48) + ((x + j) * 2)) - load16(b + ((y + i) * 32) + ((x + j) * 2));
+                    t = t + (d * fx_h(u / 4, i) * fx_h(u % 4, j));
+                    k = k + 1;
+                }
+                if (t < 0) { t = 0 - t; }
+                sum = sum + t;
+                u = u + 1;
+            }
+            x = x + 4;
+        }
+        y = y + 4;
+    }
+    return sum / 2;
+}
+
+fn fx_sse(a, b, w, h): i64 {   # 48 bytes a row in a, 32 in b
+    var s = 0;
+    var i = 0;
+    while (i < (w * h)) {
+        var d = load16(a + ((i / w) * 48) + ((i % w) * 2)) - load16(b + ((i / w) * 32) + ((i % w) * 2));
+        s = s + (d * d);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn test_sums() {
+    var a = alloc(48 * 16);
+    var b = alloc(32 * 16);
+    var bad = 0;
+    var t = 0;
+    var top = 0;
+    while (t < 400) {
+        Lcg = 1000 + t;
+        var w = 4 << (t % 3);
+        var h = 4 << ((t / 3) % 3);
+        var kind = (t / 9) % 5;   # noise; 0 and 255; all 255 against 0; a checkerboard; nearly alike
+        var k = 0;
+        while (k < (24 * 16)) { store16(a + (k * 2), lcg() & 255); k = k + 1; }   # (past the block too)
+        k = 0;
+        while (k < (16 * 16)) {
+            store16(b + (k * 2), lcg() & 255);
+            k = k + 1;
+        }
+        k = 0;
+        while (k < (w * h)) {
+            var pa = a + ((k / w) * 48) + ((k % w) * 2);
+            var pb = b + ((k / w) * 32) + ((k % w) * 2);
+            if (kind == 1) { store16(pa, 255 * (lcg() & 1)); store16(pb, 255 * (lcg() & 1)); }
+            if (kind == 2) { store16(pa, 255 * (t & 1)); store16(pb, 255 * (1 - (t & 1))); }
+            if (kind == 3) { store16(pa, 255 * (((k / w) + (k % w)) & 1)); store16(pb, 255 - load16(pa)); }
+            if (kind == 4) { store16(pb, load16(pa) ^ (lcg() & 1)); }
+            k = k + 1;
+        }
+        var sad = dr_sad(a, 48, b, 32, w, h, DR_MOST);
+        if (sad != fx_sad(a, b, w, h)) { bad = bad + 1; }
+        if (dr_satd(a, 48, b, 32, w, h, DR_MOST) != fx_satd(a, b, w, h)) { bad = bad + 1000; }
+        if (dr_sse(a, 48, b, 32, w, h) != fx_sse(a, b, w, h)) { bad = bad + 1000000; }
+        if (sad > top) { top = sad; }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "SAD, SATD and the squared error of 400 pairs of blocks, every size");
+    assert_eq(top, 65280, "256 differences of 255 among them");
+    return 0;
+}
+# With `most` a sum stops behind the four rows that reach it: what comes back is that much at least; below it, all of it
+fn test_most() {
+    var a = alloc(48 * 16);
+    var b = alloc(32 * 16);
+    var bad = 0;
+    var t = 0;
+    while (t < 60) {
+        Lcg = 5000 + t;
+        var k = 0;
+        while (k < (24 * 16)) { store16(a + (k * 2), lcg() & 255); k = k + 1; }
+        k = 0;
+        while (k < (16 * 16)) { store16(b + (k * 2), lcg() & 255); k = k + 1; }
+        var sad = fx_sad(a, b, 16, 16);
+        var satd = fx_satd(a, b, 16, 16);
+        bad = bad + (dr_sad(a, 48, b, 32, 16, 16, sad + 1) != sad) + (dr_satd(a, 48, b, 32, 16, 16, satd + 1) != satd);
+        k = 1;
+        while (k < 4) {   # (told a sum of the first rows it is that, and no row more)
+            var s = fx_sad(a, b, 16, k * 4);
+            bad = bad + (dr_sad(a, 48, b, 32, 16, 16, s) != s);
+            s = fx_satd(a, b, 16, k * 4);
+            var got = dr_satd(a, 48, b, 32, 16, 16, s - 2);   # (halved once: 2 off at most)
+            bad = bad + (got < (s - 2)) + (got > (s + 2));
+            k = k + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "each stops where it is told, and not before");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("the distances of two blocks");
+    test_sums();
+    test_most();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

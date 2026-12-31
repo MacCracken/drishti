@@ -15,7 +15,7 @@
 #   make bench-vpx      — drishti's VP8 and VP9 decoders against libvpx without SIMD and ffmpeg, and their bar (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
-#   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, and 2,000 drawn ones, vs libvpx and ffmpeg
+#   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, 2,000 drawn ones and drishti's own, vs libvpx and ffmpeg
 #   make conformance-vp9 — the VP9 gate: every bool of libvpx's 314 streams, and of 2,000 drawn ones, vs libvpx
 #   make fuzz           — run tests/*.fcyr mutation harnesses
 #   make dist           — regenerate dist/drishti.cyr via `cyrius distlib`
@@ -253,7 +253,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/h264-enc.* build/h264-enc-recon.yuv build/h265-conformance build/h265-input.265 build/h265-trace.txt \
         build/h265-sums.txt build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv build/h265-out2.yuv \
         build/h265-words build/h265-check build/h265-highest build/h265-again build/vp8-conformance build/vp8-input.ivf \
-        build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words \
+        build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words build/vp8-again.ivf build/vp8-enc.* \
+        build/vp8-enc-recon.yuv \
         build/vp9-conformance build/vp9-input.ivf build/vp9-frames.txt build/vp9-out.yuv build/vp9-out.txt \
         build/vp9-poison build/bench-vpx.*
 

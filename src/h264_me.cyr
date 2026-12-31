@@ -39,10 +39,6 @@ enum H264MeConst {
     H264_ME_SEN = 4096;     # se(v)'s codeNums whose length is kept in a table
     H264_ME_J_MAX = 4611686018427387904;   # 2^62: no candidate yet
     H264_ME_FAR = 1073741824;              # 2^30: a centre no ring is near
-    H264_ME_BIAS = 0x0400040010001000;     # h264_me_satd's biases: 4096 in lanes 0 and 1, 1024 in lanes 2 and 3
-    H264_ME_UP0 = 0x6800580068005800;      # ... and what makes them 32768 in each lane of its last sums
-    H264_ME_100 = 0x0100010001000100;
-    H264_ME_L32 = 0x00000000FFFFFFFF;
 }
 
 # H264MeRef (H264_MER_SIZE bytes, kept): one reference picture's four planes
@@ -218,129 +214,6 @@ fn h264_me_at(r, xq, yq, w, h, avg, out_ss): i64 {
 }
 
 # ================================================================
-# Distortion
-# ================================================================
-
-# Each distortion is asked for with the least that is too much, `most`: once four rows more bring it there, it stops and
-# returns what it has, which is `most` at least. (A caller that only asks whether a candidate beats the best so far gets
-# the same answer as from the whole sum; one that wants the sum gives a `most` no sum reaches.)
-
-# The sum of absolute differences of two w x h blocks of u16 samples of 0 .. 255 (w and h 4, 8 or 16). Four at a time:
-# t = a + 256 - b in each lane, bit 8 set where a >= b; there t's low byte is the difference, elsewhere 256 - t is. A
-# lane sums 64 of them at most, 16320, and all four 65280.
-fn h264_me_sad(a, as, b, bs, w, h, most): i64 {
-    var acc = 0;
-    var sum = 0;
-    var t = 0;
-    var n = 0;
-    var y = 0;
-    var wide = w * 2;
-    while (y < h) {
-        var x = 0;
-        while (x < wide) {   # a column of four words: rows y .. y + 3
-            var pa = a + x;
-            var pb = b + x;
-            t = (load64(pa) + H264_ME_100) - load64(pb);
-            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
-            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
-            pa = pa + as;
-            pb = pb + bs;
-            t = (load64(pa) + H264_ME_100) - load64(pb);
-            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
-            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
-            pa = pa + as;
-            pb = pb + bs;
-            t = (load64(pa) + H264_ME_100) - load64(pb);
-            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
-            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
-            pa = pa + as;
-            pb = pb + bs;
-            t = (load64(pa) + H264_ME_100) - load64(pb);
-            n = ((t >> 8) & H264_MC_ONE) ^ H264_MC_ONE;
-            acc = acc + ((t ^ (n * 511)) & H264_MC_FF) + n;
-            x = x + 8;
-        }
-        sum = (acc * H264_MC_ONE) >> 48;
-        if (sum >= most) { return sum; }
-        a = a + (4 * as);
-        b = b + (4 * bs);
-        y = y + 4;
-    }
-    return sum;
-}
-
-# The sum of absolute transformed differences of two w x h blocks (as h264_me_sad's): of each 4x4 block the 16 sums H d
-# H, H the 4x4 matrix of +-1 (Hadamard's), their magnitudes; the total halved, rounded down.
-#
-# FOUR LANES OF 16 BITS a word, each the value and a bias that keeps it positive wherever lanes are taken apart. One
-# bias, added to the first row's differences, goes through every butterfly: the four sums down the columns have 4096 in
-# lanes 0 and 1 and 1024 in 2 and 3 (values within +-1020), so lanes 0, 1 plus and less lanes 2, 3 have 5120 and 3072
-# (+-2040), and the last sums and differences 10240 or 6144, and 0.
-#
-# THE MAGNITUDES. The 16 sums of a block add up to 16 times its first difference d00 (every other sample is added as
-# often as it is taken away), so the sum of their magnitudes, twice the positive ones' less all, is twice ( the positive
-# ones' sum - 8 d00 ): half of it is that. A lane holding v + 32768 has bit 15 set where v >= 0, the rest then v.
-fn h264_me_satd(a, as, b, bs, w, h, most): i64 {
-    var as2 = as << 1;
-    var bs2 = bs << 1;
-    var as3 = as2 + as;
-    var bs3 = bs2 + bs;
-    var sum = 0;
-    while (h > 0) {
-        var pos = 0;     # the positive sums, a lane 4080 at most in each of 4 words of each of 4 blocks: 65280
-        var first = 0;   # in lane 0 the blocks' d00
-        var x = w;
-        while (x > 0) {
-            # the four rows' differences; then down the columns
-            var d0 = (load64(a) - load64(b)) + H264_ME_BIAS;
-            var d1 = load64(a + as) - load64(b + bs);
-            var d2 = load64(a + as2) - load64(b + bs2);
-            var d3 = load64(a + as3) - load64(b + bs3);
-            first = first + d0;
-            var s0 = d0 + d1;
-            var s1 = d0 - d1;
-            var s2 = d2 + d3;
-            var s3 = d2 - d3;
-            d0 = s0 + s2;
-            d1 = s1 + s3;
-            d2 = s0 - s2;
-            d3 = s1 - s3;
-            # lanes 0 and 1 of two rows, and 2 and 3; their sums and differences
-            s0 = ((d0 << 32) >> 32) | (d1 << 32);
-            s1 = (d0 >> 32) | ((d1 >> 32) << 32);
-            s2 = ((d2 << 32) >> 32) | (d3 << 32);
-            s3 = (d2 >> 32) | ((d3 >> 32) << 32);
-            d0 = s0 + s1;
-            d1 = s0 - s1;
-            d2 = s2 + s3;
-            d3 = s2 - s3;
-            # the even lanes of a sum and a difference, and the odd ones
-            s0 = (d0 & H264_MC_LO) | ((d1 & H264_MC_LO) << 16);
-            s1 = ((d0 >> 16) & H264_MC_LO) | (d1 & (H264_MC_LO << 16));
-            s2 = (d2 & H264_MC_LO) | ((d3 & H264_MC_LO) << 16);
-            s3 = ((d2 >> 16) & H264_MC_LO) | (d3 & (H264_MC_LO << 16));
-            d0 = s0 + s1 + H264_ME_UP0;
-            d1 = (s0 - s1) + H264_MC_TOP;
-            d2 = s2 + s3 + H264_ME_UP0;
-            d3 = (s2 - s3) + H264_MC_TOP;
-            pos = pos + (d0 & (((d0 >> 15) & H264_MC_ONE) * 32767)) + (d1 & (((d1 >> 15) & H264_MC_ONE) * 32767));
-            pos = pos + (d2 & (((d2 >> 15) & H264_MC_ONE) * 32767)) + (d3 & (((d3 >> 15) & H264_MC_ONE) * 32767));
-            a = a + 8;
-            b = b + 8;
-            x = x - 4;
-        }
-        pos = (pos & H264_MC_LO) + ((pos >> 16) & H264_MC_LO);
-        first = (((first - (w << 10)) & 65535) ^ 32768) - 32768;   # its bias off: a block 4096
-        sum = sum + (pos & H264_ME_L32) + (pos >> 32) - (first << 3);
-        if (sum >= most) { return sum; }
-        a = a + (as << 2) - (w << 1);
-        b = b + (bs << 2) - (w << 1);
-        h = h - 4;
-    }
-    return sum;
-}
-
-# ================================================================
 # The search
 # ================================================================
 
@@ -379,7 +252,7 @@ fn h264_me_try(m, x, y): i64 {
     var at = load64(r + H264_MER_G) + ((load64(m + H264_ME_Y) + y) * ss) + ((load64(m + H264_ME_X) + x) * 2);
     # the least distortion that costs as much as the best: ( best - the rate ) / 256, rounded up
     var most = ((load64(m + H264_ME_BC) - j) + 255) >> 8;
-    var sad = h264_me_sad(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, load64(m + H264_ME_W),
+    var sad = dr_sad(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, load64(m + H264_ME_W),
       load64(m + H264_ME_H), most);
     j = j + (sad << 8);
     if (j >= load64(m + H264_ME_BC)) { return 0; }
@@ -400,7 +273,7 @@ fn h264_me_try_sub(m, x, y): i64 {
     var at = h264_me_at(load64(m + H264_ME_REF), (load64(m + H264_ME_X) * 4) + x, (load64(m + H264_ME_Y) * 4) + y, w, h,
       m + H264_ME_AVG, &ss);
     var most = ((load64(m + H264_ME_BC) - j) + 255) >> 8;
-    j = j + (h264_me_satd(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, w, h, most) << 8);
+    j = j + (dr_satd(load64(m + H264_ME_CUR), load64(m + H264_ME_CS), at, ss, w, h, most) << 8);
     if (j >= load64(m + H264_ME_BC)) { return 0; }
     store64(m + H264_ME_BC, j);
     store64(m + H264_ME_BX, x);

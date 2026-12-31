@@ -1,0 +1,71 @@
+# drishti VP8 rewrite driver (0.11.5) — a VP8 file drishti did NOT produce, read to what its frames say and written
+# again by src/vp8_write.cyr, for scripts/conformance-vp8.py: libvpx has to read the same bools in what comes out, and
+# make the same pictures.
+#
+# I/O contract (fixed paths, relative to the working directory, as programs/vp8-conformance.cyr):
+#   IN   build/vp8-input.ivf    the stream, an IVF file
+#   OUT  build/vp8-again.ivf    the same, each frame out of its records
+#   stdout: "SUMMARY frames=N same=N error=E", same: the frames whose bytes are what they were; E what stopped it
+#
+# Build: cyrius build programs/vp8-rewrite.cyr build/drishti-vp8-rewrite
+
+include "src/main.cyr"
+include "tests/vp8/again.cyr"
+
+enum Vp8AgainConst {
+    VP8AGAIN_MAX = 268435456;   # 256 MiB
+}
+fn r_field(name: cstring, v): i64 {
+    dr_tr_text(name);
+    return dr_tr_num(v);
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    var buf = alloc(VP8AGAIN_MAX);
+    var len = file_read_all("build/vp8-input.ivf", buf, VP8AGAIN_MAX);
+    var err = 0;
+    var r = 0;
+    if (len > 0) { r = dr_ivf_reader_init(buf, len, &err); }
+    if (r == 0) { print("no input\n", 9); return 2; }
+    if ((r_begin() != DR_OK) || (dr_tr_enable(65536, 1) != DR_OK)) { return 2; }
+    var ih = dr_ivf_reader_hdr(r);
+    var w = dr_ivf_writer_init(dr_ivf_hdr_fourcc(ih), dr_ivf_hdr_width(ih), dr_ivf_hdr_height(ih),
+      dr_ivf_hdr_tb_num(ih), dr_ivf_hdr_tb_den(ih));
+    var arena = dr_arena_new(1 << 20);
+    var n = 0;
+    var same = 0;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    while ((err == DR_OK) && (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK)) {
+        dr_arena_reset(arena);
+        var scope = dr_alloc_scope(arena);
+        var got = 0;
+        var out = p;
+        if (size > 0) { out = r_frame(R_Dec, R_Whole, p, size, &got, &err); }
+        dr_alloc_scope(scope);
+        if (err == DR_OK) {
+            dr_ivf_write_frame(w, out, got, pts);
+            if (got == size) { same = same + memeq(out, p, size); }
+            n = n + 1;
+        }
+    }
+    var fd = file_open("build/vp8-again.ivf", 577, 420);   # write, create, truncate; 0644
+    var from = dr_ivf_writer_finish(w, &len);
+    while (len > 0) {
+        var k = file_write(fd, from, len);
+        if (k <= 0) { return 2; }
+        from = from + k;
+        len = len - k;
+    }
+    r_field("SUMMARY frames=", n);
+    r_field(" same=", same);
+    r_field(" error=", err);
+    dr_tr_text("\n");
+    print(dr_tr_buf(), dr_tr_len());
+    return 0;
+}
+var code = main();
+sys_exit_group(code);

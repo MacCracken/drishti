@@ -26,6 +26,13 @@ SECTIONS:
            decoder goes through each file, every picture has the MD5 published for it, and every line is libvpx's.
   vpxenc   clips of ffmpeg's sources encoded here by libvpx's own encoder at each of its speeds and with each of its tools: the port reads
            and makes them, and all is judged as in `random`. A clip whose stream has not what it is there for is none.
+  rewrite  every stream of the 62, and 500 drawn ones, read to what its frames say and written again by drishti's writers (src/vp8_write.cyr):
+           libvpx makes the same pictures of it, shown or not, and refers to the same ones. How many frames have the very bytes that the other
+           encoder wrote is said, and in the 62 it is no fewer than when the figure was written down.
+  enc      drishti's own encoder (src/vp8_enc.cyr, 0.11.5) over drawn clips of ffmpeg's sources, of every size and setting, twelve a case,
+           and over a few large ones: libvpx (every bool, and every picture with those not shown), ffmpeg and drishti's decoder have the
+           encoder's reconstruction, picture for picture; the small ones are judged choice by choice too (scripts/refs/vp8_enc_ref.py: whether it
+           chose what costs least). Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -35,7 +42,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
@@ -67,15 +74,22 @@ lib = load('conflib', 'scripts', 'conflib.py')
 ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
+choices = load('vp8_enc_ref', 'scripts', 'refs', 'vp8_enc_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp8-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp8', 'seeds')
 VDIR = os.path.join(ROOT, 'build', 'vpx-vectors')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp8-conformance')
+PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
+PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 47}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
+REDRAWN = 10
+OWN = 12         # clips a case of drishti's encoder
+JUDGED = 2800    # luma samples of a picture: up to so many each choice of a clip is judged
+SAME = 1600      # frames of the 62 that drishti's writers make byte for byte again
 HURT = 60        # damaged streams a case
 THINGS = 637     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 PORT = 1         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
@@ -379,6 +393,156 @@ def hurt(wd, stream, tables, asked, did):
     return None
 
 
+def rewritten(wd, stream):
+    """the stream (a path) through the rewrite driver: (where the new one is, its frames, how many of them have the same bytes), or
+    (None, what went wrong)"""
+    build = os.path.join(wd, 'build')
+    shutil.rmtree(build, ignore_errors=True)
+    os.makedirs(build)
+    os.symlink(stream, os.path.join(build, 'vp8-input.ivf'))
+    r = subprocess.run([PROG_AGAIN], cwd=wd, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    m = re.fullmatch(r'SUMMARY frames=(\d+) same=(\d+) error=0', r.stdout.strip())
+    if r.returncode or not m:
+        return None, 'the rewrite driver ended with exit %d: %s' % (r.returncode, r.stdout.strip()[-200:])
+    return (os.path.join(build, 'vp8-again.ivf'), int(m[1]), int(m[2])), None
+
+
+def rewrite_case(v, wd):
+    """a stream of the manifest, or `v.seeds` drawn ones: what libvpx makes of it before and behind drishti's writers"""
+    if isinstance(v, Vector):
+        files, why = v.files()
+        if files is None:
+            return why
+        streams = [files[0]]
+    else:
+        tables, streams = ref.Tables(), []
+        for seed in v.seeds:
+            streams.append(os.path.join(wd, '%d.ivf' % seed))
+            with open(streams[-1], 'wb') as f:
+                f.write(ref.drawn(seed, tables, False)[0])
+    frames = same = 0
+    for stream in streams:
+        got, why = rewritten(wd, stream)
+        if got is None:
+            return '%s: %s' % (os.path.basename(stream), why)
+        before, behind = ([x for x in traced(wd, x) or [] if x[0] in 'Fp'] for x in (stream, got[0]))
+        if not before:
+            return '%s: libvpx does not decode it' % os.path.basename(stream)
+        bad = first_difference(behind, before)
+        if bad:
+            return '%s: behind the writers and before them, %s' % (os.path.basename(stream), bad)
+        if sum(x[0] == 'F' for x in before) != got[1]:
+            return '%s: %d frames written, libvpx has %d' % (os.path.basename(stream), got[1], sum(x[0] == 'F' for x in before))
+        frames, same = frames + got[1], same + got[2]
+    return True, '%d frames, %d of them the same bytes' % (frames, same)
+
+
+class Own:
+    """a clip for drishti's encoder: what ffmpeg makes it of, and the driver's settings (programs/vp8-enc.cyr)"""
+    def __init__(self, source, w, h, frames, **sets):
+        self.source, self.w, self.h, self.frames, self.sets = source, w, h, frames, sets
+
+    def __str__(self):
+        return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, ' '.join('%s=%d' % x for x in self.sets.items()))
+
+
+OWN_SOURCES = ('testsrc2=s={0}x{1}:r=30', 'mandelbrot=s={0}x{1}:r=30', 'life=s={0}x{1}:r=30:mold=10:ratio=0.1:death_color=#C83232:life_color=#00ff00',
+               'cellauto=s={0}x{1}:r=30:rule=110', 'nullsrc=s={0}x{1}:r=30,noise=alls=100:allf=t', 'nullsrc=s={0}x{1}:r=30,noise=alls=12:allf=t',
+               'smptebars=s={0}x{1}:r=30', 'gradients=s={0}x{1}:r=30:speed=0.05:seed=1', 'color=c=white:s={0}x{1}:r=30')
+
+
+def own(seed):
+    """one drawn clip: a third are small enough to be judged choice by choice"""
+    r = random.Random('enc %d' % seed)
+    w, h = [lambda: (r.randint(1, 52), r.randint(1, 52)), lambda: (r.randint(16, 200), r.randint(16, 200)), lambda: (r.randint(1, 17), r.randint(100, 300))][seed % 3]()
+    decide = r.choice((15, 15, 15, r.randint(0, 15)))
+    return Own(r.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, r.randint(1, 4),
+               q=r.choice((0, 1, 5, 20, 40, 60, 90, 127, r.randint(0, 127))), qstep=r.choice((0, 0, 37)), decide=decide, level=r.choice((-1, -1, -1, 0, 63, r.randint(1, 62))),
+               sharp=r.choice((0, 0, r.randint(1, 7))), parts=r.choice((1, 1, 2, 4, 8)), version=r.choice((0, 0, 0, 1, 2, 3)), keyint=r.choice((0, 0, 1, 2)), force=r.choice((0, 0, 2)))
+
+
+class Owns:
+    def __init__(self, name, clips):
+        self.name, self.clips = name, clips
+
+
+def owns():
+    out = [Owns('own-%d' % k, [own(s) for s in range(k * OWN, (k + 1) * OWN)]) for k in range(40)]
+    for w, h, sets in ((640, 360, dict(q=20)), (1280, 720, dict(q=50, parts=8)), (1920, 1080, dict(q=90, parts=4)), (3840, 2160, dict(q=30, parts=2)), (16383, 16, dict(q=60)), (16, 16383, dict(q=60, parts=8))):
+        out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 2, **sets)]))
+    return out
+
+
+def enc_case(v, wd):
+    """drishti's encoder over the clips: what a decoder makes of each is the encoder's own reconstruction, to every one of them"""
+    tables, asked, tot, small = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, {}, 0
+    for c in v.clips:
+        at = os.path.join(wd, 'enc')
+        shutil.rmtree(at, ignore_errors=True)
+        os.makedirs(os.path.join(at, 'build'))
+        files = {x: os.path.join(at, 'build', 'vp8-enc' + x) for x in ('.yuv', '.cfg', '.ivf', '-recon.yuv')}
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', c.source, '-vf', 'scale=%d:%d,format=yuv420p' % (c.w, c.h), '-frames:v', str(c.frames), '-f', 'rawvideo',
+                            files['.yuv']], stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+        size = c.w * c.h + 2 * ((c.w + 1) // 2) * ((c.h + 1) // 2)
+        if r.returncode or os.path.getsize(files['.yuv']) != size * c.frames:
+            return 'cannot judge: ffmpeg makes no clip %s' % c
+        with open(files['.cfg'], 'w') as f:
+            f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, ' '.join('%s=%d' % x for x in c.sets.items())))
+        r = subprocess.run([PROG_ENC], cwd=at, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        last = (r.stdout.strip().splitlines() or [''])[-1]
+        got = {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
+        if r.returncode or not last.startswith('SUMMARY frames=%d ' % c.frames):
+            return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
+        if got['kept']:
+            return '%s: %d bytes more are taken behind the third picture' % (c, got['kept'])
+        with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:
+            stream, recon = f.read(), g.read()
+        want = [hashlib.md5(recon[i:i + size]).hexdigest() for i in range(0, len(recon), size)]
+        said, why = driven(PROG_BOOLS, wd, stream)
+        if said is None:
+            return '%s: %s' % (c, why)
+        if said[1] != want or len(want) != c.frames:
+            return "%s: drishti's decoder has %d pictures, the encoder %d, the first other one %s" % (c, len(said[1]), len(want), [i for i, (a, b) in enumerate(zip(said[1], want)) if a != b][:1])
+        why = judged(wd, stream, (), said, asked)
+        if why:
+            return '%s: %s' % (c, why)
+        if c.w * c.h <= JUDGED:
+            with open(files['.yuv'], 'rb') as f:
+                try:
+                    small += choices.judge(stream, f.read(), c.sets.get('decide', 15), c.sets.get('level', -1), recon, tables)
+                except choices.Wrong as x:
+                    return '%s: %s' % (c, x)
+        for k, n in got.items():
+            tot[k] = tot.get(k, 0) + n
+    with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `everything`)
+        json.dump(dict(tot, judged=small), f)
+    return True, '%d frames of %d clips, %d macroblocks judged' % (tot['frames'], len(v.clips), small)
+
+
+def everything(cases):
+    """whether drishti's streams had between them what an encoder can make: of a kind that none has, nothing has been judged"""
+    tot = {}
+    for v in cases:
+        path = os.path.join(WORK, 'had-' + v.name)
+        if not os.path.exists(path):
+            return 'enc', 'enc-all', 'REGRESSED', 'not all of them were judged'
+        with open(path) as f:
+            for k, n in json.load(f).items():
+                tot[k] = tot.get(k, 0) + n
+    lacks = [k for k in ('whole', 'sub', 'bare', 'keys', 'judged') if tot.get(k, 0) < 100]
+    return 'enc', 'enc-all', 'REGRESSED' if lacks else 'MATCHED', 'fewer than 100 of: %s' % ', '.join(lacks) if lacks else \
+        '%d macroblocks by one mode, %d of B_PRED, %d without a coefficient; %d judged' % (tot['whole'], tot['sub'], tot['bare'], tot['judged'])
+
+
+def the_same(results):
+    """whether the frames of the 62 that are the same bytes are as many as there were"""
+    got = [re.search(r', (\d+) of them the same bytes$', r[3]) for r in results if r[0] == 'rewrite' and not r[1].startswith('drawn-')]
+    if not all(got):
+        return 'rewrite', 'rewrite-all', 'REGRESSED', 'not all of them were judged'
+    n = sum(int(m[1]) for m in got)
+    return 'rewrite', 'rewrite-all', 'MATCHED' if n >= SAME else 'REGRESSED', '%d frames of the 62 are the same bytes%s' % (n, '' if n >= SAME else ', not %d' % SAME)
+
+
 def damaged_case(v, wd):
     tables, asked, did = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, dict.fromkeys(('decoded', 'passed', 'refused'), 0)
     others = []
@@ -530,9 +694,9 @@ def tables_case(v, wd):
 
 
 RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case,
-       'vpxenc': vpxenc_case}
+       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case}
 NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': (),
-        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc')}
+        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc')}
 
 
 def case(v, sec):
@@ -562,10 +726,10 @@ def main():
         print('vp8 conformance: no section %s (there are %s)' % (', '.join(unknown), ', '.join(CASES)))
         return 1
     only = os.environ.get('VP8_CONF_ONLY', '')
-    for prog, how in ((PROG, []), (PROG_BOOLS, ['-D', 'VBOOL_TRACE'])):
+    for prog, source, how in ((PROG, 'vp8-conformance', []), (PROG_BOOLS, 'vp8-conformance', ['-D', 'VBOOL_TRACE']), (PROG_AGAIN, 'vp8-rewrite', []), (PROG_ENC, 'vp8-enc', [])):
         if os.path.exists(prog):   # (a build that says it is done and writes nothing must not leave the last one's)
             os.remove(prog)
-        b = subprocess.run(['cyrius', 'build'] + how + ['programs/vp8-conformance.cyr', prog], cwd=ROOT, capture_output=True, text=True)
+        b = subprocess.run(['cyrius', 'build'] + how + ['programs/%s.cyr' % source, prog], cwd=ROOT, capture_output=True, text=True)
         if b.returncode != 0 or not os.path.exists(prog):
             print('vp8 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
             return 1
@@ -576,9 +740,10 @@ def main():
     of = {'tables': [Whole('rfc6386')], 'decode': manifest(), 'bools': manifest(),
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
-          'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips()}
+          'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
+          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns()}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws + of['large']:
+    for v in draws + of['large'] + of['enc']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP8_CONF_JOBS', str(os.cpu_count() or 4))))
@@ -587,6 +752,12 @@ def main():
         results.append(('random', 'random-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else variety(draws))
     if 'large' in sections and not only and any(r[0] == 'large' and r[2] == 'MATCHED' for r in results) and not wraps(of['large']):
         results.append(('large', 'large-all', 'REGRESSED', 'no vector of theirs leaves 16 bits'))
+    if 'rewrite' in sections and re.search(only, 'rewrite-all'):
+        ran = [r for r in results if r[0] == 'rewrite']
+        results.append(('rewrite', 'rewrite-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else the_same(ran))
+    if 'enc' in sections and re.search(only, 'enc-all'):
+        ran = [r for r in results if r[0] == 'enc']
+        results.append(('enc', 'enc-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else everything(of['enc']))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP8_CONF_ONLY=' + only + (', ' + partial if partial else '')

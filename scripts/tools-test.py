@@ -1297,6 +1297,112 @@ def gate_vp8(at):
 
 
 @case
+def gate_vp8_rewrite(at):
+    """conformance-vp8.py's `rewrite`: a stream behind drishti's writers has every picture it had before them, by libvpx, and no fewer frames
+    with the very bytes than there were"""
+    g = load('conformance-vp8.py')
+    g.WORK, g.PROG_AGAIN, g.vpx.TRACED, g.ref.SPEC = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'rfc')
+    os.makedirs(g.vpx.TRACED)
+    for name in (os.path.join(g.vpx.TRACED, 'vpxdec'), g.ref.SPEC, os.path.join(at, 'v')):
+        open(name, 'w').close()
+    good = ['F 0 1 1 0 3 1', 'b 0 9 0a', 'p 1 1 1 1', 'F 1 0 0 0 3 1', 'b 0 9 0c', 'p 2 1 1 2']
+    v = g.Vector('v\t0\t0\t2\n')
+    v.files = lambda: ((os.path.join(at, 'v'), []), None)
+    says = {'before': good, 'behind': good}
+    g.traced = lambda wd, stream: says['behind' if stream.endswith('vp8-again.ivf') else 'before']
+
+    def told(summary='SUMMARY frames=2 same=1 error=0', code=0, v=v, **lines):
+        says.update({'before': good, 'behind': good}, **lines)
+        with open(g.PROG_AGAIN, 'w') as f:
+            f.write("#!/bin/sh\n[ -e build/vp8-input.ivf ] || exit 9\necho '%s'\nexit %d\n" % (summary, code))
+        os.chmod(g.PROG_AGAIN, 0o755)
+        return g.case(v, 'rewrite')
+    expect(told()[2:] == ('MATCHED', '2 frames, 1 of them the same bytes'), 'the sound one: %s' % (told(),))
+    expect(told(behind=good[:1] + ['b 0 8 0a'] + good[2:])[2] == 'MATCHED', 'other bools may say the same')
+    for what, k, why in (('another picture', dict(behind=good[:2] + ['p 1 2 1 1'] + good[3:]), 'line 2'), ('a frame less', dict(behind=good[:3]), '2 lines, the other 4'),
+                         ('one that libvpx cannot read', dict(behind=None), '0 lines, the other 4'), ('one that it never could', dict(before=None, behind=None), 'does not decode'),
+                         ('a driver that stops', dict(summary='SUMMARY frames=2 same=1 error=1'), 'exit 0'), ('one that fails', dict(code=1), 'exit 1'),
+                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 error=0'), '1 frames written')):
+        got = told(**k)
+        expect(got[2] == 'REGRESSED' and why in got[3], '%s: %s' % (what, got))
+    g.ref.Tables, g.ref.drawn = lambda: None, lambda seed, tables, large: (b'%d' % seed,)
+    drawn = g.Seeds('drawn', 1, 3)
+    expect(told(v=drawn)[1:] == ('drawn-1', 'MATCHED', '6 frames, 3 of them the same bytes'), 'three drawn ones: %s' % (told(v=drawn),))
+    g.SAME = 3
+    whole = lambda *n: [('rewrite', 'v%d' % i, 'MATCHED', '9 frames, %d of them the same bytes' % x) for i, x in enumerate(n)] + [('rewrite', 'drawn-0', 'MATCHED', '9 frames, 9 of them the same bytes')]
+    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == 'REGRESSED', 'as many as there were')
+    expect(g.the_same(whole(5) + [('rewrite', 'v9', 'REGRESSED', 'line 3')])[2] == 'REGRESSED', 'one that was not judged')
+    os.remove(os.path.join(g.vpx.TRACED, 'vpxdec'))
+    expect(told()[2] == 'SKIPPED', 'without libvpx')
+
+
+@case
+def gate_vp8_enc(at):
+    """conformance-vp8.py's `enc`: drishti's stream matches when its own decoder, libvpx, ffmpeg and, of a small one, the judge of its choices all
+    hold with it; and what no clip had has not been judged"""
+    g = load('conformance-vp8.py')
+    g.WORK, g.PROG_ENC, g.vpx.TRACED, g.ref.SPEC = at, 'encoder', os.path.join(at, 'traced'), os.path.join(at, 'rfc')
+    os.makedirs(g.vpx.TRACED)
+    for name in (os.path.join(g.vpx.TRACED, 'vpxdec'), g.ref.SPEC):
+        open(name, 'w').close()
+    there = {'ffmpeg'}
+    g.shutil = types.SimpleNamespace(which=lambda tool: tool if tool in there else None, rmtree=shutil.rmtree)
+    g.ref.Tables = lambda: None
+    pics = [b'abcdefg', b'ABCDEFG']   # 3x1: a row of three, and two of one
+    pics = [x[:7] for x in pics]
+    sums = [hashlib.md5(x).hexdigest() for x in pics]
+    now = {}
+
+    def run(how, cwd=None, **k):
+        if how[0] == 'ffmpeg':
+            with open(how[-1], 'wb') as f:
+                f.write(b'.' * now['source'])
+            return types.SimpleNamespace(returncode=now['ffmpeg'], stdout='', stderr='')
+        with open(os.path.join(cwd, 'build', 'vp8-enc.cfg')) as f:
+            now['cfg'] = f.read()
+        for name, data in (('.ivf', b'stream'), ('-recon.yuv', now['recon'])):
+            with open(os.path.join(cwd, 'build', 'vp8-enc' + name), 'wb') as f:
+                f.write(data)
+        return types.SimpleNamespace(returncode=now['code'], stdout=now['says'], stderr='')
+    g.subprocess = types.SimpleNamespace(run=run, DEVNULL=0)
+    g.driven = lambda prog, wd, stream: ((['F'], now['decoded'], ''), None) if stream == b'stream' else (None, 'another stream')
+    g.judged = lambda wd, stream, alone, said, asked: now['judges'] if not alone else 'nobody is to be left out'
+
+    def judge(stream, yuv, decide, level, recon, tables):
+        now['asked'] = decide, level, recon
+        if now['choice']:
+            raise g.choices.Wrong(now['choice'])
+        return 40
+    g.choices.judge = judge
+    v = g.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=9)] * 3)
+
+    def told(v=v, **k):
+        now.clear()
+        now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, judges=None, choice=None, asked=None,
+                        says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 keys=40 sse_y=1 sse_u=1 sse_v=1 kept=0\n'), **k)
+        return g.case(v, 'enc')[2:]
+    expect(told() == ('MATCHED', '6 frames of 3 clips, 120 macroblocks judged'), 'the sound one: %s' % (told(),))
+    expect(now['asked'] == (9, -1, b''.join(pics)) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=9\n', 'as it was asked: %s' % now)
+    expect(g.everything([v])[2] == 'MATCHED', 'and enough of each kind: %s' % (g.everything([v]),))
+    for what, k, why in (('no clip', dict(ffmpeg=1), 'cannot judge'), ('half a clip', dict(source=7), 'cannot judge'), ('an encoder that fails', dict(code=1), 'exit 1'),
+                         ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 kept=0\n'), 'exit 0'),
+                         ('one that takes more and more', dict(says='SUMMARY frames=2 kept=8\n'), '8 bytes more'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
+                         ('a picture less', dict(decoded=sums[:1]), 'has 1 pictures'), ('a reconstruction less', dict(recon=pics[0]), 'the encoder 1'),
+                         ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1')):
+        got = told(**k)
+        expect(got[0] == 'REGRESSED' and why in got[1], '%s: %s' % (what, got))
+    expect(told(v=g.Owns('own-1', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)]))[0] == 'MATCHED' and now['asked'][0] == 15, 'all that it can decide is what it decides')
+    with open(os.path.join(at, 'had-own-0'), 'w') as f:
+        f.write('{"whole": 900, "sub": 900, "bare": 99, "keys": 900, "judged": 900}')
+    expect(g.everything([v])[2:] == ('REGRESSED', 'fewer than 100 of: bare'), 'a kind that is missing: %s' % (g.everything([v]),))
+    os.remove(os.path.join(at, 'had-own-0'))
+    expect(g.everything([v])[2] == 'REGRESSED', 'one that was not judged')
+    expect(len(g.owns()) == g.CASES['enc'] - 1 and len({str(c) for o in g.owns() for c in o.clips}) > 450, 'as many as there are to be, and not one of them twice')
+    there.clear()
+    expect(told()[0] == 'SKIPPED', 'without ffmpeg')
+
+
+@case
 def gate_vpx_streams(at):
     """what conformance-vp8.py and -vp9.py make of invalid files, of several streams in one and of clips that libvpx's encoder makes (0.11.4): each
     can go red, and what is no witness of anything is not a pass"""
@@ -1512,7 +1618,7 @@ def gate_vp8_command(at):
     for n in range(14):
         t.write('tests/vp8/seeds/s%d.ivf' % n, '')
     g.subprocess = types.SimpleNamespace(run=lambda how, **k: (open(how[-1], 'w').close(), types.SimpleNamespace(returncode=0))[1], DEVNULL=0)
-    g.PROG, g.PROG_BOOLS, g.vpx.TRACED = t.path('build/p'), t.path('build/q'), t.path('build/none')
+    g.PROG, g.PROG_BOOLS, g.PROG_AGAIN, g.PROG_ENC, g.vpx.TRACED = (t.path('build/' + x) for x in ('p', 'q', 'r', 's', 'none'))
     g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n) for n in range(62)]
     g.case = lambda v, sec: (sec, v.name, 'MATCHED', '')
     g.lib.run = lambda jobs, n: [f(*a) for f, a in jobs]
@@ -1522,6 +1628,8 @@ def gate_vp8_command(at):
         had.append(len(cases))
         return 'random', 'random-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety, g.wraps = variety, lambda cases: True
+    g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
+    g.everything = lambda ran: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2], '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP8_CONF_')}
@@ -1536,7 +1644,7 @@ def gate_vp8_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

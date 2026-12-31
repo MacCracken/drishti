@@ -1,0 +1,110 @@
+# tests/vp8_write_long.tcyr — VP8's partitions where their sizes end (src/vp8_write.cyr vp8_write_frame; RFC 6386 9.1,
+# 9.5; 0.11.5): a first partition of 2^19 - 1 bytes and one of a byte more, and token partitions of more than 2^24.
+include "src/main.cyr"
+
+var Arena = 0;
+
+# A frame of cols x rows macroblocks, whose macroblocks are all alike: m the record, c its levels or 0 to skip them
+fn plain(s, old, cols, rows, m, c): i64 {
+    var f = alloc(VP8F_SIZE);
+    dr_fill(f, 0, VP8F_SIZE);
+    store64(f + VP8F_STATE, s);
+    store64(f + VP8F_OLD, old);
+    store64(f + VP8F_SHOW, 1);
+    store64(f + VP8F_W, cols * 16);
+    store64(f + VP8F_H, rows * 16);
+    if (cols == 1024) { store64(f + VP8F_W, 16383); }
+    store64(f + VP8F_COLS, cols);
+    store64(f + VP8F_ROWS, rows);
+    var n = (cols + 1) * (rows + 1);
+    store64(f + VP8F_MBS, alloc(n * VP8MB_SIZE));
+    dr_fill(load64(f + VP8F_MBS), 0, n * VP8MB_SIZE);
+    store64(f + VP8F_LEVELS, 0);
+    if (c != 0) { store64(f + VP8F_LEVELS, alloc(cols * rows * VP8TK_COEFS * 2)); }
+    store64(f + VP8F_MAP, alloc(n));
+    dr_fill(load64(f + VP8F_MAP), 0, n);
+    var y = 0;
+    while (y < rows) {
+        var x = 0;
+        while (x < cols) {
+            dr_copy(vp8_whole_mb(f, x, y), m, VP8MB_SIZE);
+            if (c != 0) { dr_copy(vp8_whole_levels(f, x, y), c, VP8TK_COEFS * 2); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return f;
+}
+# The first partition may have 2^19 - 1 bytes, a token partition 2^24 - 1 but for the last
+fn sizes() {
+    var s = alloc(VP8S_SIZE);
+    var old = alloc(VP8S_SIZE);
+    dr_fill(s, 0, VP8S_SIZE);
+    vp8_state_key(s);
+    dr_copy(old, s, VP8S_SIZE);
+    store64(s + VP8S_PARTS, 1);
+    store64(s + VP8S_SKIP, 1);
+    store64(s + VP8S_P_SKIP, 255);
+    store64(s + VP8S_KEEP, 1);
+    var m[96];   # bytes: a Vp8Mb
+    dr_fill(&m, 0, 96);
+    store8(&m + VP8MB_SKIP, 1);
+    var err = 0;
+    var len = 0;
+    # 1,024 x 372 skipped macroblocks of DC_PRED, 11 bits each, are not quite enough. With how many of them of TM_PRED
+    # in chroma are they?
+    var f = plain(s, old, 1024, 372, &m, 0);
+    var k = 0;
+    var scope = 0;
+    var lo = 1200;
+    var hi = 1500;
+    var most = 0;
+    var least = 0;
+    while (lo < hi) {   # (the first number of them that is too much, a bit or two each: between these two)
+        k = (lo + hi) >> 1;
+        var i = 0;
+        while (i < (1024 * 372)) {
+            store8(vp8_whole_mb(f, i & 1023, i >> 10) + VP8MB_UVMODE, VP8_TM_PRED * (i < k));
+            i = i + 1;
+        }
+        dr_arena_reset(Arena);
+        scope = dr_alloc_scope(Arena);
+        var out = vp8_write_frame(f, &len, &err);
+        dr_alloc_scope(scope);
+        if (out != 0) { lo = k + 1; most = (load8(out) | (load8(out + 1) << 8) | (load8(out + 2) << 16)) >> 5; }
+        else { hi = k; least = err; }
+    }
+    assert_eq(least, DR_ERR_OVERSIZE, "a first partition of 2^19 bytes is refused");
+    assert_eq(most, 0x7FFFF, "and one of a byte less is not");
+    # token partitions: every token a 0 that costs a byte, but for a block's last
+    var c = alloc(VP8TK_COEFS * 2);
+    dr_fill(c, 0, VP8TK_COEFS * 2);
+    k = 0;
+    while (k < 25) { store16(c + (k * 32) + 30, 1); k = k + 1; }
+    dr_fill(s + VP8S_PROBS + VP8P_COEF, 1, 1056);
+    store8(&m + VP8MB_SKIP, 0);
+    store64(s + VP8S_PARTS, 2);
+    f = plain(s, old, 1024, 96, &m, c);
+    dr_arena_reset(Arena);
+    scope = dr_alloc_scope(Arena);
+    var a = vp8_write_frame(f, &len, &err);
+    assert_eq((a == 0) + (err == DR_ERR_OVERSIZE), 2, "a token partition of 2^24 bytes that is not the last");
+    store64(s + VP8S_PARTS, 1);
+    a = vp8_write_frame(f, &len, &err);
+    dr_alloc_scope(scope);
+    assert_eq((a != 0) + (err == DR_OK), 2, "the last one may be");
+    assert_gt(len, 0x1FFFFFF, "...of twice as many");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    Arena = dr_arena_new(1 << 16);
+    assert_eq(vp8_tables() + vp8_write_tables(), DR_OK, "the tables");
+    test_group("partitions too long for their sizes");
+    sizes();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

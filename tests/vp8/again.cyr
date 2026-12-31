@@ -1,0 +1,100 @@
+# tests/vp8/again.cyr — a VP8 stream's frames read to what they say (Vp8Whole) and written again by src/vp8_write.cyr:
+# for programs/vp8-rewrite.cyr, which the gate gives other encoders' streams, and tests/vp8_write.tcyr. The includer has
+# src/main.cyr.
+
+var R_Dec = 0;       # a decoder, for its state, its bool decoders and what it keeps by the picture's size
+var R_Whole = 0;     # the Vp8Whole
+var R_Room = 0;      # the macroblocks there is room for in its records
+
+# A key frame's size: room for its records
+fn r_size(d, f, h): i64 {
+    var e = vp8_dec_size(d, h);
+    if (e != DR_OK) { return e; }
+    var cols = load64(d + VP8D_COLS);
+    var rows = load64(d + VP8D_ROWS);
+    var n = (cols + 1) * (rows + 1);
+    if (n > R_Room) {
+        R_Room = n;
+        store64(f + VP8F_MBS, alloc(n * VP8MB_SIZE));
+        store64(f + VP8F_LEVELS, alloc(n * VP8TK_COEFS * 2));
+        store64(f + VP8F_MAP, alloc(n));
+    }
+    dr_fill(load64(f + VP8F_MAP), 0, n);
+    store64(f + VP8F_W, vp8_hdr_width(h));
+    store64(f + VP8F_H, vp8_hdr_height(h));
+    store64(f + VP8F_X, vp8_hdr_hscale(h));
+    store64(f + VP8F_Y, vp8_hdr_vscale(h));
+    store64(f + VP8F_COLS, cols);
+    store64(f + VP8F_ROWS, rows);
+    return DR_OK;
+}
+# Every macroblock into its record, and its levels
+fn r_macroblocks(d, f): i64 {
+    var s = load64(d + VP8D_STATE);
+    var b = load64(d + VP8D_BOOLS);
+    var cols = load64(f + VP8F_COLS);
+    var rows = load64(f + VP8F_ROWS);
+    var wide = (cols + 1) * VP8MB_SIZE;
+    var ones[48];   # bytes: six factors of 1
+    var i = 0;
+    while (i < 6) { store64(&ones + (i * 8), 1); i = i + 1; }
+    dr_fill(load64(f + VP8F_MBS), 0, wide * (rows + 1));
+    dr_fill(load64(f + VP8F_LEVELS), 0, cols * rows * VP8TK_COEFS * 2);
+    dr_fill(load64(d + VP8D_ABOVE), 0, cols * 16);
+    var map = load64(f + VP8F_MAP);
+    var y = 0;
+    while (y < rows) {
+        var t = b + ((1 + (y & (load64(s + VP8S_PARTS) - 1))) * VBOOL_SIZE);
+        var left[16];   # bytes: 9 of them
+        store64(&left, 0);
+        store64(&left + 8, 0);
+        var x = 0;
+        while (x < cols) {
+            var m = vp8_whole_mb(f, x, y);
+            vp8_read_mb(s, b, m, m - wide, m - VP8MB_SIZE, m - wide - VP8MB_SIZE, map, x, y, cols, rows);
+            var mode = load8(m + VP8MB_YMODE);
+            var y2 = (mode != VP8_B_PRED) && (mode != VP8_SPLITMV);
+            var above = load64(d + VP8D_ABOVE) + (x * 16);
+            if (load8(m + VP8MB_SKIP) != 0) { vp8_no_tokens(above, &left, y2); }
+            else { vp8_read_tokens(t, s + VP8S_PROBS + VP8P_COEF, above, &left, y2, &ones, vp8_whole_levels(f, x, y)); }
+            map = map + 1;
+            x = x + 1;
+        }
+        if (vbool_dec_err(t) != DR_OK) { return vbool_dec_err(t); }
+        y = y + 1;
+    }
+    return vbool_dec_err(b);
+}
+# The frame at buf again: its bytes, *out_len of them
+fn r_frame(d, f, buf, len, out_len, out_err): i64 {
+    var h = vp8_parse_frame_hdr(buf, len, out_err);
+    if (h == 0) { return 0; }
+    var s = load64(d + VP8D_STATE);
+    vp8_state_end(s);   # (of the frame before: who has called may write that one once more)
+    if (vp8_hdr_key_frame(h) != 0) {
+        store64(out_err, r_size(d, f, h));
+        if (load64(out_err) != DR_OK) { return 0; }
+    }
+    store64(s + VP8S_KEY, vp8_hdr_key_frame(h));
+    store64(s + VP8S_VERSION, vp8_hdr_version(h));
+    if (vp8_hdr_key_frame(h) != 0) { vp8_state_key(s); }
+    dr_copy(load64(f + VP8F_OLD), s, VP8S_SIZE);
+    var p = buf + vp8_hdr_size(h);
+    var e = vp8_read_header(s, vbool_dec_start(load64(d + VP8D_BOOLS), p, vp8_hdr_part_size(h)));
+    if (e == DR_OK) { e = vp8_dec_partitions(d, p + vp8_hdr_part_size(h), buf + len); }
+    if (e == DR_OK) { e = r_macroblocks(d, f); }
+    store64(out_err, e);
+    if (e != DR_OK) { return 0; }
+    store64(f + VP8F_SHOW, vp8_hdr_show_frame(h));
+    return vp8_write_frame(f, out_len, out_err);
+}
+# What the two need, once. DR_OK, or DR_ERR_OOM
+fn r_begin(): i64 {
+    R_Dec = vp8_decoder_new();
+    R_Whole = alloc(VP8F_SIZE);
+    if ((R_Dec == 0) || (vp8_write_tables() != DR_OK)) { return DR_ERR_OOM; }
+    dr_fill(R_Whole, 0, VP8F_SIZE);
+    store64(R_Whole + VP8F_STATE, load64(R_Dec + VP8D_STATE));
+    store64(R_Whole + VP8F_OLD, alloc(VP8S_SIZE));
+    return DR_OK;
+}

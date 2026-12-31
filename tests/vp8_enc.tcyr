@@ -1,0 +1,374 @@
+# tests/vp8_enc.tcyr — VP8: the encoder (src/vp8_enc.cyr, 0.11.5).
+#
+# That its streams are VP8 and decode to its reconstruction is judged by libvpx and ffmpeg in `make conformance-vp8`
+# (section enc). What no decoder can judge is whether it chose well: a stream coded with the worse of two modes decodes
+# as well. So the streams of tests/vp8/encoded.cyr are pinned to the byte, each of which scripts/refs/vp8_enc_ref.py has
+# judged choice by choice, by the rules at the head of src/vp8_enc.cyr worked out again over a port of RFC 6386, and
+# whose pictures that port has made too. Beside them: what tokens cost by a table and by the bools themselves, what the
+# interface refuses and that a refusal changes nothing, a partition too long, the memory bound and every failed
+# allocation.
+include "src/main.cyr"
+include "tests/vp8/encoded.cyr"
+
+var Bad = 0;
+var Clips = 0;
+var Dec = 0;
+
+fn fold(x, v): i64 { return (x * 1000003) ^ v; }
+# the clips' rule: vp8_enc_ref.py mix, sample
+fn mix(x, y, s): i64 {
+    var v = ((x * 73856093) ^ (y * 19349663) ^ (s * 83492791)) & 0xFFFFFFFF;
+    return (((v * 2654435761) & 0xFFFFFFFF) >> 16) & 255;
+}
+fn sample(seed, p, kind, k, x, y, w): i64 {
+    var s = seed + (1000 * p);
+    var a = 1 + (seed % 7);
+    var b = 1 + (seed % 5);
+    var v = 0;
+    if (kind == 0) {
+        v = 40 + (x * a) + (y * b) + (mix(x, y, s + (7 * k)) % 5) + (90 * ((x + (y >> 1)) > (seed % w)));
+        if (v > 255) { return 255; }
+        return v;
+    }
+    if (kind == 1) { return mix(x, y, s + (7 * k)); }
+    if (kind == 2) {
+        v = 60 + (((x * a) + (y * b)) >> 2) + k;
+        if (v > 255) { return 255; }
+        return v;
+    }
+    if (kind == 3) { return mix(x, y, s + (7 * k)) * ((mix(y, x, s) & 3) == 0); }
+    var u = (4 * x) + (k * (((seed % 23) - 11) >>> (p > 0))) + 4096;
+    var t = (4 * y) + (k * (((seed % 17) - 8) >>> (p > 0))) + 4096;
+    var i = u >> 5;
+    var j = t >> 5;
+    u = u & 31;
+    t = t & 31;
+    var top = (mix(i, j, s) * (32 - u)) + (mix(i + 1, j, s) * u);
+    var low = (mix(i, j + 1, s) * (32 - u)) + (mix(i + 1, j + 1, s) * u);
+    return ((top * (32 - t)) + (low * t) + 512) >> 10;
+}
+fn picture(f, seed, kind, k): i64 {
+    var p = 0;
+    while (p < 3) {
+        var w = dr_frame_plane_width(f, p);
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < w) { dr_frame_set(f, p, x, y, sample(seed, p, kind, k, x, y, w)); x = x + 1; }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+# x over the samples of a picture as it is shown
+fn seen(x, f): i64 {
+    var c = 0;
+    while (c < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var i = 0;
+            while (i < dr_frame_plane_width(f, c)) { x = fold(x, dr_frame_get(f, c, i, y)); i = i + 1; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return x;
+}
+
+fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, bytes, sum,
+    pics): i64 {
+    var err = 0;
+    var e = vp8_encoder_new(q, decide, &err);
+    var set = vp8_encoder_set_loop_filter(e, level, sharp) + vp8_encoder_set_partitions(e, parts);
+    set = set + vp8_encoder_set_version(e, version) + vp8_encoder_set_key_interval(e, keyint);
+    assert_eq(set, DR_OK, "a clip's settings");
+    var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    var x = 7;
+    var y = 7;
+    var n = 0;
+    var k = 0;
+    vp8_decoder_reset(Dec);
+    while (k < frames) {
+        picture(src, seed, kind, k);
+        if (qstep != 0) { vp8_encoder_set_q(e, (q + (k * qstep)) % 128); }
+        if ((k > 0) && (k == force)) { vp8_encoder_force_key(e); }
+        var len = 0;
+        var rec = 0;
+        var out = vp8_encoder_encode(e, src, &len, &rec, &err);
+        if (out == 0) { assert_eq(err, DR_OK, "a clip is coded"); return 0; }
+        var i = 0;
+        while (i < len) { x = fold(x, load8(out + i)); i = i + 1; }
+        n = n + len;
+        y = seen(y, rec);
+        # drishti's own decoder has the same picture
+        var f = vp8_decoder_decode(Dec, out, len, &err);
+        if ((f == 0) || (seen(7, f) != seen(7, rec))) { Bad = Bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(n, bytes, "a clip's bytes: how many");
+    assert_eq(x, sum, "...and which");
+    assert_eq(y, pics, "...and its pictures");
+    assert_eq(vp8_encoder_count(e), frames, "...and that it says so");
+    Clips = Clips + 1;
+    return 0;
+}
+
+# What a block's tokens cost by the table is what the bools cost that say them, for every kind of level, every place
+# they begin and end at, and what lies beside the block
+fn costs() {
+    test_group("what tokens cost");
+    var probs = alloc(1056);
+    var c = alloc(4096);
+    var lev = alloc(32);
+    var w[32];
+    dr_fill(&w, 0, 32);
+    var bad = 0;
+    var tokens = 0;
+    var t = 0;
+    while (t < 4000) {
+        var i = 0;
+        if ((t & 127) == 0) {
+            while (i < 1056) {
+                store8(probs + i, mix(i, t, 1));
+                if (t == 0) { store8(probs + i, load8(VP8_T + VP8T_COEF + i)); }
+                i = i + 1;
+            }
+            vp8_costs_set(c, probs);
+        }
+        var type = t & 3;
+        var first = type == 0;
+        var near = mix(t, 1, 2) % 3;
+        var end = mix(t, 2, 2) % 17;
+        var places = 0;
+        dr_fill(lev, 0, 32);
+        i = first;
+        while (i < end) {
+            var size = mix(t, i, 3) % 13;       # 0 and 1 often, and each of the sizes that tokens have
+            var a = 0;
+            if (size > 3) { a = 1; }
+            if (size > 6) { a = (1 << (size - 6)) + (mix(t, i, 4) % (1 << (size - 6))); }
+            if (size == 12) { a = 67 + ((mix(t, i, 5) * 8) + (mix(t, i, 6) & 7)); }
+            if (a != 0) { places = places | (1 << i); }
+            if ((mix(t, i, 7) & 1) != 0) { a = 0 - a; }
+            store16(lev + (((0xFEB7ADC963258410 >> (i * 4)) & 15) * 2), a);
+            i = i + 1;
+        }
+        store64(&w + VP8W_COST, 0);
+        vp8_write_block(&w, probs + (type * 264), first, near, lev);
+        if (vp8_block_cost(c + (type * 1024), first, near, lev, places) != load64(&w + VP8W_COST)) { bad = bad + 1; }
+        tokens = tokens + (places != 0);
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "a block's by the table and by its bools");
+    assert_gt(tokens, 3000, "(most of them have some)");
+    return 0;
+}
+
+fn refusals() {
+    test_group("what it refuses");
+    var err = 0;
+    assert_eq(vp8_encoder_new(0 - 1, 0, &err) + vp8_encoder_new(128, 0, &err), 0, "an index outside 0 to 127");
+    assert_eq(err, DR_ERR_BOUNDS, "...is out of bounds");
+    assert_eq(vp8_encoder_new(0, 0 - 1, &err) + vp8_encoder_new(0, VP8ENC_DECIDE_ALL + 1, &err), 0, "a bit too many");
+    var e = vp8_encoder_new(127, VP8ENC_DECIDE_ALL, &err);
+    assert_eq(err, DR_OK, "the last index is one");
+    var no = (vp8_encoder_set_q(e, 0 - 1) == DR_ERR_BOUNDS) + (vp8_encoder_set_q(e, 128) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_partitions(e, 0) == DR_ERR_BOUNDS) + (vp8_encoder_set_partitions(e, 3) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_partitions(e, 16) == DR_ERR_BOUNDS) + (vp8_encoder_set_version(e, 4) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_version(e, 0 - 1) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_loop_filter(e, 64, 0) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_loop_filter(e, 0 - 2, 0) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_loop_filter(e, 0, 8) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_loop_filter(e, 0, 0 - 1) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS);
+    assert_eq(no, 12, "settings past their ends");
+    no = (vp8_encoder_set_q(0, 1) == DR_ERR_BOUNDS) + (vp8_encoder_set_partitions(0, 1) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_version(0, 1) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_loop_filter(0, 1, 1) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_set_key_interval(0, 1) == DR_ERR_BOUNDS) + (vp8_encoder_force_key(0) == DR_ERR_BOUNDS);
+    no = no + (vp8_encoder_err(0) == DR_ERR_BOUNDS) + (vp8_encoder_count(0) == 0) + (vp8_encoder_last_key(0) == 0);
+    assert_eq(no + (vp8_encoder_mbs(0, 0) == 0), 10, "no encoder");
+    # pictures it does not take: the encoder goes on
+    var len = 5;
+    var rec = 5;
+    var good = dr_frame_new(20, 20, 3, 1, 1, 8, 0, &err);
+    picture(good, 3, 4, 0);
+    vp8_encoder_set_q(e, 40);
+    var deep = dr_frame_new(20, 20, 3, 1, 1, 10, 0, &err);
+    var grey = dr_frame_new(20, 20, 1, 0, 0, 8, 0, &err);
+    var full = dr_frame_new(20, 20, 3, 0, 0, 8, 0, &err);
+    var wide = dr_frame_new(20, 20, 3, 1, 0, 8, 0, &err);
+    var long = dr_frame_new(16384, 1, 3, 1, 1, 8, 0, &err);
+    var high = dr_frame_new(1, 16384, 3, 1, 1, 8, 0, &err);
+    var past = dr_frame_new(20, 20, 3, 1, 1, 8, 0, &err);
+    dr_frame_set(past, 1, 9, 9, 256);
+    var f = 0;
+    var i = 0;
+    no = 0;
+    while (i < 8) {
+        if (i == 0) { f = 0; }
+        if (i == 1) { f = deep; }
+        if (i == 2) { f = grey; }
+        if (i == 3) { f = full; }
+        if (i == 4) { f = wide; }
+        if (i == 5) { f = long; }
+        if (i == 6) { f = high; }
+        if (i == 7) { f = past; }
+        len = 5;
+        rec = 5;
+        no = no + (vp8_encoder_encode(e, f, &len, &rec, &err) == 0) + (err == DR_ERR_BOUNDS);
+        no = no + (len == 0) + (rec == 0);
+        i = i + 1;
+    }
+    assert_eq(no, 32, "another depth, planes, subsampling, a side too long, a sample past 255, none");
+    assert_eq(vp8_encoder_encode(0, good, &len, &rec, &err), 0, "no encoder to encode");
+    assert_eq(vp8_encoder_err(e), DR_OK, "...and none of it stops it");
+    assert_neq(vp8_encoder_encode(e, good, &len, 0, &err), 0, "the first picture (its reconstruction not asked for)");
+    assert_eq(vp8_encoder_set_version(e, 1), DR_ERR_BOUNDS, "the version is that of all");
+    var other = dr_frame_new(20, 22, 3, 1, 1, 8, 0, &err);
+    dr_frame_fill(other, 0, 1);
+    assert_eq(vp8_encoder_encode(e, other, &len, &rec, &err), 0, "a picture of another height");
+    other = dr_frame_new(22, 20, 3, 1, 1, 8, 0, &err);
+    assert_eq(vp8_encoder_encode(e, other, &len, &rec, &err), 0, "...of another width");
+    assert_eq(err, DR_ERR_BOUNDS, "...is refused");
+    assert_eq(vp8_encoder_count(e), 1, "one was coded");
+    assert_eq(vp8_encoder_mbs(e, 0) + vp8_encoder_mbs(e, 1), 4, "of four macroblocks");
+    assert_eq(vp8_encoder_mbs(e, 0 - 1) + vp8_encoder_mbs(e, VP8ENC_KINDS), 0, "...and of no other kinds");
+    return 0;
+}
+
+# A frame whose first partition may be of so many bytes and no more, or a token partition: it is coded with less in it
+# until it fits, and still decodes to what the encoder says
+fn long_ones() {
+    test_group("partitions that are too long");
+    var err = 0;
+    var src = dr_frame_new(96, 96, 3, 1, 1, 8, 0, &err);
+    picture(src, 5, 4, 0);
+    var lens[48];    # bytes: 6 i64
+    var i = 0;
+    while (i < 6) {
+        var e = vp8_encoder_new(20, VP8ENC_DECIDE_ALL, &err);
+        vp8_encoder_set_partitions(e, 1 + (i == 5));
+        var w = load64(e + VP8E_WHOLE);
+        if (i == 2) { store64(w + VP8F_FIRST, 60); }
+        if (i == 3) { store64(w + VP8F_FIRST, 3); }
+        if (i == 4) { store64(w + VP8F_TOKENS, 3); }   # (one partition, which is the last: no limit)
+        if (i == 5) { store64(w + VP8F_TOKENS, 300); }
+        if (i == 1) { store64(w + VP8F_FIRST, load64(&lens) - 1); }
+        var len = 0;
+        var rec = 0;
+        var out = vp8_encoder_encode(e, src, &len, &rec, &err);
+        if (i == 3) {
+            assert_eq((out == 0) + (err == DR_ERR_OVERSIZE), 2, "3 bytes hold no header");
+            assert_eq(vp8_encoder_err(e), DR_ERR_OVERSIZE, "...which is an error");
+            assert_eq(vp8_encoder_encode(e, src, &len, &rec, &err), 0, "...and that stops it");
+        } else {
+            var first = (load8(out) | (load8(out + 1) << 8) | (load8(out + 2) << 16)) >> 5;
+            store64(&lens + (i * 8), first);
+            vp8_decoder_reset(Dec);
+            var f = vp8_decoder_decode(Dec, out, len, &err);
+            if ((f == 0) || (seen(7, f) != seen(7, rec))) { Bad = Bad + 1; }
+            if (i == 5) {
+                assert_eq(load64(load64(Dec + VP8D_STATE) + VP8S_PARTS), 1, "one token partition: two were too long");
+            }
+        }
+        i = i + 1;
+    }
+    assert_gt(load64(&lens), load64(&lens + 8), "a byte less than it takes: it takes less");
+    assert_gt(61, load64(&lens + 16), "60 bytes at the most");
+    assert_eq(load64(&lens + 32), load64(&lens), "the last token partition is as long as it is");
+    return 0;
+}
+
+# What an encoder keeps is taken with its first pictures: behind the largest frame it codes it takes no more, and what
+# it has is bounded by the picture. In a caller's allocation scope all of it is the scope's
+fn memory() {
+    test_group("memory");
+    var err = 0;
+    var src = dr_frame_new(80, 64, 3, 1, 1, 8, 0, &err);
+    var before = dr_alloc_global_bytes();
+    var e = vp8_encoder_new(0, VP8ENC_DECIDE_ALL, &err);
+    var len = 0;
+    var rec = 0;
+    var k = 0;
+    while (k < 12) {
+        picture(src, 5, 1 + (3 * (k & 1)), k);
+        if (k == 2) { before = dr_alloc_global_bytes() - before; Taken = dr_alloc_global_bytes(); }
+        vp8_encoder_set_q(e, k * 11);
+        vp8_encoder_set_partitions(e, 1 << (k & 3));
+        if (vp8_encoder_encode(e, src, &len, &rec, &err) == 0) { Bad = Bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(dr_alloc_global_bytes(), Taken, "twelve frames, and nothing is taken behind the second");
+    # a luma sample: 6 bytes of samples in the source and the picture the filter is tried on, 12 in four frames, 3.5 of
+    # levels and records; and what does not grow with the picture, 64 KiB and more of working memory
+    assert_gt(500000, before, "less than half a megabyte for 80 x 64");
+    var al = arena_allocator(1 << 22);
+    alloc_push(al);
+    dr_fill(alloc(1 << 21), 0xA5, 1 << 21);
+    arena_reset(allocator_state(al));
+    e = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
+    var out = vp8_encoder_encode(e, src, &len, &rec, &err);
+    var sum = 7;
+    k = 0;
+    while (k < len) { sum = fold(sum, load8(out + k)); k = k + 1; }
+    alloc_pop();
+    e = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
+    out = vp8_encoder_encode(e, src, &len, &rec, &err);
+    k = 0;
+    var again = 7;
+    while (k < len) { again = fold(again, load8(out + k)); k = k + 1; }
+    assert_eq(sum, again, "in memory that was used the frame is the same");
+    return 0;
+}
+var Taken = 0;
+var Small = 0;   # a picture for the sweep
+
+fn oom_op(a): i64 {
+    var err = 0;
+    var e = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
+    if (e == 0) { return err; }
+    vp8_encoder_set_partitions(e, 2);
+    var len = 0;
+    var rec = 0;
+    var k = 0;
+    while (k < 2) {
+        if (vp8_encoder_encode(e, Small, &len, &rec, &err) == 0) {
+            if ((len != 0) || (rec != 0) || (vp8_encoder_err(e) != err)) { return 0 - 1; }
+            return err;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn oom() {
+    test_group("out of memory");
+    var err = 0;
+    Small = dr_frame_new(18, 34, 3, 1, 1, 8, 0, &err);
+    picture(Small, 9, 4, 0);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure is DR_ERR_OOM, and stays");
+    assert_gt(n, 40, "...over every allocation of two frames");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    Dec = vp8_decoder_new();
+    assert_eq(vp8_enc_tables(), DR_OK, "the tables");
+    costs();
+    test_group("clips, each choice judged");
+    var n = ve_clips();
+    assert_eq(Clips, n, "as many as there are");
+    refusals();
+    long_ones();
+    memory();
+    oom();
+    assert_eq(Bad, 0, "every picture is what drishti's decoder makes");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);
