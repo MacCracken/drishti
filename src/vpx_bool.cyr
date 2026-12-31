@@ -57,7 +57,9 @@
 # input the algorithm has not used yet, its 8 bits and AHEAD more behind them,
 # read some bytes at a time. So the split is held against VALUE where the 8
 # bits stand, SPLIT << AHEAD, and a shift only takes from AHEAD. What the
-# window holds is always less than range << AHEAD.
+# window holds is always less than range << AHEAD; but where the data begin
+# with a byte of 255, which no encoder writes. What bools such data give is
+# said nowhere; here they end with the data like any other.
 #
 # VBOOL_TRACE, defined where src/main.cyr is included from (the gate's driver,
 # the suites), has every bool written to the trace (src/trace.cyr) as a word:
@@ -115,6 +117,7 @@ fn vbool_dec_init(buf, len): i64 {
 # has_error is set at once), so the caller sees a clean error, not garbage
 # bools. A 1-byte one is legal (VP9 9.2.1 init_bool: BoolMaxBits is 0). d.
 fn vbool_dec_start(d, buf, len): i64 {
+    if (load8(&VBOOL_SHIFT + 1) == 0) { vbool_shifts(); }
     store64(d + VBOOL_BUF, buf);
     store64(d + VBOOL_LEN, len);
     store64(d + VBOOL_POS, 0);
@@ -139,6 +142,14 @@ fn vbool_dec_refill(d): i64 {
         store64(d + VBOOL_VALUE, 0);
         store64(d + VBOOL_AHEAD, n + 48);
         return 0;
+    }
+    if ((end - p) >= 8) {   # six bytes at once, the first of them on top
+        var w = load64(p);
+        w = ((w & 0x00FF00FF00FF00FF) << 8) | ((w >> 8) & 0x00FF00FF00FF00FF);
+        w = ((w & 0x0000FFFF0000FFFF) << 16) | ((w >> 16) & 0x0000FFFF0000FFFF);
+        v = (v << 48) | (((w << 32) | (w >> 32)) >> 16);
+        p = p + 6;
+        n = n + 48;
     }
     while ((n < 40) && (p < end)) {
         v = (v << 8) | load8(p);
@@ -185,6 +196,21 @@ fn vbool_dec_rest_is_zero(d): i64 {
     return 1;
 }
 
+# How many shifts bring a range back to 128 or more, by the range, a byte each (0.11.4): looked up, for a branch on it
+# is one that nothing can foresee. Who reads many bools in a row keeps the range, the window and its AHEAD in locals of
+# his own, and does what vbool_dec_bool does (vbool_dec_bits, vp8_read_tokens, vp9_read_tokens).
+var VBOOL_SHIFT[32];   # 256 bytes: 32 i64
+fn vbool_shifts(): i64 {
+    var i = 1;
+    while (i < 256) {
+        var n = 0;
+        while ((i << n) < 128) { n = n + 1; }
+        store8(&VBOOL_SHIFT + i, n);
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Decode one bool with the given 8-bit probability-of-zero (0..255).
 # RFC 6386 7.3 bool_decode():
 #   split = 1 + (((range - 1) * prob) >> 8)
@@ -196,31 +222,222 @@ fn vbool_dec_rest_is_zero(d): i64 {
 # DR_ERR_TRUNCATED. The CURRENT call's bool was resolved before renorm and is
 # still returned (module-header policy); later calls return 0.
 fn vbool_dec_bool(d, prob): i64 {
-    if ((prob & (0 - 256)) != 0) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
+    if ((prob >> 8) != 0) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
     var range = load64(d + VBOOL_RANGE);
     var n = load64(d + VBOOL_AHEAD);
     var v = load64(d + VBOOL_VALUE);
-    var split = 1 + (((range - 1) * prob) >> 8);
-    var cut = split << n;
+    var split = (((range - 1) * prob) >> 8) + 1;
     var bit = 0;
-    if (v < cut) {
-        range = split;
-    } else {
+    if (v < (split << n)) { range = split; }
+    else {
         bit = 1;
         range = range - split;
-        store64(d + VBOOL_VALUE, v - cut);
+        store64(d + VBOOL_VALUE, v - (split << n));
     }
     #ifdef VBOOL_TRACE
     dr_tr_word(bit | (prob << 1) | (load64(d + VBOOL_WHO) << 9));
     #endif
-    while (range < 128) {
-        range = range << 1;
-        n = n - 1;
-    }
-    store64(d + VBOOL_RANGE, range);
+    var s = load8(&VBOOL_SHIFT + range);
+    n = n - s;
+    store64(d + VBOOL_RANGE, range << s);
     store64(d + VBOOL_AHEAD, n);
     if (n < 0) { vbool_dec_refill(d); }
     return bit;
+}
+
+# n bools, 1 to 8, as a number, the first its highest bit, by the probabilities in p, a byte each, the first in the
+# lowest (0.11.4)
+fn vbool_dec_bits(d, p, n): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var out = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (1) {
+        var split = (((range - 1) * (p & 255)) >> 8) + 1;
+        var past = v - (split << at);
+        out = out << 1;
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        #ifdef VBOOL_TRACE
+        dr_tr_word((out & 1) | ((p & 255) << 1) | who);
+        #endif
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        p = p >> 8;
+        n = n - 1;
+        if (n == 0) {   # (inside the loop, so that the first locals have registers: vp8_read_tokens)
+            store64(d + VBOOL_RANGE, range);
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            return out;
+        }
+    }
+    return 0;
+}
+
+# A value of a tree by the probabilities at p, a byte for each of its nodes (0.11.4; RFC 6386 8.1, VP9 9.3.3). tree: two
+# bytes a node, where a 0 and a 1 lead: to the node whose first byte is number n of them, or to the value v as 128 + v
+fn vbool_dec_tree(d, tree, p): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var n = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (1) {
+        var split = (((range - 1) * load8(p + (n >> 1))) >> 8) + 1;
+        var past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p + (n >> 1)) << 1) | who);
+        #endif
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            n = n + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        n = load8(tree + n);
+        if (n >= 128) {
+            store64(d + VBOOL_RANGE, range);
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            return n - 128;
+        }
+    }
+    return 0;
+}
+
+# A coefficient's token from two on, behind the bool that says so, as VP8 and VP9 have it alike (0.11.4; RFC 6386 13.2,
+# VP9 6.4.24 to 6.4.26): what it stands for, without its sign. p: the eight probabilities of its tree. Tokens 2, 3 and 4
+# are themselves; of the six ranges the bits behind them, by fixed probabilities, are on top of the first value: 5, 7,
+# 11, 19, 35 and 67. The last range has eight bits that both codecs have; before them n, 1 to 8, by the probabilities in
+# `high`, as vbool_dec_bits takes them; and before those `more`, at 255 each
+fn vbool_dec_large(d, p, high, n, more): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var out = 0;                              # the node of the tree (as in vbool_dec_tree), then the bits behind it
+    var odds = 0;                             # the probabilities of those, a byte each,
+    var bits = 1;                             # and how many are still to come
+    var split = 0;
+    var past = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (out < 128) {
+        split = (((range - 1) * load8(p + (out >> 1))) >> 8) + 1;
+        past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p + (out >> 1)) << 1) | who);
+        #endif
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        out = load8("\x02\x06\x82\x04\x83\x84\x08\x0A\x85\x86\x0C\x0E\x87\x88\x89\x8A" + out);
+    }
+    var token = out - 128;
+    var first = token;
+    if (token < 5) {
+        store64(d + VBOOL_RANGE, range);
+        store64(d + VBOOL_AHEAD, at);
+        store64(d + VBOOL_VALUE, v);
+        return token;
+    }
+    if (token == 5) { odds = 159; }
+    elif (token == 6) { first = 7; bits = 2; odds = 165 | (145 << 8); }
+    elif (token == 7) { first = 11; bits = 3; odds = 173 | (148 << 8) | (140 << 16); }
+    elif (token == 8) { first = 19; bits = 4; odds = 176 | (155 << 8) | (140 << 16) | (135 << 24); }
+    elif (token == 9) { first = 35; bits = 5; odds = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); }
+    else {
+        first = 67;
+        bits = more;
+        odds = 0xFFFFFFFF;
+        if (more == 0) { bits = n; odds = high; n = 0; }
+    }
+    out = 0;
+    while (1) {
+        split = (((range - 1) * (odds & 255)) >> 8) + 1;
+        past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | ((odds & 255) << 1) | who);
+        #endif
+        out = out << 1;
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        odds = odds >> 8;
+        bits = bits - 1;
+        if (bits == 0) {
+            if (token != 10) {
+                store64(d + VBOOL_RANGE, range);
+                store64(d + VBOOL_AHEAD, at);
+                store64(d + VBOOL_VALUE, v);
+                return first + out;
+            }
+            bits = n;                         # those of `high`, then the eight that are always there
+            odds = high;
+            if (n == 0) {
+                bits = 8;
+                odds = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48)
+                | (129 << 56);
+                token = 0;
+            }
+            n = 0;
+        }
+    }
+    return 0;
 }
 
 # Decode an n-bit unsigned literal (0 <= n <= 32), MSB-first, each bit

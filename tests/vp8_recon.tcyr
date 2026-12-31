@@ -163,8 +163,127 @@ fn inter(): i64 {
     }
     return part(2, "prediction by six taps and by two, whole, half inside and far outside");
 }
+var Limits = 0;   # VP8LL_SIZE bytes
+fn limits(limit, inner, high, whole): i64 {
+    store64(Limits + VP8LL_INNER, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(Limits + VP8LL_HEV, (high * VP8L_ONES) + VP8L_TOPS);
+    store64(Limits + VP8LL_LIMIT + (whole * 24), (limit * VP8L_ONES) + VP8L_TOPS);
+    store64(Limits + VP8LL_QUARTER + (whole * 24), ((limit >> 2) * VP8L_ONES) + VP8L_TOPS);
+    store64(Limits + VP8LL_LIMIT + 24 - (whole * 24), 0);   # (the other edges' is not asked for)
+    store64(Limits + VP8LL_QUARTER + 24 - (whole * 24), 0);
+    return 0;
+}
+# Four lines at once are what each of them is by itself: no lane of a word has to do with another. The lines are near
+# each other or far apart, and flat ones among them, which nothing is to change
+fn lanes(): i64 {
+    var all[64];    # bytes: eight words
+    var each[64];
+    var one[64];
+    var i = 0;
+    var bad = 0;
+    var moved = 0;
+    var still = 0;
+    while (i < 20000) {
+        var whole = below(2);
+        var simple = below(4) == 0;
+        var inner = below(64);
+        var limit = below(200);
+        var high = below(4);
+        if (below(2) != 0) { inner = 255; limit = 700; }
+        limits(limit, inner, high, whole);
+        var near = 1 + below(5 << below(6));
+        var c = 0;
+        var k = 0;
+        while (c < 4) {
+            var base = sample();
+            var step = below(3 * near) - near;
+            k = 0;
+            while (k < 8) {
+                store16(&all + (k * 8) + (c * 2), dr_clip3(0, 255, base + below(near) + (step * (k >> 2))));
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        c = 0;
+        while (c < 4) {
+            k = 0;
+            while (k < 8) { store64(&one + (k * 8), load16(&all + (k * 8) + (c * 2)) * VP8R_ONES); k = k + 1; }
+            if (simple) { vp8_loop_simple4(&one + 32, 8, Limits + VP8LL_LIMIT + (whole * 24)); }
+            else { vp8_loop_four(&one + 32, 8, whole, Limits); }
+            k = 0;
+            while (k < 8) { store16(&each + (k * 8) + (c * 2), load16(&one + (k * 8))); k = k + 1; }
+            c = c + 1;
+        }
+        k = 0;
+        c = 0;
+        while (k < 8) { c = c | (load64(&all + (k * 8)) ^ load64(&each + (k * 8))); k = k + 1; }
+        if (simple) { k = vp8_loop_simple4(&all + 32, 8, Limits + VP8LL_LIMIT + (whole * 24)); }
+        else { k = vp8_loop_four(&all + 32, 8, whole, Limits); }
+        if ((k == 0) && (c != 0)) { bad = bad + 1; }   # (it says that nothing changed)
+        if (c != 0) { moved = moved + 1; } else { still = still + 1; }
+        k = 0;
+        while (k < 8) { if (load64(&all + (k * 8)) != load64(&each + (k * 8))) { bad = bad + 1; } k = k + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "four places at once are what each is alone");
+    assert((moved > 5000) && (still > 2000), "(some change, and some do not)");
+    return 0;
+}
+# The transform of four columns at once is the one that takes every coefficient by itself, up to the largest it is for
+# and one beyond; and what is added to a block is taken from its coefficients
+fn ways(): i64 {
+    var c[32];
+    var p[32];
+    var q[32];
+    var i = 0;
+    var bad = 0;
+    var left = 0;
+    while (i < 20000) {
+        var k = 0;
+        var near = 1 << (1 + below(12));
+        while (k < 16) {
+            var v = below(near) - (near >> 1);
+            if (below(12) == 0) { v = 2047; }
+            if (below(12) == 0) { v = 0 - 2048; }
+            if (below(400) == 0) { v = 2048; }
+            if (below(400) == 0) { v = 0 - 2049; }
+            if (below(3) == 0) { v = 0; }
+            store16(&c + (k * 2), v);
+            store16(&p + (k * 2), sample());
+            k = k + 1;
+        }
+        if ((i & 7) == 0) { store64(&c + 8, 0); store64(&c + 24, 0); }   # (rows that are not there)
+        if ((i & 7) == 1) { store64(&c + 24, 0); }
+        if ((i & 7) == 2) { dr_fill(&c + 2, 0, 30); }
+        dr_copy(&q, &p, 32);
+        vp8_idct_any(&q, 8, &c);
+        vp8_block_add(&p, 8, &c, (i & 7) != 2);
+        k = 0;
+        while (k < 32) {
+            if (load64(&p + k) != load64(&q + k)) { bad = bad + 1; }
+            left = left | load64(&c + k);
+            k = k + 8;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "a transform by words is the one by samples");
+    assert_eq(left, 0, "and leaves no coefficient");
+    # a chroma vector's part (18.1): the sum of four over eight, to the nearest, a half away from 0
+    bad = 0;
+    i = 0 - 70;
+    while (i <= 70) {
+        var size = i;
+        var sign = 1;
+        if (i < 0) { size = 0 - i; sign = 0 - 1; }
+        if (vp8_uv_part(i) != (sign * ((size + 4) / 8))) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "a mean of four vectors is rounded away from 0");
+    return 0;
+}
 fn loops(): i64 {
     var line[16];   # bytes: eight samples about an edge
+    var four[64];
     var i = 0;
     while (i < 6000) {
         var whole = below(2);
@@ -190,15 +309,17 @@ fn loops(): i64 {
         var inner = 255;
         if (below(2) != 0) { inner = below(64); }
         var high = below(4);
-        if (kind == 0) {   # (sixteen places, all but the first over again: at another line)
-            var lines[256];
-            k = 0;
-            while (k < 16) { dr_copy(&lines + (k * 16), &line, 16); k = k + 1; }
-            vp8_loop_simple(&lines + 8, 2, 16, limit);
-            k = 1;
-            while (k < 16) { if (load64(&lines + (k * 16)) != load64(&lines)) { fold(1); } k = k + 1; }
-            dr_copy(&line, &lines, 16);
-        } else { vp8_loop_normal(&line + 8, 2, 16, 1, whole, limit, inner, high); }
+        k = 0;                                  # (the same at four places side by side)
+        while (k < 8) { store64(&four + (k * 8), load16(&line + (k * 2)) * VP8R_ONES); k = k + 1; }
+        limits(limit, inner, high, whole);
+        if (kind == 0) { vp8_loop_simple4(&four + 32, 8, Limits + VP8LL_LIMIT + (whole * 24)); }
+        else { vp8_loop_four(&four + 32, 8, whole, Limits); }
+        k = 0;
+        while (k < 8) {
+            if (load64(&four + (k * 8)) != (load16(&four + (k * 8)) * VP8R_ONES)) { fold(1); }
+            store16(&line + (k * 2), load64(&four + (k * 8)));
+            k = k + 1;
+        }
         fold_row(&line, 8);
         i = i + 1;
     }
@@ -237,7 +358,8 @@ fn levels(): i64 {
         store64(s + VP8S_SIMPLE, below(8) == 0);
         var any = below(4) > 0;
         store64(s + VP8S_KEY, below(2));
-        vp8_loop_mb(s, f, 1, 1, vp8_loop_byte(s, m, 0, any));
+        store64(Limits + VP8LL_LEVEL, 0);
+        vp8_loop_mb(s, f, 1, 1, vp8_loop_byte(s, m, 0, any), Limits);
         c = 0;
         while (c < 3) {
             y = 0;
@@ -294,6 +416,7 @@ fn factors(): i64 {
 
 fn main() {
     alloc_init();
+    Limits = alloc(VP8LL_SIZE);
     X = 1;
     test_group("the functions of a picture, at the ends of their ranges");
     transforms();
@@ -302,6 +425,8 @@ fn main() {
     loops();
     levels();
     factors();
+    lanes();
+    ways();
     return assert_summary();
 }
 

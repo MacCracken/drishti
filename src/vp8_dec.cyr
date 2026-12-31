@@ -239,6 +239,8 @@ fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
         return vp8_predict(v, v0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
     }
     var mvs = m + VP8MB_MVS;
+    var one = 0;
+    var two = 0;
     var i = 0;
     var across = 0;
     var down = 0;
@@ -251,23 +253,36 @@ fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
             i = i + 1;
         }
     } else {
-        while (i < 16) {
+        while (i < 16) {   # (two side by side by one vector are one prediction)
             across = (i & 3) * 4;
             down = (i >> 2) * 4;
-            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 4, 4,
-              load32(mvs + (i * 4)), version, work);
-            i = i + 1;
+            one = load32(mvs + (i * 4));
+            two = load32(mvs + (i * 4) + 4);
+            at = (down * stride) + (across * 2);
+            vp8_predict(p + at, y0, stride, pw, ph, x + across, y + down, 4 << (one == two), 4, one, version, work);
+            if (one != two) {
+                vp8_predict(p + at + 8, y0, stride, pw, ph, x + across + 4, y + down, 4, 4, two, version, work);
+            }
+            i = i + 2;
         }
     }
+    x = x >> 1;
+    y = y >> 1;
     i = 0;
-    while (i < 4) {
-        across = (i & 1) * 4;
-        down = (i >> 1) * 4;
-        var q = mvs + (down * 8) + (across * 2);   # the first of the four luma vectors over it
-        var w = vp8_uv_mv(load32(q), load32(q + 4), load32(q + 16), load32(q + 20), version);
-        at = (down * ss) + (across * 2);
-        vp8_predict(u + at, u0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
-        vp8_predict(v + at, v0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+    while (i < 2) {   # each by the four luma vectors over it
+        one = vp8_uv_mv(load32(mvs), load32(mvs + 4), load32(mvs + 16), load32(mvs + 20), version);
+        two = vp8_uv_mv(load32(mvs + 8), load32(mvs + 12), load32(mvs + 24), load32(mvs + 28), version);
+        across = 4 << (one == two);
+        vp8_predict(u, u0, ss, cw, ch, x, y, across, 4, one, version, work);
+        vp8_predict(v, v0, ss, cw, ch, x, y, across, 4, one, version, work);
+        if (one != two) {
+            vp8_predict(u + 8, u0, ss, cw, ch, x + 4, y, 4, 4, two, version, work);
+            vp8_predict(v + 8, v0, ss, cw, ch, x + 4, y, 4, 4, two, version, work);
+        }
+        mvs = mvs + 32;
+        u = u + (ss * 4);
+        v = v + (ss * 4);
+        y = y + 4;
         i = i + 1;
     }
     return 0;
@@ -315,10 +330,7 @@ fn vp8_dec_row(d, f, y): i64 {
               d + VP8D_FACTORS + (load8(map) * 48), c);
         }
         vp8_dec_predict(d, f, m, x, y, c, got);
-        if (got != 0) {
-            vp8_dec_residue(f, m, x, y, c, got);
-            dr_fill(c, 0, VP8TK_COEFS * 2);
-        }
+        if (got != 0) { vp8_dec_residue(f, m, x, y, c, got); }   # (the coefficients are all 0 again behind it)
         store8(loops, vp8_loop_byte(s, m, load8(map), got));
         m = m + VP8MB_SIZE;
         above = above + VP8MB_SIZE;

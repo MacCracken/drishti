@@ -1,0 +1,71 @@
+# drishti VP8 and VP9 decode benchmark (0.11.4) — decode an IVF file as fast as drishti can, as a player would and
+# writing nothing. Which of the two it is says the file's fourcc. Whether the pictures are right is not this program's
+# question: scripts/conformance-vp8.py and -vp9.py answer it.
+#
+# I/O contract (fixed paths, relative to the working directory, as the other harness programs):
+#   IN   build/bench-input.ivf
+#   stdout: "DECODE bytes=<n> pictures=<shown> decode_ns=<t>", then "SUMMARY ok" or "SUMMARY <why>".
+#     decode_ns is the decoder with its tables and its calls, without the reading of the file.
+#
+# Build: cyrius build programs/bench-vpx.cyr build/drishti-bench-vpx
+
+include "src/main.cyr"
+
+enum BenchVpxConst {
+    BVPX_MAX_INPUT = 67108864;   # 64 MiB
+}
+
+fn bvpx_puts(s): i64 { return print(s, strlen(s)); }
+# CLOCK_MONOTONIC in nanoseconds (clock_gettime, Linux syscall 228)
+fn bvpx_now(): i64 {
+    var ts[16];   # 16 bytes: a timespec
+    syscall(228, 1, &ts);
+    return (load64(&ts) * 1000000000) + load64(&ts + 8);
+}
+fn bvpx_stop(why: cstring): i64 {
+    bvpx_puts("SUMMARY ");
+    bvpx_puts(why);
+    bvpx_puts("\n");
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(BVPX_MAX_INPUT);
+    if (buf == 0) { return bvpx_stop("oom"); }
+    var n = file_read_all("build/bench-input.ivf", buf, BVPX_MAX_INPUT);
+    if (n <= 0) { return bvpx_stop("cannot-read-input"); }
+    if (n >= BVPX_MAX_INPUT) { return bvpx_stop("input-too-large"); }
+    var err = 0;
+    var r = dr_ivf_reader_init(buf, n, &err);
+    if (r == 0) { return bvpx_stop("no-ivf"); }
+    var codec = dr_ivf_hdr_fourcc(dr_ivf_reader_hdr(r));
+    if ((codec != 0x30385056) && (codec != 0x30395056)) { return bvpx_stop("neither-VP80-nor-VP90"); }
+    var nine = codec == 0x30395056;
+    var t = bvpx_now();
+    var d = 0;
+    if (nine) { d = vp9_decoder_new(); } else { d = vp8_decoder_new(); }
+    if (d == 0) { return bvpx_stop("oom"); }
+    var shown = 0;
+    var p = 0;
+    var len = 0;
+    var pts = 0;
+    while ((err == DR_OK) && (dr_ivf_next_frame(r, &p, &len, &pts) == DR_OK)) {
+        var f = 0;
+        if (nine) { f = vp9_decoder_decode(d, p, len, &err); } else { f = vp8_decoder_decode(d, p, len, &err); }
+        shown = shown + (f != 0);
+    }
+    t = bvpx_now() - t;
+    bvpx_puts("DECODE bytes=");
+    print_num(n);
+    bvpx_puts(" pictures=");
+    print_num(shown);
+    bvpx_puts(" decode_ns=");
+    print_num(t);
+    bvpx_puts("\n");
+    if (err != DR_OK) { return bvpx_stop("decode-error"); }
+    bvpx_puts("SUMMARY ok\n");
+    return 0;
+}
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -2905,6 +2905,29 @@ fn dr_frame_edge(base, ss, pw, ph, x0, y0, cols, rows, out, wide): i64 {
     return out;
 }
 
+# Four words of four samples of 16 bits, `fs` bytes apart, laid on their side: sample k of word i becomes sample i of
+# word k, `ts` bytes apart (0.11.4). How a filter over the edges between columns takes them as those between rows.
+fn dr_turn4(from, fs, to, ts): i64 {
+    var a = load64(from);
+    var b = load64(from + fs);
+    from = from + (fs << 1);
+    var c = load64(from);
+    var d = load64(from + fs);
+    var m = 0x0000FFFF0000FFFF;
+    var x = ((a >> 16) ^ b) & m;   # samples 1 and 3 of a and 0 and 2 of b change places
+    b = b ^ x;
+    a = a ^ (x << 16);
+    x = ((c >> 16) ^ d) & m;
+    d = d ^ x;
+    c = c ^ (x << 16);
+    store64(to, (a << 32 >> 32) | (c << 32));
+    store64(to + ts, (b << 32 >> 32) | (d << 32));
+    to = to + (ts << 1);
+    store64(to, (a >> 32) | (c >> 32 << 32));
+    store64(to + ts, (b >> 32) | (d >> 32 << 32));
+    return 0;
+}
+
 # f's VISIBLE samples and depths into g, a frame of its size, planes and subsampling that the caller has: how a picture
 # is kept whose owner reuses it, without taking memory for each. DR_OK; DR_ERR_BOUNDS for another shape, g as it was.
 fn dr_frame_copy(g, f): i64 {
@@ -72469,7 +72492,9 @@ fn h265_decoder_flush(d): i64 {
 # input the algorithm has not used yet, its 8 bits and AHEAD more behind them,
 # read some bytes at a time. So the split is held against VALUE where the 8
 # bits stand, SPLIT << AHEAD, and a shift only takes from AHEAD. What the
-# window holds is always less than range << AHEAD.
+# window holds is always less than range << AHEAD; but where the data begin
+# with a byte of 255, which no encoder writes. What bools such data give is
+# said nowhere; here they end with the data like any other.
 #
 # VBOOL_TRACE, defined where src/main.cyr is included from (the gate's driver,
 # the suites), has every bool written to the trace (src/trace.cyr) as a word:
@@ -72527,6 +72552,7 @@ fn vbool_dec_init(buf, len): i64 {
 # has_error is set at once), so the caller sees a clean error, not garbage
 # bools. A 1-byte one is legal (VP9 9.2.1 init_bool: BoolMaxBits is 0). d.
 fn vbool_dec_start(d, buf, len): i64 {
+    if (load8(&VBOOL_SHIFT + 1) == 0) { vbool_shifts(); }
     store64(d + VBOOL_BUF, buf);
     store64(d + VBOOL_LEN, len);
     store64(d + VBOOL_POS, 0);
@@ -72551,6 +72577,14 @@ fn vbool_dec_refill(d): i64 {
         store64(d + VBOOL_VALUE, 0);
         store64(d + VBOOL_AHEAD, n + 48);
         return 0;
+    }
+    if ((end - p) >= 8) {   # six bytes at once, the first of them on top
+        var w = load64(p);
+        w = ((w & 0x00FF00FF00FF00FF) << 8) | ((w >> 8) & 0x00FF00FF00FF00FF);
+        w = ((w & 0x0000FFFF0000FFFF) << 16) | ((w >> 16) & 0x0000FFFF0000FFFF);
+        v = (v << 48) | (((w << 32) | (w >> 32)) >> 16);
+        p = p + 6;
+        n = n + 48;
     }
     while ((n < 40) && (p < end)) {
         v = (v << 8) | load8(p);
@@ -72597,6 +72631,21 @@ fn vbool_dec_rest_is_zero(d): i64 {
     return 1;
 }
 
+# How many shifts bring a range back to 128 or more, by the range, a byte each (0.11.4): looked up, for a branch on it
+# is one that nothing can foresee. Who reads many bools in a row keeps the range, the window and its AHEAD in locals of
+# his own, and does what vbool_dec_bool does (vbool_dec_bits, vp8_read_tokens, vp9_read_tokens).
+var VBOOL_SHIFT[32];   # 256 bytes: 32 i64
+fn vbool_shifts(): i64 {
+    var i = 1;
+    while (i < 256) {
+        var n = 0;
+        while ((i << n) < 128) { n = n + 1; }
+        store8(&VBOOL_SHIFT + i, n);
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Decode one bool with the given 8-bit probability-of-zero (0..255).
 # RFC 6386 7.3 bool_decode():
 #   split = 1 + (((range - 1) * prob) >> 8)
@@ -72608,31 +72657,222 @@ fn vbool_dec_rest_is_zero(d): i64 {
 # DR_ERR_TRUNCATED. The CURRENT call's bool was resolved before renorm and is
 # still returned (module-header policy); later calls return 0.
 fn vbool_dec_bool(d, prob): i64 {
-    if ((prob & (0 - 256)) != 0) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
+    if ((prob >> 8) != 0) { return vbool_dec_fail(d, DR_ERR_BOUNDS); }
     var range = load64(d + VBOOL_RANGE);
     var n = load64(d + VBOOL_AHEAD);
     var v = load64(d + VBOOL_VALUE);
-    var split = 1 + (((range - 1) * prob) >> 8);
-    var cut = split << n;
+    var split = (((range - 1) * prob) >> 8) + 1;
     var bit = 0;
-    if (v < cut) {
-        range = split;
-    } else {
+    if (v < (split << n)) { range = split; }
+    else {
         bit = 1;
         range = range - split;
-        store64(d + VBOOL_VALUE, v - cut);
+        store64(d + VBOOL_VALUE, v - (split << n));
     }
     #ifdef VBOOL_TRACE
     dr_tr_word(bit | (prob << 1) | (load64(d + VBOOL_WHO) << 9));
     #endif
-    while (range < 128) {
-        range = range << 1;
-        n = n - 1;
-    }
-    store64(d + VBOOL_RANGE, range);
+    var s = load8(&VBOOL_SHIFT + range);
+    n = n - s;
+    store64(d + VBOOL_RANGE, range << s);
     store64(d + VBOOL_AHEAD, n);
     if (n < 0) { vbool_dec_refill(d); }
     return bit;
+}
+
+# n bools, 1 to 8, as a number, the first its highest bit, by the probabilities in p, a byte each, the first in the
+# lowest (0.11.4)
+fn vbool_dec_bits(d, p, n): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var out = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (1) {
+        var split = (((range - 1) * (p & 255)) >> 8) + 1;
+        var past = v - (split << at);
+        out = out << 1;
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        #ifdef VBOOL_TRACE
+        dr_tr_word((out & 1) | ((p & 255) << 1) | who);
+        #endif
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        p = p >> 8;
+        n = n - 1;
+        if (n == 0) {   # (inside the loop, so that the first locals have registers: vp8_read_tokens)
+            store64(d + VBOOL_RANGE, range);
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            return out;
+        }
+    }
+    return 0;
+}
+
+# A value of a tree by the probabilities at p, a byte for each of its nodes (0.11.4; RFC 6386 8.1, VP9 9.3.3). tree: two
+# bytes a node, where a 0 and a 1 lead: to the node whose first byte is number n of them, or to the value v as 128 + v
+fn vbool_dec_tree(d, tree, p): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var n = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (1) {
+        var split = (((range - 1) * load8(p + (n >> 1))) >> 8) + 1;
+        var past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p + (n >> 1)) << 1) | who);
+        #endif
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            n = n + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        n = load8(tree + n);
+        if (n >= 128) {
+            store64(d + VBOOL_RANGE, range);
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            return n - 128;
+        }
+    }
+    return 0;
+}
+
+# A coefficient's token from two on, behind the bool that says so, as VP8 and VP9 have it alike (0.11.4; RFC 6386 13.2,
+# VP9 6.4.24 to 6.4.26): what it stands for, without its sign. p: the eight probabilities of its tree. Tokens 2, 3 and 4
+# are themselves; of the six ranges the bits behind them, by fixed probabilities, are on top of the first value: 5, 7,
+# 11, 19, 35 and 67. The last range has eight bits that both codecs have; before them n, 1 to 8, by the probabilities in
+# `high`, as vbool_dec_bits takes them; and before those `more`, at 255 each
+fn vbool_dec_large(d, p, high, n, more): i64 {
+    var range = load64(d + VBOOL_RANGE);
+    var at = load64(d + VBOOL_AHEAD);
+    var v = load64(d + VBOOL_VALUE);
+    var out = 0;                              # the node of the tree (as in vbool_dec_tree), then the bits behind it
+    var odds = 0;                             # the probabilities of those, a byte each,
+    var bits = 1;                             # and how many are still to come
+    var split = 0;
+    var past = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(d + VBOOL_WHO) << 9;
+    #endif
+    while (out < 128) {
+        split = (((range - 1) * load8(p + (out >> 1))) >> 8) + 1;
+        past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p + (out >> 1)) << 1) | who);
+        #endif
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        out = load8("\x02\x06\x82\x04\x83\x84\x08\x0A\x85\x86\x0C\x0E\x87\x88\x89\x8A" + out);
+    }
+    var token = out - 128;
+    var first = token;
+    if (token < 5) {
+        store64(d + VBOOL_RANGE, range);
+        store64(d + VBOOL_AHEAD, at);
+        store64(d + VBOOL_VALUE, v);
+        return token;
+    }
+    if (token == 5) { odds = 159; }
+    elif (token == 6) { first = 7; bits = 2; odds = 165 | (145 << 8); }
+    elif (token == 7) { first = 11; bits = 3; odds = 173 | (148 << 8) | (140 << 16); }
+    elif (token == 8) { first = 19; bits = 4; odds = 176 | (155 << 8) | (140 << 16) | (135 << 24); }
+    elif (token == 9) { first = 35; bits = 5; odds = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); }
+    else {
+        first = 67;
+        bits = more;
+        odds = 0xFFFFFFFF;
+        if (more == 0) { bits = n; odds = high; n = 0; }
+    }
+    out = 0;
+    while (1) {
+        split = (((range - 1) * (odds & 255)) >> 8) + 1;
+        past = v - (split << at);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | ((odds & 255) << 1) | who);
+        #endif
+        out = out << 1;
+        if (past < 0) { range = split; }
+        else {
+            v = past;
+            range = range - split;
+            out = out + 1;
+        }
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        at = at - split;
+        if (at < 0) {
+            store64(d + VBOOL_AHEAD, at);
+            store64(d + VBOOL_VALUE, v);
+            vbool_dec_refill(d);
+            at = load64(d + VBOOL_AHEAD);
+            v = load64(d + VBOOL_VALUE);
+        }
+        odds = odds >> 8;
+        bits = bits - 1;
+        if (bits == 0) {
+            if (token != 10) {
+                store64(d + VBOOL_RANGE, range);
+                store64(d + VBOOL_AHEAD, at);
+                store64(d + VBOOL_VALUE, v);
+                return first + out;
+            }
+            bits = n;                         # those of `high`, then the eight that are always there
+            odds = high;
+            if (n == 0) {
+                bits = 8;
+                odds = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48)
+                | (129 << 56);
+                token = 0;
+            }
+            n = 0;
+        }
+    }
+    return 0;
 }
 
 # Decode an n-bit unsigned literal (0 <= n <= 32), MSB-first, each bit
@@ -73658,18 +73898,10 @@ fn vp8_read_uvmode(b, p): i64 {
     if (vbool_dec_bool(b, (p >> 8) & 255) == 0) { return VP8_V_PRED; }
     return VP8_H_PRED + vbool_dec_bool(b, (p >> 16) & 255);
 }
-# bmode_tree by the nine probabilities at p
+# bmode_tree by the nine probabilities at p: B_DC, B_TM and B_VE each by one bool more; then B_HE, B_RD and B_VR, or
+# B_LD, B_VL, B_HD and B_HU
 fn vp8_read_bmode(b, p): i64 {
-    if (vbool_dec_bool(b, load8(p)) == 0) { return VP8_B_DC; }
-    if (vbool_dec_bool(b, load8(p + 1)) == 0) { return VP8_B_TM; }
-    if (vbool_dec_bool(b, load8(p + 2)) == 0) { return VP8_B_VE; }
-    if (vbool_dec_bool(b, load8(p + 3)) == 0) {
-        if (vbool_dec_bool(b, load8(p + 4)) == 0) { return VP8_B_HE; }
-        return VP8_B_RD + vbool_dec_bool(b, load8(p + 5));                       # B_RD_PRED, B_VR_PRED
-    }
-    if (vbool_dec_bool(b, load8(p + 6)) == 0) { return VP8_B_LD; }
-    if (vbool_dec_bool(b, load8(p + 7)) == 0) { return VP8_B_VL; }
-    return VP8_B_HD + vbool_dec_bool(b, load8(p + 8));                           # B_HD_PRED, B_HU_PRED
+    return vbool_dec_tree(b, "\x80\x02\x81\x04\x82\x06\x08\x0C\x83\x0A\x85\x86\x84\x0E\x87\x10\x88\x89", p);
 }
 
 # A key frame's macroblock: clause 11
@@ -73725,17 +73957,15 @@ fn vp8_read_mv_part(b, p): i64 {
     var a = 0;
     var i = 0;
     if (vbool_dec_bool(b, load8(p)) != 0) {
-        while (i < 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i + 1; }
-        i = 9;
-        while (i > 3) { a = a + (vbool_dec_bool(b, load8(p + 9 + i)) << i); i = i - 1; }
+        i = vbool_dec_bits(b, load32(p + 9), 3);     # bits 0, 1 and 2, then 9 to 4
+        a = load32(p + 15);
+        a = (a >> 24) | ((a >> 8) & 0xFF00) | ((a << 8) & 0xFF0000) | ((a & 255) << 24);
+        a = vbool_dec_bits(b, a | (load8(p + 14) << 32) | (load8(p + 13) << 40), 6) << 4;
+        a = a | (i >> 2) | (i & 2) | ((i & 1) << 2);
         if ((a & 0xfff0) == 0) { a = a + 8; }        # (8 to 15: bit 3 is 1, and is not coded)
         elif (vbool_dec_bool(b, load8(p + 12)) != 0) { a = a + 8; }
-    } else {
-        var node = 0;   # small_mvtree: three bools, each by those before it
-        var top = vbool_dec_bool(b, load8(p + 2));
-        if (top == 0) { node = p + 3; } else { node = p + 6; }
-        var mid = vbool_dec_bool(b, load8(node));
-        a = (top << 2) | (mid << 1) | vbool_dec_bool(b, load8(node + 1 + mid));
+    } else {   # small_mvtree
+        a = vbool_dec_tree(b, "\x02\x08\x04\x06\x80\x81\x82\x83\x0A\x0C\x84\x85\x86\x87", p + 2);
     }
     if (a == 0) { return 0; }
     if (vbool_dec_bool(b, load8(p + 1)) != 0) { return 0 - (a << 1); }
@@ -73990,111 +74220,215 @@ fn vp8_segment_factors(s, out): i64 {
     return 0;
 }
 
-# DCTextra (13.2): the bits behind dct_cat1 to dct_cat6, cat 0 to 5, on top of the range's first value
-fn vp8_read_extra(b, cat): i64 {
-    if (cat == 0) { return 5 + vbool_dec_bool(b, 159); }
-    if (cat == 1) {
-        var high = vbool_dec_bool(b, 165);
-        return 7 + (high << 1) + vbool_dec_bool(b, 145);
-    }
-    var p = 173 | (148 << 8) | (140 << 16);   # Pcat3
-    var v = 0;
-    var n = 3;
-    if (cat == 3) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); n = 4; }
-    if (cat == 4) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); n = 5; }
-    if (cat == 5) {   # Pcat6: eleven, the first three here
-        v = vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 243);
-        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
-        n = 8;
-    }
-    while (n > 0) {
-        v = (v << 1) + vbool_dec_bool(b, p & 255);
-        p = p >> 8;
-        n = n - 1;
-    }
-    return v + 3 + (2 << cat);   # 11, 19, 35, 67
-}
-
-# residual_block( ) (13.2, 13.3): a block's coefficients into c, those before `first` not coded. probs: of its type
-# [ 8 ][ 3 ][ 11 ]; ctx: how many of the blocks above and on the left have some; dc, ac: its factors. The place behind
-# the last token, 0 when there is none
-fn vp8_read_block(b, probs, ctx, first, dc, ac, c): i64 {
-    var bands = 0x7666666665463210;   # coeff_bands and zigzag, 4 bits a place
-    var zigzag = -92414186874371056;
-    var i = first;
-    var p = probs + (((i * 3) + ctx) * 11);   # (places 0 and 1 are of bands 0 and 1)
-    if (vbool_dec_bool(b, load8(p)) == 0) { return 0; }   # dct_eob
-    while (1) {
-        if (vbool_dec_bool(b, load8(p + 1)) == 0) {       # DCT_0: no end behind it
-            i = i + 1;
-            if (i == 16) { return 16; }
-            p = probs + (((bands >> (i * 4)) & 15) * 33);
-            continue;
-        }
-        var v = 1;
-        var next = 11;
-        if (vbool_dec_bool(b, load8(p + 2)) != 0) {
-            next = 22;
-            if (vbool_dec_bool(b, load8(p + 3)) == 0) {
-                v = 2;
-                if (vbool_dec_bool(b, load8(p + 4)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 5)); }
-            } elif (vbool_dec_bool(b, load8(p + 6)) == 0) {
-                v = vp8_read_extra(b, vbool_dec_bool(b, load8(p + 7)));
-            } else {
-                var high = vbool_dec_bool(b, load8(p + 8));
-                v = vp8_read_extra(b, 2 + (high << 1) + vbool_dec_bool(b, load8(p + 9 + high)));
-            }
-        }
-        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }
-        if (i == 0) { v = v * dc; } else { v = v * ac; }
-        store16(c + (((zigzag >> (i * 4)) & 15) * 2), v);
-        i = i + 1;
-        if (i == 16) { return 16; }
-        p = probs + (((bands >> (i * 4)) & 15) * 33) + next;
-        if (vbool_dec_bool(b, load8(p)) == 0) { return i; }
-    }
-    return 0;
-}
-
 # residual_data( ) (19.3) of a macroblock that has some. above, left: 9 bytes each, whether the blocks that border on it
 # have coefficients: 4 of Y, 2 of U, 2 of V, 1 of the last macroblock with a Y2 (13.3); they say it of this one behind
-# the call. y2: 1 where it has a Y2 block; f: its six factors; c: the coefficients, all 0 before. VP8TK_* of it
+# the call. y2: 1 where it has a Y2 block; f: its six factors; c: the coefficients, all 0 before. VP8TK_* of it.
+#
+# A block is residual_block( ) (13.2, 13.3), by the probabilities of its type [ 8 ][ 3 ][ 11 ]: by the place's band, and
+# by what came before: how many of the blocks above and on the left have some, then whether the last token was 0, 1 or
+# more. The bool decoder's state is in locals, and what vbool_dec_bool does with it is here for the four bools that most
+# tokens are made of.
+#
+# (Five locals live in registers: of those that last to the end of the outer loop the first five. So these are the
+# first, and what is done with them at the end is done inside it.)
 fn vp8_read_tokens(b, probs, above, left, y2, f, c): i64 {
+    var range = load64(b + VBOOL_RANGE);
+    var n = load64(b + VBOOL_AHEAD);
+    var v = load64(b + VBOOL_VALUE);
+    var i = 0;
+    var p = 0;
+    var split = 0;
+    var past = 0;                             # what of the window lies past the split: a bool of 0 where it is below 0
+    var x = 0;
+    var next = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(b + VBOOL_WHO) << 9;
+    #endif
     var got = 0;
-    var type = 3;
+    var k = 0;                                # the block: 0 to 23, but Y2 is first of all, as number 24
+    var odds = probs + 792;
     var first = 0;
-    var n = 0;
-    if (y2 != 0) {
-        n = vp8_read_block(b, probs + 264, load8(above + 8) + load8(left + 8), 0, load64(f + 16), load64(f + 24),
-          c + (VP8TK_Y2 * 2));
-        store8(above + 8, n > 0);
-        store8(left + 8, n > 0);
-        if (n > 0) { got = VP8TK_ANY; }
-        type = 0;
-        first = 1;
-    }
-    var odds = probs + (type * 264);
     var dc = load64(f);
     var ac = load64(f + 8);
-    var i = 0;
-    while (i < 24) {
-        var a = above + (i & 3);
-        var l = left + (i >> 2);
-        if (i >= 16) {   # U at 4 and 5, V at 6 and 7
-            if (i == 16) { odds = probs + 528; first = 0; dc = load64(f + 32); ac = load64(f + 40); }
-            a = above + 4 + ((i >> 1) & 2) + (i & 1);
-            l = left + 4 + ((i >> 1) & 2) + ((i >> 1) & 1);
-        }
-        n = vp8_read_block(b, odds, load8(a) + load8(l), first, dc, ac, c + (i * 32));
-        store8(a, n > 0);
-        store8(l, n > 0);
-        if (n > 0) { got = got | VP8TK_ANY; }
-        if (n > 1) { got = got | (1 << i); }
-        i = i + 1;
+    if (y2 != 0) {
+        k = 24;
+        odds = probs + 264;
+        dc = load64(f + 16);
+        ac = load64(f + 24);
     }
-    return got;
+    while (1) {
+        var above_at = above + (k & 3);
+        var left_at = left + (k >> 2);
+        if (k >= 16) {   # U at 4 and 5, V at 6 and 7, Y2 at 8
+            above_at = above + 4 + ((k >> 1) & 2) + (k & 1);
+            left_at = left + 4 + ((k >> 1) & 2) + ((k >> 1) & 1);
+            if (k == 24) { above_at = above + 8; left_at = left + 8; }
+        }
+        i = first;
+        p = odds + (((i * 3) + load8(above_at) + load8(left_at)) * 11);   # (places 0 and 1 are of bands 0 and 1)
+        while (1) {
+            split = (((range - 1) * load8(p)) >> 8) + 1;
+            past = v - (split << n);
+            if (past < 0) {                    # dct_eob
+                #ifdef VBOOL_TRACE
+                dr_tr_word((load8(p) << 1) | who);
+                #endif
+                range = split;
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+                break;
+            }
+            #ifdef VBOOL_TRACE
+            dr_tr_word(1 | (load8(p) << 1) | who);
+            #endif
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            while (1) {
+                split = (((range - 1) * load8(p + 1)) >> 8) + 1;
+                past = v - (split << n);
+                if (past >= 0) { break; }
+                #ifdef VBOOL_TRACE
+                dr_tr_word((load8(p + 1) << 1) | who);
+                #endif
+                range = split;                # DCT_0: no dct_eob behind it
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+                i = i + 1;
+                if (i == 16) { break; }
+                p = odds + (((0x7666666665463210 >> (i * 4)) & 15) * 33);   # coeff_bands, 4 bits a place
+            }
+            if (i == 16) { break; }
+            #ifdef VBOOL_TRACE
+            dr_tr_word(1 | (load8(p + 1) << 1) | who);
+            #endif
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            x = 1;
+            next = 11;
+            split = (((range - 1) * load8(p + 2)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 2) << 1) | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                next = 22;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            if (next == 22) {
+                store64(b + VBOOL_RANGE, range);
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                x = vbool_dec_large(b, p + 3, 254 | (254 << 8) | (243 << 16), 3, 0);   # (Pcat6: eleven)
+                range = load64(b + VBOOL_RANGE);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            if (i == 0) { x = x * dc; } else { x = x * ac; }
+            split = (range + 1) >> 1;         # the sign, at even odds
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | 256 | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                x = 0 - x;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store16(c + (k * 32) + (((0xFEB7ADC963258410 >> (i * 4)) & 15) * 2), x);   # zigzag
+            i = i + 1;
+            if (i == 16) { break; }
+            p = odds + (((0x7666666665463210 >> (i * 4)) & 15) * 33) + next;
+        }
+        # i: the place behind the last token
+        if (i > first) {
+            store8(above_at, 1);
+            store8(left_at, 1);
+            got = got | VP8TK_ANY;
+            if (i > 1) { got = got | (1 << k); }
+        } else {
+            store8(above_at, 0);
+            store8(left_at, 0);
+        }
+        k = k + 1;
+        if (k == 25) {
+            got = got & VP8TK_ANY;
+            k = 0;
+            odds = probs;
+            first = 1;
+            dc = load64(f);
+            ac = load64(f + 8);
+        } elif (k == 16) {
+            odds = probs + 528;
+            first = 0;
+            dc = load64(f + 32);
+            ac = load64(f + 40);
+        } elif (k == 24) {
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            return got;
+        }
+    }
+    return 0;
 }
 # A macroblock without coefficients (13.1): its borders say so, but that of Y2 only if it had one
 fn vp8_no_tokens(above, left, y2): i64 {
@@ -74129,9 +74463,17 @@ fn vp8_no_tokens(above, left, y2): i64 {
 enum Vp8Recon {
     VP8R_ONES  = 0x0001000100010001;
     VP8R_BYTES = 0x00FF00FF00FF00FF;
-    VP8R_SIGNS = 0x7FFF7FFF7FFF7FFF;   # all bits but each lane's top one
+    VP8R_TOPS  = 0x8000800080008000;   # each lane's top bit
+    VP8R_HIGHS = 0xFF00FF00FF00FF00;   # (a number for itself: the compiler multiplies where a product has bit 63)
     VP8R_WORK  = 2048;                 # bytes of working memory for a prediction: two blocks of 24 x 21 samples
     VP8R_ACROSS = 48;                  # bytes from a row to the next in it
+}
+
+# Lanes v of 0 to 32767, less `base` in each, cut to 0..255
+fn vp8_cut4(v, base): i64 {
+    v = v + VP8R_TOPS - (base * VP8R_ONES);
+    v = v & (((v >> 15) & VP8R_ONES) * 32767);
+    return (v | ((((v + (32512 * VP8R_ONES)) >> 15) & VP8R_ONES) * 255)) & VP8R_BYTES;
 }
 
 # ---- the transforms (14.3, 14.4)
@@ -74140,7 +74482,8 @@ enum Vp8Recon {
 #inline
 fn vp8_s16(v): i64 { return (v << 48) >>> 48; }
 
-# vp8_short_inv_walsh4x4_c: the 16 coefficients of Y2 at w become the first of each of the 16 blocks of luma at c
+# vp8_short_inv_walsh4x4_c: the 16 coefficients of Y2 at w become the first of each of the 16 blocks of luma at c, and
+# are 0 behind it
 fn vp8_inv_walsh(w, c): i64 {
     var t[128];   # bytes: 16 i64
     var i = 0;
@@ -74169,6 +74512,7 @@ fn vp8_inv_walsh(w, c): i64 {
         store16(to + 32, (e + d + 3) >>> 3);
         store16(to + 64, (a - b + 3) >>> 3);
         store16(to + 96, (d - e + 3) >>> 3);
+        store64(w + (i * 8), 0);
         i = i + 1;
     }
     return 0;
@@ -74183,8 +74527,9 @@ fn vp8_add(p, r): i64 {
     store16(p, v);
     return 0;
 }
-# short_idct4x4llm_c: the block of coefficients c, onto the samples at p, `stride` bytes from a row to the next
-fn vp8_idct_add(p, stride, c): i64 {
+# short_idct4x4llm_c: the block of coefficients c, whatever they are, onto the samples at p, `stride` bytes from a row
+# to the next
+fn vp8_idct_any(p, stride, c): i64 {
     var t[128];   # bytes: 16 i64
     var i = 0;
     while (i < 4) {
@@ -74220,32 +74565,136 @@ fn vp8_idct_add(p, stride, c): i64 {
     }
     return 0;
 }
+# ...four columns at a time, where each coefficient is in -2048..2047: then nothing that is stored in 16 bits is cut
+# there. One way of the transform over the words x0 to x3 at t, whose results are laid on their side for the other one;
+# after the second (last 1) they are ( x + 4 ) >> 3, 4096 more in each lane.
+#
+# A product by 35468 / 65536 and one by 85627 / 65536 (which is the sample itself and 20091 / 65536 of it) are made in
+# lanes of 32 bits, two at a time, of the samples with 8192 more; with what is added there they are 4434 and 10704 more
+# than they should be, and none is below 0.
+fn vp8_idct_way(t, last): i64 {
+    var c1 = 0;
+    var d1 = 0;
+    var x = load64(t + 8);
+    var e = 0;
+    var o = 0;
+    if (x != 0) {
+        x = x + (8192 * VP8R_ONES);
+        e = x & 0x0000FFFF0000FFFF;
+        o = (x >> 16) & 0x0000FFFF0000FFFF;
+        c1 = ((((e * 35468) + 0x0000800000008000) >> 16) & 0x0000FFFF0000FFFF)
+        + (((o * 35468) + 0x0000800000008000) & 0xFFFF0000FFFF0000) - (4434 * VP8R_ONES);
+        d1 = ((((e * 85627) + 0x0000A0000000A000) >> 16) & 0x0000FFFF0000FFFF)
+        + (((o * 85627) + 0x0000A0000000A000) & 0xFFFF0000FFFF0000) - (10704 * VP8R_ONES);
+    }
+    x = load64(t + 24);
+    if (x != 0) {
+        x = x + (8192 * VP8R_ONES);
+        e = x & 0x0000FFFF0000FFFF;
+        o = (x >> 16) & 0x0000FFFF0000FFFF;
+        c1 = c1 - ((((e * 85627) + 0x0000A0000000A000) >> 16) & 0x0000FFFF0000FFFF)
+        - (((o * 85627) + 0x0000A0000000A000) & 0xFFFF0000FFFF0000) + (10704 * VP8R_ONES);
+        d1 = d1 + ((((e * 35468) + 0x0000800000008000) >> 16) & 0x0000FFFF0000FFFF)
+        + (((o * 35468) + 0x0000800000008000) & 0xFFFF0000FFFF0000) - (4434 * VP8R_ONES);
+    }
+    x = load64(t) + load64(t + 16) + VP8R_TOPS + (4 * last * VP8R_ONES);
+    e = x - (2 * load64(t + 16));
+    o = x - d1;
+    x = x + d1;
+    d1 = e - c1;
+    c1 = e + c1;
+    if (last != 0) {
+        x = (x >> 3) & (8191 * VP8R_ONES);
+        c1 = (c1 >> 3) & (8191 * VP8R_ONES);
+        d1 = (d1 >> 3) & (8191 * VP8R_ONES);
+        o = (o >> 3) & (8191 * VP8R_ONES);
+    }
+    # dr_turn4 of x, c1, d1 and o; a lane is 32768 more behind the first way, and none behind the call
+    last = (1 - last) * VP8R_TOPS;
+    e = ((x >> 16) ^ c1) & 0x0000FFFF0000FFFF;
+    c1 = c1 ^ e;
+    x = x ^ (e << 16);
+    e = ((d1 >> 16) ^ o) & 0x0000FFFF0000FFFF;
+    o = o ^ e;
+    d1 = d1 ^ (e << 16);
+    store64(t, ((x << 32 >> 32) | (d1 << 32)) - last);
+    store64(t + 8, ((c1 << 32 >> 32) | (o << 32)) - last);
+    store64(t + 16, ((x >> 32) | (d1 >> 32 << 32)) - last);
+    store64(t + 24, ((c1 >> 32) | (o >> 32 << 32)) - last);
+    return 0;
+}
+# Lanes with a sign, each 32768 more or none of them, as a word that sums are made of: the sum of each times its place
+#inline
+fn vp8_signed(v): i64 { return (v ^ VP8R_TOPS) - VP8R_TOPS; }
+# a word of four samples at p and one of four residues, `more` in each lane so that none is below 0; cut to 0..255
+#inline
+fn vp8_onto(p, r, more): i64 {
+    r = load64(p) + r;
+    if ((r & VP8R_HIGHS) != (more * VP8R_ONES)) { r = vp8_cut4(r, more); }
+    return store64(p, r & VP8R_BYTES);
+}
+# The block of coefficients c onto the samples at p
+fn vp8_idct_add(p, stride, c): i64 {
+    var t[32];   # bytes: four words
+    var a = vp8_signed(load64(c));
+    var b = vp8_signed(load64(c + 8));
+    var d = vp8_signed(load64(c + 16));
+    var e = vp8_signed(load64(c + 24));
+    # (a lane outside has one of its upper four bits; it cannot hide behind what it borrows from the next)
+    var far = (a + (2048 * VP8R_ONES)) | (b + (2048 * VP8R_ONES)) | (d + (2048 * VP8R_ONES)) | (e + (2048 * VP8R_ONES));
+    if ((far & 0xF000F000F000F000) != 0) { return vp8_idct_any(p, stride, c); }
+    store64(&t, a);
+    store64(&t + 8, b);
+    store64(&t + 16, d);
+    store64(&t + 24, e);
+    vp8_idct_way(&t, 0);
+    vp8_idct_way(&t, 1);
+    vp8_onto(p, load64(&t), 4096);
+    p = p + stride;
+    vp8_onto(p, load64(&t + 8), 4096);
+    p = p + stride;
+    vp8_onto(p, load64(&t + 16), 4096);
+    return vp8_onto(p + stride, load64(&t + 24), 4096);
+}
 # The same for a block whose first coefficient alone is not 0: every residue is ( dc + 4 ) >> 3
 fn vp8_dc_add(p, stride, dc): i64 {
-    var r = (dc + 4) >>> 3;
-    if (r == 0) { return 0; }
-    var i = 0;
-    while (i < 4) {
-        vp8_add(p, r);
-        vp8_add(p + 2, r);
-        vp8_add(p + 4, r);
-        vp8_add(p + 6, r);
-        p = p + stride;
-        i = i + 1;
+    dc = (((dc + 4) >>> 3) + 4096) * VP8R_ONES;
+    if (dc == (4096 * VP8R_ONES)) { return 0; }
+    vp8_onto(p, dc, 4096);
+    p = p + stride;
+    vp8_onto(p, dc, 4096);
+    p = p + stride;
+    vp8_onto(p, dc, 4096);
+    return vp8_onto(p + stride, dc, 4096);
+}
+# The residue of the block whose coefficients are at c, onto the samples at p: many: 1 where others than the first may
+# not be 0. They are all 0 behind it
+fn vp8_block_add(p, stride, c, many): i64 {
+    if (many != 0) {
+        vp8_idct_add(p, stride, c);
+        store64(c, 0);
+        store64(c + 8, 0);
+        store64(c + 16, 0);
+        store64(c + 24, 0);
+        return 0;
     }
-    return 0;
+    var dc = load64(c);
+    if (dc == 0) { return 0; }
+    store64(c, 0);
+    return vp8_dc_add(p, stride, vp8_s16(dc));
 }
 # n x n blocks of residue, the first of which is number i of the macroblock, onto the samples at p. got: VP8TK_*
 fn vp8_residue(p, stride, n, c, i, got): i64 {
+    c = c + (i * 32);
+    got = got >> i;
     var y = 0;
     while (y < n) {
         var x = 0;
         while (x < n) {
-            var b = c + (i * 32);
-            if (((got >> i) & 1) != 0) { vp8_idct_add(p + (x * 8), stride, b); }
-            else { vp8_dc_add(p + (x * 8), stride, vp8_s16(load16(b))); }
+            vp8_block_add(p + (x * 8), stride, c, got & 1);
+            c = c + 32;
+            got = got >> 1;
             x = x + 1;
-            i = i + 1;
         }
         p = p + (stride * 4);
         y = y + 1;
@@ -74269,15 +74718,13 @@ fn vp8_intra(p, stride, n, mode, up, left): i64 {
     if (mode == VP8_TM_PRED) {
         var corner = load16(above - 2);
         while (y < n) {
-            var d = load16(p - 2) - corner;
+            var d = (load16(p - 2) - corner) * VP8R_ONES;
             x = 0;
             while (x < n) {
-                var v = load16(above + (x * 2)) + d;
-                if ((v & (0 - 256)) != 0) {
-                    if (v < 0) { v = 0; } else { v = 255; }
-                }
-                store16(p + (x * 2), v);
-                x = x + 1;
+                var t = load64(above + (x * 2)) + d;
+                if ((t & VP8R_HIGHS) != 0) { t = vp8_cut4(t + (256 * VP8R_ONES), 256); }
+                store64(p + (x * 2), t);
+                x = x + 4;
             }
             p = p + stride;
             y = y + 1;
@@ -74298,7 +74745,8 @@ fn vp8_intra(p, stride, n, mode, up, left): i64 {
         var sum = 0;
         var count = 0;
         if (up != 0) {
-            while (x < n) { sum = sum + load16(above + (x * 2)); x = x + 1; }
+            while (x < n) { sum = sum + load64(above + (x * 2)); x = x + 4; }
+            sum = (sum * VP8R_ONES) >> 48;     # (of all four lanes, in the upper one)
             count = n;
         }
         if (left != 0) {
@@ -74350,12 +74798,9 @@ fn vp8_intra_sub(p, stride, mode, e): i64 {
         r3 = r0;
     } elif (mode == VP8_B_TM) {
         while (i < 4) {
-            var d = load16(e + 6 - (i * 2)) - load16(e + 8);
-            var x = 0;
-            while (x < 4) {
-                store16(p + (x * 2), dr_clip3(0, 255, load16(e + 10 + (x * 2)) + d));
-                x = x + 1;
-            }
+            var x = load64(e + 10) + ((load16(e + 6 - (i * 2)) - load16(e + 8)) * VP8R_ONES);
+            if ((x & VP8R_HIGHS) != 0) { x = vp8_cut4(x + (256 * VP8R_ONES), 256); }
+            store64(p, x);
             p = p + stride;
             i = i + 1;
         }
@@ -74456,8 +74901,7 @@ fn vp8_intra_subs(p, stride, modes, up, left, last, c, got): i64 {
         else { store64(e + 18, 127 * VP8R_ONES); }
         store16(e + 26, load16(e + 24));
         vp8_intra_sub(s, stride, load8(modes + i), e);
-        if (((got >> i) & 1) != 0) { vp8_idct_add(s, stride, c + (i * 32)); }
-        else { vp8_dc_add(s, stride, vp8_s16(load16(c + (i * 32)))); }
+        vp8_block_add(s, stride, c + (i * 32), (got >> i) & 1);
         if ((i & 3) == 3) { p = p + (stride * 4); }
         i = i + 1;
     }
@@ -74477,19 +74921,19 @@ fn vp8_taps(m): i64 {
     if (m == 6) { return 1 | (8 << 8) | (36 << 16) | (108 << 24) | (11 << 32) | (2 << 40); }
     return (1 << 8) | (12 << 16) | (123 << 24) | (6 << 32);
 }
-# four samples of 64 + 0..255, some of them outside that, as 0..255
-fn vp8_cut(y): i64 {
-    var out = 0;
-    var i = 0;
-    while (i < 64) {
-        out = out | (dr_clip3(0, 255, ((y >> i) & 65535) - 64) << i);
-        i = i + 16;
-    }
-    return out;
+# The six-tap filter's sum of four samples, `more` in each lane so that none is below 0, as they are: >> 7 with
+# rounding, cut to 0..255. The sum then is 64 more than the sample; and 32704 more make bit 15, and none but the lower
+# eight beside it, of each that is in 0..255
+#inline
+fn vp8_six_sum(v): i64 {
+    return (((v + (8256 * VP8R_ONES)) >> 7) & (511 * VP8R_ONES)) + (32704 * VP8R_ONES);
 }
-# One pass of the six-tap filter over w x h samples (w a multiple of 4): from s, `from` bytes a row, `step` bytes from a
-# sample to the next one it filters over, to d
-fn vp8_six(d, to, s, from, step, w, h, m): i64 {
+# ...where one of them is outside that
+fn vp8_six_cut(v): i64 { return vp8_cut4(v - (32640 * VP8R_ONES), 128); }
+# One pass of it along rows, over w x h samples (w a multiple of 4): from s, `from` bytes a row, to d, `to` bytes a row
+fn vp8_six_across(d, to, s, from, w, h, m): i64 {
+    var x = 0;
+    var v = 0;
     var taps = vp8_taps(m);
     var t0 = taps & 255;
     var t1 = (taps >> 8) & 255;
@@ -74497,27 +74941,94 @@ fn vp8_six(d, to, s, from, step, w, h, m): i64 {
     var t3 = (taps >> 24) & 255;
     var t4 = (taps >> 32) & 255;
     var t5 = taps >> 40;
-    var wide = w * 2;
-    var y = 0;
-    while (y < h) {
-        var x = 0;
-        while (x < wide) {
-            var q = s + x;
-            var v = (load64(q) * t2) + (load64(q + step) * t3) + (8256 * VP8R_ONES);   # 8192 + 64
-            v = v - (load64(q - step) * t1) - (load64(q + (2 * step)) * t4);
-            if (t0 != 0) { v = v + (load64(q - (2 * step)) * t0) + (load64(q + (3 * step)) * t5); }
-            v = (v >> 7) & 0x01FF01FF01FF01FF;
-            # bit 15 of a lane: is it 64 or more, and is it 320 or more
-            var low = v + (0x7FC0 * VP8R_ONES);
-            var high = v + (0x7EC0 * VP8R_ONES);
-            if (((low & (high ^ (0 - 1))) | VP8R_SIGNS) == (0 - 1)) { v = v - (64 * VP8R_ONES); }
-            else { v = vp8_cut(v); }
-            store64(d + x, v);
-            x = x + 8;
+    from = from - (w * 2);
+    to = to - (w * 2);
+    while (h > 0) {
+        x = w;
+        while (x > 4) {                       # two words at a time
+            v = (load64(s) * t2) + (load64(s + 2) * t3) - (load64(s - 2) * t1) - (load64(s + 4) * t4);
+            if (t0 != 0) { v = v + (load64(s - 4) * t0) + (load64(s + 6) * t5); }
+            v = vp8_six_sum(v);
+            if ((v & VP8R_HIGHS) != VP8R_TOPS) { v = vp8_six_cut(v); }
+            store64(d, v & VP8R_BYTES);
+            v = (load64(s + 8) * t2) + (load64(s + 10) * t3) - (load64(s + 6) * t1) - (load64(s + 12) * t4);
+            if (t0 != 0) { v = v + (load64(s + 4) * t0) + (load64(s + 14) * t5); }
+            v = vp8_six_sum(v);
+            if ((v & VP8R_HIGHS) != VP8R_TOPS) { v = vp8_six_cut(v); }
+            store64(d + 8, v & VP8R_BYTES);
+            s = s + 16;
+            d = d + 16;
+            x = x - 8;
+        }
+        if (x > 0) {
+            v = (load64(s) * t2) + (load64(s + 2) * t3) - (load64(s - 2) * t1) - (load64(s + 4) * t4);
+            if (t0 != 0) { v = v + (load64(s - 4) * t0) + (load64(s + 6) * t5); }
+            v = vp8_six_sum(v);
+            if ((v & VP8R_HIGHS) != VP8R_TOPS) { v = vp8_six_cut(v); }
+            store64(d, v & VP8R_BYTES);
+            s = s + 8;
+            d = d + 8;
         }
         s = s + from;
         d = d + to;
-        y = y + 1;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...and down columns, four at a time: of a column's samples each is loaded once
+fn vp8_six_down(d, to, s, from, w, h, m): i64 {
+    var taps = vp8_taps(m);
+    var t0 = taps & 255;
+    var t1 = (taps >> 8) & 255;
+    var t2 = (taps >> 16) & 255;
+    var t3 = (taps >> 24) & 255;
+    var t4 = (taps >> 32) & 255;
+    var t5 = taps >> 40;
+    while (w > 0) {
+        var at = s;
+        var out = d;
+        var p1 = load64(at - from);           # the row before the sample's, its own, and those behind it
+        var q0 = load64(at);
+        at = at + from;
+        var q1 = load64(at);
+        at = at + from;
+        var y = h;
+        var v = 0;
+        if (t0 == 0) {
+            while (y > 0) {
+                var q2 = load64(at);
+                v = vp8_six_sum((q0 * t2) + (q1 * t3) - (p1 * t1) - (q2 * t4));
+                if ((v & VP8R_HIGHS) != VP8R_TOPS) { v = vp8_six_cut(v); }
+                store64(out, v & VP8R_BYTES);
+                p1 = q0;
+                q0 = q1;
+                q1 = q2;
+                at = at + from;
+                out = out + to;
+                y = y - 1;
+            }
+        } else {
+            var p2 = load64(s - (from << 1));
+            var r2 = load64(at);
+            at = at + from;
+            while (y > 0) {
+                var r3 = load64(at);
+                v = vp8_six_sum((q0 * t2) + (q1 * t3) - (p1 * t1) - (r2 * t4) + (p2 * t0) + (r3 * t5));
+                if ((v & VP8R_HIGHS) != VP8R_TOPS) { v = vp8_six_cut(v); }
+                store64(out, v & VP8R_BYTES);
+                p2 = p1;
+                p1 = q0;
+                q0 = q1;
+                q1 = r2;
+                r2 = r3;
+                at = at + from;
+                out = out + to;
+                y = y - 1;
+            }
+        }
+        s = s + 8;
+        d = d + 8;
+        w = w - 4;
     }
     return 0;
 }
@@ -74553,8 +75064,14 @@ fn vp8_predict(to, ref, stride, pw, ph, x, y, w, h, v, version, work): i64 {
     y = y + (row >>> 3);
     var s = ref + (y * stride) + (x * 2);
     var from = stride;
-    # what the filters read around the block: two samples before it and three behind it
-    if ((x < 2) || (y < 2) || ((x + w + 3) > pw) || ((y + h + 3) > ph)) {
+    # what is read around the block: two samples before it and three behind it each way that is filtered
+    var before = 2;
+    var behind = 3;
+    if (mx == 0) { before = 0; behind = 0; }
+    var up = 2;
+    var down = 3;
+    if (my == 0) { up = 0; down = 0; }
+    if ((x < before) || (y < up) || ((x + w + behind) > pw) || ((y + h + down) > ph)) {
         dr_frame_edge(ref, stride, pw, ph, x - 2, y - 2, w + 5, h + 5, work, VP8R_ACROSS);
         s = work + (2 * VP8R_ACROSS) + 4;
         from = VP8R_ACROSS;
@@ -74578,13 +75095,14 @@ fn vp8_predict(to, ref, stride, pw, ph, x, y, w, h, v, version, work): i64 {
         }
         return vp8_two(to, stride, s, from, from, w, h, my);
     }
-    if (my == 0) { return vp8_six(to, stride, s, from, 2, w, h, mx); }
-    if (mx != 0) {
-        vp8_six(work + 1024, VP8R_ACROSS, s - (2 * from), from, 2, w, h + 5, mx);
-        s = work + 1024 + (2 * VP8R_ACROSS);
+    if (my == 0) { return vp8_six_across(to, stride, s, from, w, h, mx); }
+    if (mx != 0) {   # (an odd displacement down has four taps: one row less at either end)
+        var odd = my & 1;
+        vp8_six_across(work + 1024, VP8R_ACROSS, s - ((2 - odd) * from), from, w, h + 5 - (2 * odd), mx);
+        s = work + 1024 + ((2 - odd) * VP8R_ACROSS);
         from = VP8R_ACROSS;
     }
-    return vp8_six(to, stride, s, from, from, w, h, my);
+    return vp8_six_down(to, stride, s, from, w, h, my);
 }
 
 # avg (18.1): the mean of four vectors' parts, whose sum is s, of a chroma block
@@ -74605,8 +75123,8 @@ fn vp8_uv_mv(a, b, c, d, version): i64 {
 # @public — drishti VP8: the loop filter (RFC 6386 clause 15; 0.11.0): the simple filter and the normal one, over a
 # whole picture once it is made.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp8_mode.cyr
-# and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3, dr_turn4),
+# src/vp8_mode.cyr and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
 #
 # WHAT THE FILTER NEEDS of a macroblock is a byte (vp8_loop_byte): its level, 0 to 63, and whether its inner edges are
 # filtered. So the records of the modes need not stay until the picture is made.
@@ -74614,11 +75132,29 @@ fn vp8_uv_mv(a, b, c, d, version): i64 {
 # THE NUMBERS. The RFC filters samples less 128, cut to -128..127. The differences are the same without the 128, and a
 # sum so cut and brought back is the sum cut to 0..255; so nothing is subtracted here.
 #
+# FOUR PLACES AT A TIME (0.11.4). Samples lie 16 bits wide in a picture, and four of them are a word of four lanes. What
+# is filtered across is a word for each sample's distance from the edge; between columns the samples are laid on their
+# side first (dr_turn4). What may fall below 0 has a bias that is said beside it, so that no lane borrows from the next;
+# this holds for the places too that are not filtered, whose results are thrown away.
+#
 # A frame whose own loop_filter_level is 0 is not filtered at all, whatever its segments say (clause 15).
 
 enum Vp8Loop {
     VP8L_LEVEL = 63;
     VP8L_INNER = 64;
+    VP8L_ONES  = 0x0001000100010001;
+    VP8L_TOPS  = 0x8000800080008000;
+}
+# The limits of a macroblock (15.4) for four lanes, each with 32768 more, and whether the simple filter is asked for
+enum Vp8LoopLimits {
+    VP8LL_INNER   = 0;    # the interior limit
+    VP8LL_HEV     = 8;    # high edge variance
+    VP8LL_SIMPLE  = 16;
+    VP8LL_LIMIT   = 24;   # the edge's, inside a macroblock,
+    VP8LL_QUARTER = 32;   # and a quarter of it;
+    # +48, +56: the same between macroblocks
+    VP8LL_LEVEL   = 72;   # the level, a number: 0 before there are any
+    VP8LL_SIZE    = 80;
 }
 
 # The level of a macroblock (9.3, 9.4, and calculate_filter_parameters in 20.6, for the prose gives no formula): the
@@ -74649,85 +75185,228 @@ fn vp8_loop_byte(s, m, seg, any): i64 {
     return level;
 }
 
-# |x|
-fn vp8_abs(x): i64 {
-    if (x < 0) { return 0 - x; }
-    return x;
+# In each lane of a + l - b and b + l - a bit 15 says that a and b are no further apart than L, l being L + 32768
+#inline
+fn vp8_near(a, b, l): i64 { return (a + l - b) & (b + l - a); }
+# |a - b| in each lane
+#inline
+fn vp8_apart(a, b): i64 {
+    var x = (a ^ b) & ((((a + VP8L_TOPS - b) >> 15) & VP8L_ONES) * 65535);
+    return (b ^ x) - (a ^ x);
 }
-# common_adjust (15.2) with the outer taps, or without them: the two samples at the edge, p their second. What was
-# taken off it
-fn vp8_adjust(p, step, outer): i64 {
-    var p0 = load16(p - step);
-    var q0 = load16(p);
-    var a = 3 * (q0 - p0);
-    if (outer != 0) { a = a + dr_clip3(0 - 128, 127, load16(p - (2 * step)) - load16(p + step)); }
-    a = dr_clip3(0 - 128, 127, a);
-    var b = dr_clip3(0 - 128, 127, a + 3) >>> 3;
-    a = dr_clip3(0 - 128, 127, a + 4) >>> 3;
-    store16(p, dr_clip3(0, 255, q0 - a));
-    store16(p - step, dr_clip3(0, 255, p0 + b));
-    return a;
+# What common_adjust (15.2) takes off the sample behind the edge, and 16 more: ( w + 4 ) >> 3 of w cut to 127 first. v:
+# w + 132, w of -128 to 127; what it adds to the one before the edge is the same of w + 131
+#inline
+fn vp8_taken(v): i64 { return ((v >> 3) & (63 * VP8L_ONES)) - ((v >> 8) & VP8L_ONES); }
+
+# Samples made anew, some of them outside 0..255, a lane below 0 having borrowed from the next: cut to it
+#inline
+fn vp8_whole(u): i64 { return vp8_cut4(u + (256 * VP8L_ONES), 256); }
+# u where a lane of m is all ones, and `old` where it is 0
+#inline
+fn vp8_where(old, u, m): i64 { return old ^ ((old ^ u) & m); }
+# simple_segment (15.2) at four places. p: the first samples behind the edge, a word; step: bytes to those behind them;
+# l: the edge's two limits, as from VP8LL_LIMIT on. 1 when something may have changed
+fn vp8_loop_simple4(p, step, l): i64 {
+    var p1 = load64(p - (step << 1));
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    if ((p0 == q0) && (p1 == q1)) { return 0; }   # (nothing is taken off)
+    var ok = VP8L_TOPS;
+    if ((vp8_near(p0, q0, load64(l + 8)) & vp8_near(p1, q1, load64(l)) & VP8L_TOPS) != VP8L_TOPS) {   # as below
+        ok = load64(l) - (2 * vp8_apart(p0, q0)) - ((vp8_apart(p1, q1) >> 1) & (32767 * VP8L_ONES));
+        ok = ok & VP8L_TOPS;
+        if (ok == 0) { return 0; }
+    }
+    ok = (ok >> 15) * 65535;
+    var w = p1 - q1 + (384 * VP8L_ONES);
+    if ((w & VP8R_HIGHS) == (256 * VP8L_ONES)) { w = w ^ (256 * VP8L_ONES); } else { w = vp8_cut4(w, 256); }
+    w = w + (3 * (q0 - p0));
+    if ((w & VP8R_HIGHS) != 0) { w = vp8_cut4(w + (1024 * VP8L_ONES), 1024); }
+    q1 = q0 + (16 * VP8L_ONES) - vp8_taken(w + (4 * VP8L_ONES));
+    p1 = p0 - (16 * VP8L_ONES) + vp8_taken(w + (3 * VP8L_ONES));
+    if (((p1 | q1) & VP8R_HIGHS) != 0) { p1 = vp8_whole(p1); q1 = vp8_whole(q1); }
+    if (ok != (0 - 1)) { q1 = vp8_where(q0, q1, ok); p1 = vp8_where(p0, p1, ok); }
+    store64(p, q1);
+    store64(p - step, p1);
+    return 1;
 }
-# simple_segment (15.2) for the 16 places along an edge of luma. p: the first sample behind the edge; step: bytes across
-# the edge, along: bytes along it
-fn vp8_loop_simple(p, step, along, limit): i64 {
-    var i = 0;
-    while (i < 16) {
-        var d = vp8_abs(load16(p - step) - load16(p)) * 2;
-        if ((d + (vp8_abs(load16(p - (2 * step)) - load16(p + step)) >> 1)) <= limit) { vp8_adjust(p, step, 1); }
-        p = p + along;
-        i = i + 1;
+# The normal filter (15.3) at four places: MBfilter between macroblocks (whole 1), subblock_filter inside one. l: the
+# limits, VP8LL_*
+fn vp8_loop_four(p, step, whole, l): i64 {
+    var two = step << 1;
+    var three = two + step;
+    var inner = load64(l + VP8LL_HEV);
+    var p1 = load64(p - two);
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    # the places where the samples beside the edge are near each other. Where all are, and none differs across the edge
+    # by more than 1 (or, between macroblocks, none at all, and the next ones by 2), all that is taken off or added is 0
+    var calm = vp8_near(p1, p0, inner) & vp8_near(q1, q0, inner) & VP8L_TOPS;
+    if (calm == VP8L_TOPS) {
+        if (whole == 0) {
+            if ((vp8_near(p0, q0, VP8L_TOPS + VP8L_ONES) & VP8L_TOPS) == VP8L_TOPS) { return 0; }
+        } elif (p0 == q0) {
+            if ((vp8_near(p1, q1, VP8L_TOPS + (2 * VP8L_ONES)) & VP8L_TOPS) == VP8L_TOPS) { return 0; }
+        }
+        calm = 0 - 1;
+    } else { calm = (calm >> 15) * 65535; }
+    # filter_yes: the samples of each side
+    inner = load64(l + VP8LL_INNER);
+    var p2 = load64(p - three);
+    var q2 = load64(p + two);
+    var a = p1 + inner;                       # (vp8_near, of sums that two of them have)
+    var b = q1 + inner;
+    var ok = (a - p0) & (p0 + inner - p1) & (b - q0) & (q0 + inner - q1) & (a - p2) & (b - q2);
+    if ((ok & VP8L_TOPS) == 0) { return 0; }
+    a = p2 + inner;
+    b = q2 + inner;
+    ok = ok & (a - p1) & (b - q1);
+    var c = load64(p - three - step);
+    var d = load64(p + three);
+    ok = ok & (a - c) & (c + inner - p2) & (b - d) & (d + inner - q2) & VP8L_TOPS;
+    # 2 * |p0 - q0| + |p1 - q1| / 2 is no more than the edge's limit where they are no more than a quarter of it and all
+    # of it; that is most often so everywhere
+    l = l + (whole * 24);
+    if ((ok & vp8_near(p0, q0, load64(l + VP8LL_QUARTER)) & vp8_near(p1, q1, load64(l + VP8LL_LIMIT))) != ok) {
+        ok = ok & (load64(l + VP8LL_LIMIT) - (2 * vp8_apart(p0, q0))
+          - ((vp8_apart(p1, q1) >> 1) & (32767 * VP8L_ONES)));
+    }
+    if (ok == 0) { return 0; }
+    ok = (ok >> 15) * 65535;
+    # w + 128: the sum of the taps, cut to -128..127; inside a macroblock the outer ones count only where it is not calm
+    var w = 128 * VP8L_ONES;
+    if ((whole != 0) || (calm != (0 - 1))) {
+        w = p1 - q1 + (384 * VP8L_ONES);
+        if ((w & VP8R_HIGHS) == (256 * VP8L_ONES)) { w = w ^ (256 * VP8L_ONES); } else { w = vp8_cut4(w, 256); }
+        if (whole == 0) { w = w ^ ((w ^ (128 * VP8L_ONES)) & calm); }
+    }
+    w = w + (3 * (q0 - p0));
+    if ((w & VP8R_HIGHS) != 0) { w = vp8_cut4(w + (1024 * VP8L_ONES), 1024); }
+    a = 0;
+    b = 0;
+    if ((whole == 0) || (calm != (0 - 1))) {   # common_adjust: p0 and q0 anew
+        a = vp8_taken(w + (4 * VP8L_ONES));
+        b = p0 + vp8_taken(w + (3 * VP8L_ONES)) - (16 * VP8L_ONES);
+    }
+    calm = ok & calm;                         # who has the samples behind those two changed as well
+    if (whole == 0) {
+        c = q0 + (16 * VP8L_ONES) - a;
+        a = (((a + VP8L_ONES) >> 1) & (31 * VP8L_ONES)) - (8 * VP8L_ONES);   # ( a + 1 ) >> 1
+        d = p1 + a;
+        a = q1 - a;
+        if (((a | b | c | d) & VP8R_HIGHS) != 0) {
+            a = vp8_whole(a);
+            b = vp8_whole(b);
+            c = vp8_whole(c);
+            d = vp8_whole(d);
+        }
+        if (calm != (0 - 1)) {
+            a = vp8_where(q1, a, calm);
+            b = vp8_where(p0, b, ok);
+            c = vp8_where(q0, c, ok);
+            d = vp8_where(p1, d, calm);
+        }
+        store64(p - two, d);
+        store64(p - step, b);
+        store64(p, c);
+        store64(p + step, a);
+        return 1;
+    }
+    # ( 27 * w + 63 ) >> 7, and so on (at most 27 * 128 / 128: the RFC's cut does nothing)
+    var high = b;
+    var low = q0 + (16 * VP8L_ONES) - a;
+    a = ((((27 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (27 * VP8L_ONES);
+    b = p0 + a;
+    a = q0 - a;
+    c = ((((18 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (18 * VP8L_ONES);
+    d = p1 + c;
+    c = q1 - c;
+    w = ((((9 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (9 * VP8L_ONES);
+    var e = p2 + w;
+    w = q2 - w;
+    if (((a | b | c | d | e | w) & VP8R_HIGHS) != 0) {
+        a = vp8_whole(a);
+        b = vp8_whole(b);
+        c = vp8_whole(c);
+        d = vp8_whole(d);
+        e = vp8_whole(e);
+        w = vp8_whole(w);
+    }
+    if (calm != (0 - 1)) {
+        if (calm != ok) {                     # some that are filtered are not calm
+            if (((high | low) & VP8R_HIGHS) != 0) { high = vp8_whole(high); low = vp8_whole(low); }
+            b = vp8_where(high, b, calm);
+            a = vp8_where(low, a, calm);
+        }
+        b = vp8_where(p0, b, ok);
+        a = vp8_where(q0, a, ok);
+        c = vp8_where(q1, c, calm);
+        d = vp8_where(p1, d, calm);
+        e = vp8_where(p2, e, calm);
+        w = vp8_where(q2, w, calm);
+    }
+    store64(p - three, e);
+    store64(p - two, d);
+    store64(p - step, b);
+    store64(p, a);
+    store64(p + step, c);
+    store64(p + two, w);
+    return 1;
+}
+# One of the two at the edge before p. l: the limits, VP8LL_*
+#inline
+fn vp8_loop_at(p, step, whole, l): i64 {
+    if (load64(l + VP8LL_SIMPLE) != 0) { return vp8_loop_simple4(p, step, l + VP8LL_LIMIT + (whole * 24)); }
+    return vp8_loop_four(p, step, whole, l);
+}
+# Four rows of a macroblock's luma at p, by the simple filter: it asks for two samples on each side of an edge, which
+# are a word of each row
+fn vp8_loop_simple_rows(p, stride, left, inside, l): i64 {
+    var t[32];   # bytes: four words
+    var x = 0;
+    while (x < 16) {
+        if (((x == 0) && (left != 0)) || ((x > 0) && (inside != 0))) {
+            dr_turn4(p - 4, stride, &t, 8);
+            var did = vp8_loop_simple4(&t + 16, 8, l + VP8LL_LIMIT + ((x == 0) * 24));
+            if (did != 0) { dr_turn4(&t, 8, p - 4, stride); }
+        }
+        p = p + 8;
+        x = x + 4;
     }
     return 0;
 }
-# The normal filter (15.3) for n places along an edge: MBfilter between macroblocks (whole 1), subblock_filter inside
-# one
-fn vp8_loop_normal(p, step, along, n, whole, limit, inner, hev): i64 {
-    while (n > 0) {
-        var p1 = load16(p - (2 * step));
-        var p0 = load16(p - step);
-        var q0 = load16(p);
-        var q1 = load16(p + step);
-        var p2 = load16(p - (3 * step));
-        var q2 = load16(p + (2 * step));
-        # filter_yes
-        var no = ((vp8_abs(p0 - q0) * 2) + (vp8_abs(p1 - q1) >> 1)) > limit;
-        no = no || (vp8_abs(p2 - p1) > inner) || (vp8_abs(p1 - p0) > inner);
-        no = no || (vp8_abs(q2 - q1) > inner) || (vp8_abs(q1 - q0) > inner);
-        no = no || (vp8_abs(load16(p - (4 * step)) - p2) > inner) || (vp8_abs(load16(p + (3 * step)) - q2) > inner);
-        if (no == 0) {
-            var high = (vp8_abs(p1 - p0) > hev) || (vp8_abs(q1 - q0) > hev);
-            if (high) {
-                vp8_adjust(p, step, 1);
-            } elif (whole == 0) {
-                var a = (vp8_adjust(p, step, 0) + 1) >>> 1;
-                store16(p + step, dr_clip3(0, 255, q1 - a));
-                store16(p - (2 * step), dr_clip3(0, 255, p1 + a));
-            } else {
-                var w = dr_clip3(0 - 128, 127, dr_clip3(0 - 128, 127, p1 - q1) + (3 * (q0 - p0)));
-                var b = ((27 * w) + 63) >>> 7;   # (27 * 128 / 128 at most: the RFC's cut does nothing)
-                store16(p, dr_clip3(0, 255, q0 - b));
-                store16(p - step, dr_clip3(0, 255, p0 + b));
-                b = ((18 * w) + 63) >>> 7;
-                store16(p + step, dr_clip3(0, 255, q1 - b));
-                store16(p - (2 * step), dr_clip3(0, 255, p1 + b));
-                b = ((9 * w) + 63) >>> 7;
-                store16(p + (2 * step), dr_clip3(0, 255, q2 - b));
-                store16(p - (3 * step), dr_clip3(0, 255, p2 + b));
-            }
-        }
-        p = p + along;
-        n = n - 1;
+# Four rows of a macroblock at p, n samples wide, by the normal filter: its left edge where there is one (left), and
+# those inside it (inside)
+fn vp8_loop_rows(p, stride, n, left, inside, l): i64 {
+    var t[160];   # bytes: twenty words: the four columns before the macroblock and the sixteen of it, a word each
+    var at = &t + 32;
+    var did = 0;
+    dr_turn4(p, stride, at, 8);
+    if (left != 0) {
+        dr_turn4(p - 8, stride, at - 32, 8);
+        did = vp8_loop_four(at, 8, 1, l);
+        if (did != 0) { dr_turn4(at - 32, 8, p - 8, stride); }
     }
+    if (inside != 0) {
+        var end = at + (n * 8) - 32;
+        while (at < end) {
+            at = at + 32;
+            dr_turn4(p + 8, stride, at, 8);
+            var now = vp8_loop_four(at, 8, 0, l);
+            if ((did | now) != 0) { dr_turn4(at - 32, 8, p, stride); }
+            did = now;
+            p = p + 8;
+        }
+    }
+    if (did != 0) { dr_turn4(at, 8, p, stride); }
     return 0;
 }
 
-# One macroblock (15.1), at x, y in macroblocks: its left edge, the ones inside it from left to right, its upper edge,
-# the ones inside from top to bottom. f: the picture
-fn vp8_loop_mb(s, f, x, y, byte): i64 {
-    var level = byte & VP8L_LEVEL;
-    if (level == 0) { return 0; }
-    # 15.4
+# The limits of a level (15.4) into l, VP8LL_*
+fn vp8_loop_limits(s, level, l): i64 {
     var sharp = load64(s + VP8S_SHARP);
     var inner = level;
     if (sharp != 0) {
@@ -74737,37 +75416,52 @@ fn vp8_loop_mb(s, f, x, y, byte): i64 {
     if (inner == 0) { inner = 1; }
     var hev = (level >= 15) + (level >= 40);
     if ((load64(s + VP8S_KEY) == 0) && (level >= 20)) { hev = hev + 1; }
-    var edge = ((level + 2) * 2) + inner;
-    var sub = (level * 2) + inner;
-    var simple = load64(s + VP8S_SIMPLE);
+    store64(l + VP8LL_LEVEL, level);
+    store64(l + VP8LL_INNER, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_HEV, (hev * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_SIMPLE, load64(s + VP8S_SIMPLE));
+    inner = inner + (level * 2);
+    store64(l + VP8LL_LIMIT, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_QUARTER, ((inner >> 2) * VP8L_ONES) + VP8L_TOPS);
+    inner = inner + 4;
+    store64(l + 24 + VP8LL_LIMIT, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + 24 + VP8LL_QUARTER, ((inner >> 2) * VP8L_ONES) + VP8L_TOPS);
+    return 0;
+}
+# One macroblock (15.1), at x, y in macroblocks: its left edge, the ones inside it from left to right, its upper edge,
+# the ones inside from top to bottom. f: the picture; l: the limits of the last one's level, made anew for another
+fn vp8_loop_mb(s, f, x, y, byte, l): i64 {
+    var level = byte & VP8L_LEVEL;
+    if (level == 0) { return 0; }
+    if (level != load64(l + VP8LL_LEVEL)) { vp8_loop_limits(s, level, l); }
+    var simple = load64(l + VP8LL_SIMPLE);
+    var inside = byte & VP8L_INNER;
+    var n = 16;
     var c = 0;
     while (c < 3) {
         var stride = dr_frame_plane_stride(f, c) * 2;
-        var n = 16;
-        if (c > 0) { n = 8; }
         var p = dr_frame_plane_ptr(f, c) + (y * n * stride) + (x * n * 2);
-        var dir = 0;
-        while (dir < 2) {
-            var step = 2;
-            var along = stride;
-            var there = x > 0;
-            if (dir == 1) { step = stride; along = 2; there = y > 0; }
-            if (there) {
-                if (simple != 0) { vp8_loop_simple(p, step, along, edge); }
-                else { vp8_loop_normal(p, step, along, n, 1, edge, inner, hev); }
+        var i = 0;
+        if ((x > 0) || (inside != 0)) {
+            while (i < n) {
+                if (simple != 0) { vp8_loop_simple_rows(p + (i * stride), stride, x > 0, inside, l); }
+                else { vp8_loop_rows(p + (i * stride), stride, n, x > 0, inside, l); }
+                i = i + 4;
             }
-            if ((byte & VP8L_INNER) != 0) {
-                var i = 4;
-                while (i < n) {
-                    if (simple != 0) { vp8_loop_simple(p + (i * step), step, along, sub); }
-                    else { vp8_loop_normal(p + (i * step), step, along, n, 0, sub, inner, hev); }
-                    i = i + 4;
-                }
+        }
+        i = 0;
+        while (i < n) {   # four columns at a time
+            if (y > 0) { vp8_loop_at(p, stride, 1, l); }
+            if (inside != 0) {
+                var k = 4;
+                while (k < n) { vp8_loop_at(p + (k * stride), stride, 0, l); k = k + 4; }
             }
-            dir = dir + 1;
+            p = p + 8;
+            i = i + 4;
         }
         if (simple != 0) { return 0; }   # (luma alone)
         c = c + 1;
+        n = 8;
     }
     return 0;
 }
@@ -74775,11 +75469,13 @@ fn vp8_loop_mb(s, f, x, y, byte): i64 {
 # The whole picture f of cols x rows macroblocks; bytes: vp8_loop_byte of each
 fn vp8_loop_picture(s, f, bytes, cols, rows): i64 {
     if (load64(s + VP8S_LEVEL) == 0) { return 0; }
+    var l[80];   # bytes: VP8LL_SIZE
+    store64(&l + VP8LL_LEVEL, 0);
     var y = 0;
     while (y < rows) {
         var x = 0;
         while (x < cols) {
-            vp8_loop_mb(s, f, x, y, load8(bytes));
+            vp8_loop_mb(s, f, x, y, load8(bytes), &l);
             bytes = bytes + 1;
             x = x + 1;
         }
@@ -75031,6 +75727,8 @@ fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
         return vp8_predict(v, v0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
     }
     var mvs = m + VP8MB_MVS;
+    var one = 0;
+    var two = 0;
     var i = 0;
     var across = 0;
     var down = 0;
@@ -75043,23 +75741,36 @@ fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
             i = i + 1;
         }
     } else {
-        while (i < 16) {
+        while (i < 16) {   # (two side by side by one vector are one prediction)
             across = (i & 3) * 4;
             down = (i >> 2) * 4;
-            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 4, 4,
-              load32(mvs + (i * 4)), version, work);
-            i = i + 1;
+            one = load32(mvs + (i * 4));
+            two = load32(mvs + (i * 4) + 4);
+            at = (down * stride) + (across * 2);
+            vp8_predict(p + at, y0, stride, pw, ph, x + across, y + down, 4 << (one == two), 4, one, version, work);
+            if (one != two) {
+                vp8_predict(p + at + 8, y0, stride, pw, ph, x + across + 4, y + down, 4, 4, two, version, work);
+            }
+            i = i + 2;
         }
     }
+    x = x >> 1;
+    y = y >> 1;
     i = 0;
-    while (i < 4) {
-        across = (i & 1) * 4;
-        down = (i >> 1) * 4;
-        var q = mvs + (down * 8) + (across * 2);   # the first of the four luma vectors over it
-        var w = vp8_uv_mv(load32(q), load32(q + 4), load32(q + 16), load32(q + 20), version);
-        at = (down * ss) + (across * 2);
-        vp8_predict(u + at, u0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
-        vp8_predict(v + at, v0, ss, cw, ch, (x >> 1) + across, (y >> 1) + down, 4, 4, w, version, work);
+    while (i < 2) {   # each by the four luma vectors over it
+        one = vp8_uv_mv(load32(mvs), load32(mvs + 4), load32(mvs + 16), load32(mvs + 20), version);
+        two = vp8_uv_mv(load32(mvs + 8), load32(mvs + 12), load32(mvs + 24), load32(mvs + 28), version);
+        across = 4 << (one == two);
+        vp8_predict(u, u0, ss, cw, ch, x, y, across, 4, one, version, work);
+        vp8_predict(v, v0, ss, cw, ch, x, y, across, 4, one, version, work);
+        if (one != two) {
+            vp8_predict(u + 8, u0, ss, cw, ch, x + 4, y, 4, 4, two, version, work);
+            vp8_predict(v + 8, v0, ss, cw, ch, x + 4, y, 4, 4, two, version, work);
+        }
+        mvs = mvs + 32;
+        u = u + (ss * 4);
+        v = v + (ss * 4);
+        y = y + 4;
         i = i + 1;
     }
     return 0;
@@ -75107,10 +75818,7 @@ fn vp8_dec_row(d, f, y): i64 {
               d + VP8D_FACTORS + (load8(map) * 48), c);
         }
         vp8_dec_predict(d, f, m, x, y, c, got);
-        if (got != 0) {
-            vp8_dec_residue(f, m, x, y, c, got);
-            dr_fill(c, 0, VP8TK_COEFS * 2);
-        }
+        if (got != 0) { vp8_dec_residue(f, m, x, y, c, got); }   # (the coefficients are all 0 again behind it)
         store8(loops, vp8_loop_byte(s, m, load8(map), got));
         m = m + VP8MB_SIZE;
         above = above + VP8MB_SIZE;
@@ -76106,12 +76814,7 @@ enum Vp9CountsMv {
 }
 
 # 9.3.3: a value of the tree `tree` (VP9TR_*) by the probabilities at p
-fn vp9_read_tree(b, tree, p): i64 {
-    tree = VP9_T + VP9T_TREES + tree;
-    var n = 0;
-    while (n < 128) { n = load8(tree + n + vbool_dec_bool(b, load8(p + (n >> 1)))); }
-    return n - 128;
-}
+fn vp9_read_tree(b, tree, p): i64 { return vbool_dec_tree(b, VP9_T + VP9T_TREES + tree, p); }
 # One more of the value v of those counted at c
 fn vp9_count(c, v): i64 {
     c = c + (v * 4);
@@ -76826,6 +77529,8 @@ enum Vp9Mi {
     VP9MI_FILTER  = 6;     # interp_filter, of an inter block
     VP9MI_SKIP    = 7;     # skip, 1 too for an inter block of 8x8 or more that had no coefficients (6.4.4)
     VP9MI_SEGMENT = 8;     # segment_id
+    VP9MI_LEVEL   = 9;     # the loop filter's level (8.8.1),
+    VP9MI_LOOP    = 10;    # and what else it asks of the block, 16 bits (vp9_loop_says)
     VP9MI_SUB     = 12;    # sub_modes [ 4 ], of an intra block
     VP9MI_MVS     = 16;    # BlockMvs of an inter block [ block ][ refList ], 32 bits each: Mvs are those of block 3
     VP9MI_BYTES   = 48;
@@ -76866,7 +77571,8 @@ enum Vp9Tile {
     VP9TL_WORK      = 448;   # room for a transform (VP9X_WORK),
     VP9TL_MC        = 456;   # and for a prediction (VP9IP_WORK)
     VP9TL_REFS      = 464;   # the pictures an inter frame refers to [ 3 ], VP9RF_*: the last, golden and altref one
-    VP9TL_BYTES     = 800;
+    VP9TL_LEVELS    = 800;   # the loop filter's levels [ segment ][ ref_frame ][ 1 for a mode that moves ], 64 bytes
+    VP9TL_BYTES     = 864;
 }
 
 # The block sizes' sides in 8x8, a digit of 4 bits each from the smallest on: num_8x8_blocks_wide_lookup, _high (10.2)
@@ -77619,110 +78325,193 @@ fn vp9_make_factors(t): i64 {
     return 0;
 }
 
-# read_coef( ), 6.4.26, of the tokens from DCT_VAL_CATEGORY1 (cat 1) to 6: their extra bits on top of the range's
-# first value
-fn vp9_read_extra(b, cat, depth): i64 {
-    if (cat == 1) { return 5 + vbool_dec_bool(b, 159); }
-    var v = 0;
-    var n = cat;
-    var p = 165 | (145 << 8);                # cat_probs
-    if (cat == 3) { p = 173 | (148 << 8) | (140 << 16); }
-    if (cat == 4) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); }
-    if (cat == 5) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); }
-    if (cat == 6) {
-        n = depth - 8;                       # high_bit
-        while (n > 0) { v = (v << 1) + vbool_dec_bool(b, 255); n = n - 1; }
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 252);
-        v = (v << 1) + vbool_dec_bool(b, 249);
-        v = (v << 1) + vbool_dec_bool(b, 243);
-        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
-        n = 8;
-    }
-    while (n > 0) {
-        v = (v << 1) + vbool_dec_bool(b, p & 255);
-        p = p >> 8;
-        n = n - 1;
-    }
-    return v + 3 + (1 << cat);               # 7, 11, 19, 35, 67
-}
-
 # tokens( ), 6.4.24: the coefficients of a transform into the 32 bits each at coefs, by their positions; those that
 # are 0 are not written, and the bits that the places of the others have between them go to VP9TL_MOST. scan: its words
-# (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma, whether
-# the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How many
-# places the block has a token for, or 0
-fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
+# (VP9T_SCAN), last: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma,
+# whether the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How
+# many places the block has a token for, or 0.
+#
+# The bool decoder's state is in locals, and what vbool_dec_bool does with it is here for the four bools that most
+# tokens are made of; and those locals are the first, so that they have registers (vp8_read_tokens).
+fn vp9_read_tokens(t, scan, last, at, ctx, f, coefs): i64 {
     var b = load64(t + VP9TL_BOOLS);
+    var range = load64(b + VBOOL_RANGE);
+    var n = load64(b + VBOOL_AHEAD);
+    var v = load64(b + VBOOL_VALUE);
+    var p = 0;                                # the probabilities of the place's band and context,
+    var c = 0;                                # and its number
+    var split = 0;
+    var past = 0;                             # what of the window lies past the split: a bool of 0 where it is below 0
+    var w = load64(scan);
+    #ifdef VBOOL_TRACE
+    var who = load64(b + VBOOL_WHO) << 9;
+    #endif
     var s = load64(t + VP9TL_STATE);
     var probs = s + VP9S_PROBS + VP9P_COEF + (at * 4);
+    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4) - probs;
     var counts = s + VP9S_COUNTS + VP9C_TOKEN + (at * 16);
-    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4);
     var cache = load64(t + VP9TL_CACHE);
-    var half = n == 1024;                    # dqDenom
+    var half = last == 1024;                  # dqDenom
     var factor = load32(f);
-    var c = 0;
     var most = 0;
-    var i = ctx;                             # band and context
-    while (c < n) {
-        var w = load64(scan + (c * 8));
-        if (c > 0) {
-            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
-        }
-        store32(mores + (i * 4), load32(mores + (i * 4)) + 1);
-        if (vbool_dec_bool(b, load8(probs + (i * 4))) == 0) {   # more_coefs
-            vp9_count(counts + (i * 16), 3);
+    p = probs + (ctx * 4);
+    while (1) {
+        store32(p + mores, load32(p + mores) + 1);
+        var q = counts + ((p - probs) * 4);
+        split = (((range - 1) * load8(p)) >> 8) + 1;
+        past = v - (split << n);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p) << 1) | who);
+        #endif
+        if (past < 0) {                        # more_coefs
+            store32(q + 12, load32(q + 12) + 1);
+            range = split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            if (n < 0) { vbool_dec_refill(b); }
             store64(t + VP9TL_MOST, most);
             return c;
         }
-        while (vbool_dec_bool(b, load8(probs + (i * 4) + 1)) == 0) {   # ZERO_TOKEN: no more_coefs behind it
-            vp9_count(counts + (i * 16), 0);
+        v = past;
+        range = range - split;
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        n = n - split;
+        if (n < 0) {
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            vbool_dec_refill(b);
+            n = load64(b + VBOOL_AHEAD);
+            v = load64(b + VBOOL_VALUE);
+        }
+        while (1) {
+            split = (((range - 1) * load8(p + 1)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 1) << 1) | who);
+            #endif
+            if (past >= 0) { break; }
+            range = split;                    # ZERO_TOKEN: no more_coefs behind it
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store32(q, load32(q) + 1);
             store8(cache + (w & 65535), 0);
             factor = load32(f + 4);
             c = c + 1;
-            if (c == n) { store64(t + VP9TL_MOST, most); return n; }
+            if (c == last) { break; }
             w = load64(scan + (c * 8));
-            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
+            p = load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535)) + 1;
+            p = probs + (((w >> 48) * 24) + ((p >> 1) * 4));
+            q = counts + ((p - probs) * 4);
         }
-        var v = 1;
-        var energy = 1;
-        var p = load8(probs + (i * 4) + 2);
-        if (vbool_dec_bool(b, p) == 0) { vp9_count(counts + (i * 16), 1); }
-        else {
-            vp9_count(counts + (i * 16), 2);
-            p = VP9_T + VP9T_PARETO + (p * 8);
-            if (vbool_dec_bool(b, load8(p)) == 0) {
-                v = 2;
-                energy = 2;
-                if (vbool_dec_bool(b, load8(p + 1)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 2)); energy = 3; }
-            } elif (vbool_dec_bool(b, load8(p + 3)) == 0) {
-                energy = 4;
-                v = vp9_read_extra(b, 1 + vbool_dec_bool(b, load8(p + 4)), 8);
-            } else {
-                energy = 5;
-                var cat = 3;
-                if (vbool_dec_bool(b, load8(p + 5)) != 0) { cat = 5 + vbool_dec_bool(b, load8(p + 7)); }
-                else { cat = 3 + vbool_dec_bool(b, load8(p + 6)); }
-                v = vp9_read_extra(b, cat, load64(s + VP9S_DEPTH));
+        if (c < last) {
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
             }
+            var x = 1;
+            var energy = 1;
+            split = (((range - 1) * load8(p + 2)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 2) << 1) | who);
+            #endif
+            if (past < 0) {
+                store32(q + 4, load32(q + 4) + 1);
+                range = split;
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+            } else {
+                store32(q + 8, load32(q + 8) + 1);
+                range = range - split;
+                split = load8(&VBOOL_SHIFT + range);
+                n = n - split;
+                store64(b + VBOOL_RANGE, range << split);
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, past);
+                if (n < 0) { vbool_dec_refill(b); }
+                # pareto( ), 9.3.2; high_bit: two more of 10 bits, four of 12; and the first of cat6_prob
+                x = vbool_dec_large(b, VP9_T + VP9T_PARETO + (load8(p + 2) * 8),
+                  254 | (254 << 8) | (254 << 16) | (252 << 24) | (249 << 32) | (243 << 40), 6,
+                  load64(s + VP9S_DEPTH) - 8);
+                energy = 2 + (x > 2) + (x > 4) + (x > 10);
+                range = load64(b + VBOOL_RANGE);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store8(cache + (w & 65535), energy);
+            x = (x * factor) >> half;
+            split = (range + 1) >> 1;         # sign_bit, at even odds
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | 256 | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                x = 0 - x;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store32(coefs + ((w & 65535) * 4), x);
+            most = most | (w & 65535);
+            #ifdef VBOOL_TRACE
+            store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
+            x = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
+            store64(t + VP9TL_COEF_SUM, (load64(t + VP9TL_COEF_SUM) * 1000003) ^ (w & 65535) ^ (x << 16));
+            #endif
+            factor = load32(f + 4);
+            c = c + 1;
         }
-        store8(cache + (w & 65535), energy);
-        v = (v * factor) >> half;
-        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }   # sign_bit
-        store32(coefs + ((w & 65535) * 4), v);
-        most = most | (w & 65535);
-        #ifdef VBOOL_TRACE
-        store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
-        v = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
-        store64(t + VP9TL_COEF_SUM, (load64(t + VP9TL_COEF_SUM) * 1000003) ^ (w & 65535) ^ (v << 16));
-        #endif
-        factor = load32(f + 4);
-        c = c + 1;
+        if (c == last) {
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            store64(t + VP9TL_MOST, most);
+            return c;
+        }
+        w = load64(scan + (c * 8));
+        p = load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535)) + 1;
+        p = probs + (((w >> 48) * 24) + ((p >> 1) * 4));
     }
-    store64(t + VP9TL_MOST, most);
-    return n;
+    return 0;
 }
 
 # The scan of a transform (get_scan( ), 6.4.25), its first word: 0 the default, 1 the col scan, 2 the row scan by the
@@ -77773,7 +78562,8 @@ fn vp9_set_nz(p, tx, v, room): i64 {
 enum Vp9Transform {
     VP9X_DCT  = 0;         # TxType: DCT_DCT, ADST_DCT (its columns' is the sine transform), DCT_ADST, ADST_ADST
     VP9X_WHT  = 4;         # ...or, in a lossless frame, this
-    VP9X_WORK = 8704;      # bytes to work in: 32 x 32 i64, and a line of 32 in and one out
+    VP9X_WORK = 10752;     # bytes to work in: 32 x 32 i64, a line of 32 in and one out, and 32 x 32 residues of 16 bits
+    VP9X_FOUR = 0x0001000100010001;
 }
 
 # Round2( x, 14 )
@@ -78195,22 +78985,54 @@ fn vp9_itx_line(x, y, log, how): i64 {
     }
     return vp9_idct32(x, 8, y);
 }
-# n residues, `v` each, onto the n x n samples at p, `stride` bytes from a row to the next, cut to 0..top
+# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 32768 all together
+fn vp9_clip4(v, low, top): i64 {
+    v = v + ((32768 - low) * VP9X_FOUR);
+    v = v & (((v >> 15) & VP9X_FOUR) * 32767);
+    return (v | ((((v + ((32767 - top) * VP9X_FOUR)) >> 15) & VP9X_FOUR) * 65535)) & (top * VP9X_FOUR);
+}
+# n x n residues, `v` each, onto the samples at p, `stride` bytes from a row to the next, cut to 0..top: four at a time.
+# (A sample that falls below 0 takes from the next one in its word, which the second sum gives back.)
 fn vp9_add_flat(p, stride, n, v, top): i64 {
     if (v == 0) { return 0; }
-    var i = 0;
-    while (i < n) {
+    v = dr_clip3(0 - 8192, 8191, v) * VP9X_FOUR;
+    var over = (65535 - top) * VP9X_FOUR;
+    var i = n;
+    while (i > 0) {
+        var x = n;
         var q = p;
-        var end = p + (n * 2);
-        while (q < end) {
-            var s = load16(q) + v;
-            if (s < 0) { s = 0; }
-            if (s > top) { s = top; }
-            store16(q, s);
-            q = q + 2;
+        while (x > 0) {
+            var s = load64(q) + v;
+            if ((s & over) != 0) { s = vp9_clip4(s + (8192 * VP9X_FOUR), 8192, top); }
+            store64(q, s);
+            q = q + 8;
+            x = x - 4;
         }
         p = p + stride;
-        i = i + 1;
+        i = i - 1;
+    }
+    return 0;
+}
+# ...and those at r, -8192 to 8191, 16 bits each by rows
+fn vp9_add_block(p, stride, n, r, top): i64 {
+    var over = (65535 - top) * VP9X_FOUR;
+    var i = n;
+    while (i > 0) {
+        var x = n;
+        var q = p;
+        while (x > 0) {
+            var s = load64(r);
+            if (s != 0) {
+                s = load64(q) + (s ^ 0x8000800080008000) - 0x8000800080008000;
+                if ((s & over) != 0) { s = vp9_clip4(s + (8192 * VP9X_FOUR), 8192, top); }
+                store64(q, s);
+            }
+            r = r + 8;
+            q = q + 8;
+            x = x - 4;
+        }
+        p = p + stride;
+        i = i - 1;
     }
     return 0;
 }
@@ -78246,36 +79068,49 @@ fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
             store32(c + (i * 4), 0);
             i = i + 1;
         }
-        vp9_itx_line(x, y, log, across);
-        var to = w + (r * 8);                # (turned over: a column's values one behind the other)
-        i = 0;
-        while (i < n) {
-            store64(to, load64(y + (i * 8)));
-            to = to + (n * 8);
-            i = i + 1;
+        if (down == 0) { vp9_itx_line(x, w + (r * n * 8), log, across); }
+        else {                               # (turned over: a column's values one behind the other)
+            vp9_itx_line(x, y, log, across);
+            var to = w + (r * 8);
+            i = 0;
+            while (i < n) {
+                store64(to, load64(y + (i * 8)));
+                to = to + (n * 8);
+                i = i + 1;
+            }
         }
         c = c + (n * 4);
         r = r + 1;
     }
+    # (a sample is cut to its range, and is the same for a residue that is cut to this first: so it has room in 16 bits)
+    var res = w + 8704;
+    var row = n * 2;
+    if (down == 0) { dr_fill(w + (high * n * 8), 0, (n - high) * n * 8); }
     i = 0;
     while (i < n) {
-        x = w + (i * n * 8);
-        r = high;
-        while (r < n) { store64(x + (r * 8), 0); r = r + 1; }
-        vp9_itx_line(x, y, log, down);
-        var q = p + (i * 2);
-        r = 0;
-        while (r < n) {
-            var s = load16(q) + ((load64(y + (r * 8)) + half) >>> shift);
-            if (s < 0) { s = 0; }
-            if (s > top) { s = top; }
-            store16(q, s);
-            q = q + stride;
-            r = r + 1;
+        if (down == 0) {                     # (the cosine transform takes a column where it stands)
+            if (log == 2) { vp9_idct4(w + (i * 8), 32, y); }
+            elif (log == 3) { vp9_idct8(w + (i * 8), 64, y); }
+            elif (log == 4) { vp9_idct16(w + (i * 8), 128, y); }
+            else { vp9_idct32(w + (i * 8), 256, y); }
+        } else {
+            x = w + (i * n * 8);
+            r = high;
+            while (r < n) { store64(x + (r * 8), 0); r = r + 1; }
+            vp9_itx_line(x, y, log, down);
+        }
+        var q = res + (i * 2);
+        var from = y;
+        r = n;
+        while (r > 0) {
+            store16(q, dr_clip3(0 - 8192, 8191, (load64(from) + half) >>> shift));
+            from = from + 8;
+            q = q + row;
+            r = r - 1;
         }
         i = i + 1;
     }
-    return 0;
+    return vp9_add_block(p, stride, n, res, top);
 }
 
 # --- vp9_intra.cyr ---
@@ -78313,6 +79148,26 @@ fn vp9_set4(p, n, v): i64 {
     while (p < end) { store64(p, v); p = p + 8; }
     return 0;
 }
+# n x n samples v
+fn vp9_square(p, stride, n, v): i64 {
+    v = v * VP9I_FOUR;
+    var r = n;
+    while (r > 0) {
+        store64(p, v);
+        if (n > 4) {
+            store64(p + 8, v);
+            var x = n;
+            while (x > 8) {
+                store64(p + (x * 2) - 8, v);
+                store64(p + (x * 2) - 16, v);
+                x = x - 8;
+            }
+        }
+        p = p + stride;
+        r = r - 1;
+    }
+    return 0;
+}
 # n x n samples, each row the line at `line` from `first` samples on, and `on` samples further with every row
 fn vp9_slant(p, stride, n, line, first, on): i64 {
     line = line + (first * 2);
@@ -78338,21 +79193,20 @@ fn vp9_avg2(p): i64 { return (load16(p) + load16(p + 2) + 1) >> 1; }
 
 # The average of what there is of n samples at a and n at l
 fn vp9_intra_dc(p, stride, n, a, l, up, left, depth): i64 {
-    var sum = 0;
-    var i = 0;
-    while (i < (n * 2)) {
-        if (up != 0) { sum = sum + load16(a + i); }
-        if (left != 0) { sum = sum + load16(l + i); }
-        i = i + 2;
+    if ((up == 0) && (left == 0)) { return vp9_square(p, stride, n, 1 << (depth - 1)); }
+    var sum = 0;                             # in four lanes: 16 samples of 12 bits in each at most
+    var i = n * 2;
+    while (i > 0) {
+        i = i - 8;
+        if (up != 0) { sum = sum + load64(a + i); }
+        if (left != 0) { sum = sum + load64(l + i); }
     }
+    sum = (sum & 0x0000FFFF0000FFFF) + ((sum >> 16) & 0x0000FFFF0000FFFF);
+    sum = (sum & 0xFFFFFFFF) + (sum >> 32);
     var log = 2;
     while ((1 << log) < n) { log = log + 1; }
     log = log + ((up != 0) && (left != 0));
-    sum = (sum + (1 << (log - 1))) >> log;
-    if ((up == 0) && (left == 0)) { sum = 1 << (depth - 1); }
-    i = 0;
-    while (i < n) { vp9_set4(p, n, sum); p = p + stride; i = i + 1; }
-    return 0;
+    return vp9_square(p, stride, n, (sum + (1 << (log - 1))) >> log);
 }
 # The modes that lean over the corner: D135, D117, D153. a: the row above, l: the column on the left, n of each
 fn vp9_intra_corner(p, stride, n, mode, a, l): i64 {
@@ -78454,16 +79308,16 @@ fn vp9_intra_under(p, stride, n, l): i64 {
 fn vp9_intra_tm(p, stride, n, a, l, depth): i64 {
     var corner = load16(a - 2);
     var top = (1 << depth) - 1;
+    var over = (65535 - top) * VP9I_FOUR;
     var i = 0;
     while (i < n) {
-        var d = load16(l + (i * 2)) - corner;
+        var d = (load16(l + (i * 2)) - corner) * VP9I_FOUR;
         var x = 0;
-        while (x < (n * 2)) {
-            var v = load16(a + x) + d;
-            if (v < 0) { v = 0; }
-            if (v > top) { v = top; }
-            store16(p + x, v);
-            x = x + 2;
+        while (x < (n * 2)) {   # (a sample below 0 takes from the next of its word, and what is added gives it back)
+            var v = load64(a + x) + d;
+            if ((v & over) != 0) { v = vp9_clip4(v + (8192 * VP9I_FOUR), 8192, top); }
+            store64(p + x, v);
+            x = x + 8;
         }
         p = p + stride;
         i = i + 1;
@@ -78596,15 +79450,104 @@ fn vp9_inter_refs(t): i64 {
 
 # ================================================================ the filters
 
-# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 8192
-fn vp9_clip4(v, low, top): i64 {
-    v = v + ((32768 - low) * VP9IP_FOUR);
-    v = v & (((v >> 15) & VP9IP_FOUR) * 32767);
-    return (v | ((((v + ((32767 - top) * VP9IP_FOUR)) >> 15) & VP9IP_FOUR) * 65535)) & (top * VP9IP_FOUR);
+# A sum of taps over four samples of 8 bits, rounded, >> 7 and not cut yet: 128 more, by VP9IP_BIAS8, and here 32640
+# more than that. Then each that is in 0..255 has bit 15, and none but the lower eight beside it
+#inline
+fn vp9_mc_sum8(z): i64 {
+    return (((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR)) + (32640 * VP9IP_FOUR);
+}
+# ...where one of them is outside that
+fn vp9_mc_cut8(z): i64 { return vp9_clip4(z - (32640 * VP9IP_FOUR), 128, 255); }
+# w x h samples of 8 bits at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and
+# the taps at c (0.11.4; of more bits: vp9_mc_across)
+fn vp9_mc_across8(s, ss, o, os, w, h, c): i64 {
+    var x = 0;
+    var z = 0;
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    ss = ss - (w * 2);
+    os = os - (w * 2);
+    while (h > 0) {
+        x = w;
+        while (x > 0) {
+            z = (load64(s - 4) * c1) + (load64(s - 2) * c2) + (load64(s) * c3) + (load64(s + 2) * c4)
+            + (load64(s + 4) * c5) + (load64(s + 6) * c6);
+            if ((c0 | c7) != 0) { z = z + (load64(s - 6) * c0) + (load64(s + 8) * c7); }
+            z = vp9_mc_sum8(z);
+            if ((z & 0xFF00FF00FF00FF00) != 0x8000800080008000) { z = vp9_mc_cut8(z); }
+            store64(o, z & (255 * VP9IP_FOUR));
+            s = s + 8;
+            o = o + 8;
+            x = x - 4;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...each by eight rows, of which the first is at s: four columns at a time, of which each sample is loaded once
+fn vp9_mc_down8(s, ss, o, os, w, h, c): i64 {
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    while (w > 0) {
+        var p = s;
+        var q = o;
+        var r0 = load64(p);
+        p = p + ss;
+        var r1 = load64(p);
+        p = p + ss;
+        var r2 = load64(p);
+        p = p + ss;
+        var r3 = load64(p);
+        p = p + ss;
+        var r4 = load64(p);
+        p = p + ss;
+        var r5 = load64(p);
+        p = p + ss;
+        var r6 = load64(p);
+        p = p + ss;
+        var y = h;
+        while (y > 0) {
+            var r7 = load64(p);
+            var z = (r1 * c1) + (r2 * c2) + (r3 * c3) + (r4 * c4) + (r5 * c5) + (r6 * c6);
+            if ((c0 | c7) != 0) { z = z + (r0 * c0) + (r7 * c7); }
+            z = vp9_mc_sum8(z);
+            if ((z & 0xFF00FF00FF00FF00) != 0x8000800080008000) { z = vp9_mc_cut8(z); }
+            store64(q, z & (255 * VP9IP_FOUR));
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = r6;
+            r6 = r7;
+            p = p + ss;
+            q = q + os;
+            y = y - 1;
+        }
+        s = s + 8;
+        o = o + 8;
+        w = w - 4;
+    }
+    return 0;
 }
 # w x h samples at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and the taps at
 # c. depth: BitDepth
 fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
+    if (depth == 8) { return vp9_mc_across8(s, ss, o, os, w, h, c); }
     var c0 = load64(c);
     var c1 = load64(c + 8);
     var c2 = load64(c + 16);
@@ -78619,35 +79562,25 @@ fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
         var x = 0;
         while (x < w) {
             var p = s + x;
-            var z = 0;
-            if (depth == 8) {
-                z = (load64(p - 6) * c0) + (load64(p - 4) * c1) + (load64(p - 2) * c2) + (load64(p) * c3)
-                + (load64(p + 2) * c4) + (load64(p + 4) * c5) + (load64(p + 6) * c6) + (load64(p + 8) * c7);
-                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
-                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
-                else { z = vp9_clip4(z, 128, 255); }
-            } else {
-                var a = load64(p - 6);
-                var b = load64(p - 4);
-                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
-                var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
-                a = load64(p - 2);
-                b = load64(p);
-                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
-                y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
-                a = load64(p + 2);
-                b = load64(p + 4);
-                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
-                y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
-                a = load64(p + 6);
-                b = load64(p + 8);
-                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
-                y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
-                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
-                y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
-                z = vp9_clip4(z | (y << 16), 2048, top);
-            }
-            store64(o + x, z);
+            var a = load64(p - 6);
+            var b = load64(p - 4);
+            var z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+            var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+            a = load64(p - 2);
+            b = load64(p);
+            z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+            y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+            a = load64(p + 2);
+            b = load64(p + 4);
+            z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+            y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+            a = load64(p + 6);
+            b = load64(p + 8);
+            z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+            y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+            z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+            y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+            store64(o + x, vp9_clip4(z | (y << 16), 2048, top));
             x = x + 8;
         }
         s = s + ss;
@@ -78659,6 +79592,9 @@ fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
 # ...each by eight rows, of which the first is at s: of the row r of h those from ( y + r * step ) >> 4 on, by the taps
 # of its sixteenth among those of a filter at `filter`. y: 0 to 15; step: 16 where the picture has this one's size
 fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
+    if ((depth == 8) && (step == 16)) {
+        return vp9_mc_down8(s + ((y >> 4) * ss), ss, o, os, w, h, filter + ((y & 15) * 64));
+    }
     var top = (1 << depth) - 1;
     w = w * 2;
     while (h > 0) {
@@ -78690,9 +79626,7 @@ fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
                 z = z + (load64(p) * c5);
                 p = p + ss;
                 z = z + (load64(p) * c6) + (load64(p + ss) * c7);
-                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
-                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
-                else { z = vp9_clip4(z, 128, 255); }
+                z = vp9_mc_cut8(vp9_mc_sum8(z));
             } else {
                 var a = load64(p);
                 var b = load64(p + ss);
@@ -78727,8 +79661,37 @@ fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
     }
     return 0;
 }
+# ...across a picture of another size, of 8 bits (0.11.4; of more: vp9_mc_steps). A word of four samples times the word
+# of their taps the other way round has the sum of the four products in its upper lane, and what lies below it is
+# between -2^46 and 2^48 - 2^46, so that with 2^46 more it is as if it were not there.
+fn vp9_mc_steps8(s, ss, o, os, w, h, filter, x, step): i64 {
+    var c = 0;
+    while (c < w) {
+        var k = filter + ((x & 15) * 64);
+        var first = load64(k + 24) + (load64(k + 16) << 16) + (load64(k + 8) << 32) + (load64(k) << 48);
+        var second = load64(k + 56) + (load64(k + 48) << 16) + (load64(k + 40) << 32) + (load64(k + 32) << 48);
+        var p = s + ((x >> 4) * 2);
+        var q = o + (c * 2);
+        var y = h;
+        while (y > 0) {
+            # (the sum is -13770 .. 46410: with 128 of what it is cut to, and what rounds it, in 16 bits)
+            var v = (((load64(p) * first) + 0x400000000000) >> 48)
+            + (((load64(p + 8) * second) + 0x400000000000) >> 48);
+            v = (((v + 16448) & 65535) >> 7) - 128;
+            if ((v & (0 - 256)) != 0) { if (v < 0) { v = 0; } else { v = 255; } }
+            store16(q, v);
+            p = p + ss;
+            q = q + os;
+            y = y - 1;
+        }
+        x = x + step;
+        c = c + 1;
+    }
+    return 0;
+}
 # ...across a picture of another size, from the sixteenth x of the sample three behind s on, in steps of `step`
 fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
+    if (depth == 8) { return vp9_mc_steps8(s, ss, o, os, w, h, filter, x, step); }
     var top = (1 << depth) - 1;
     var c = 0;
     while (c < w) {
@@ -78763,14 +79726,33 @@ fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
 }
 # w x h samples as they are, or with `two` the mean of them and those that are there, a half up
 fn vp9_mc_put(s, ss, o, os, w, h, two): i64 {
+    var x = 0;
     w = w * 2;
-    while (h > 0) {
-        var x = 0;
-        if (two == 0) { while (x < w) { store64(o + x, load64(s + x)); x = x + 8; } }
-        while (x < w) {
-            store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
-            x = x + 8;
+    if (two != 0) {
+        while (h > 0) {
+            x = w;
+            while (x > 0) {
+                x = x - 8;
+                store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
+            }
+            s = s + ss;
+            o = o + os;
+            h = h - 1;
         }
+        return 0;
+    }
+    while (h > 0) {
+        x = w;
+        while (x >= 32) {
+            x = x - 32;
+            var p = s + x;
+            var q = o + x;
+            store64(q, load64(p));
+            store64(q + 8, load64(p + 8));
+            store64(q + 16, load64(p + 16));
+            store64(q + 24, load64(p + 24));
+        }
+        while (x > 0) { x = x - 8; store64(o + x, load64(s + x)); }
         s = s + ss;
         o = o + os;
         h = h - 1;
@@ -79010,8 +79992,9 @@ fn vp9_residual(t): i64 {
 
 # @public — drishti VP9: the loop filter (8.8; 0.11.2), over a whole picture once it is made.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp9_hdr.cyr,
-# src/vp9_mv.cyr (Vp9Mi, the grid) and src/vp9_token.cyr (vp9_uv_tx). Every symbol carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3, dr_turn4),
+# src/vp9_hdr.cyr, src/vp9_mv.cyr (Vp9Mi, the grid), src/vp9_token.cyr (vp9_uv_tx) and src/vp9_inter.cyr (vp9_clip4,
+# VP9IP_FOUR). Every symbol carries the vp9_ prefix.
 #
 # THE ORDER is the standard's: superblock by superblock, in each first the edges across which one goes from left to
 # right, then those from top to bottom. The planes know nothing of each other, so each is filtered by itself.
@@ -79024,12 +80007,28 @@ fn vp9_residual(t): i64 {
 #
 # HOW FAR. The samples an edge changes are up to seven on each side, eight are read. A wide filter that would reach over
 # the frame's end in chroma gives way to the next smaller one (8.8.3).
+#
+# FOUR PLACES AT A TIME (0.11.4). Samples lie 16 bits wide in a picture, and four of them are a word of four lanes. What
+# is filtered across is a word for each sample's distance from the edge; between columns the samples are laid on their
+# side first (dr_turn4). Where a lane may fall below 0 it is said how that is met, for the places that are not filtered
+# too, whose results are thrown away. Of up to 12 bits, the sum of sixteen samples is a lane's.
 
 enum Vp9Loop {
-    VP9LF_TABLE = 64;      # bytes: the level [ segment ][ ref_frame ][ 1 for a mode that moves ]
+    VP9LF_TOPS  = 0x8000800080008000;   # each lane's top bit
+}
+# What the filters go by at a level (vp9_loop_limits), for four lanes, with 32768 more in each; but for the last two
+enum Vp9LoopLimits {
+    VP9LL_INNER   = 0;     # limit
+    VP9LL_EDGE    = 8;     # blimit,
+    VP9LL_QUARTER = 16;    # and a quarter of it
+    VP9LL_HIGH    = 24;    # thresh
+    VP9LL_ONE     = 32;    # what flat is: 1, of 8 bits
+    VP9LL_DEPTH   = 40;    # BitDepth,
+    VP9LL_LOW     = 48;    # and 1 where limit is less than 2, before BitDepth's shift: numbers
+    VP9LL_SIZE    = 56;
 }
 
-# 8.8.1: the levels, into `table`
+# 8.8.1: the levels, into the 64 bytes at `table` (VP9TL_LEVELS)
 fn vp9_loop_levels(s, table): i64 {
     var frame = load64(s + VP9S_LEVEL);
     var shift = frame >> 5;
@@ -79053,15 +80052,9 @@ fn vp9_loop_levels(s, table): i64 {
     return 0;
 }
 
-#inline
-fn vp9_abs(x): i64 {
-    if (x < 0) { return 0 - x; }
-    return x;
-}
-# 8.8.5: n places along an edge. p: the first sample behind it; step: bytes across it, along: bytes along it; size: the
-# widest filter there may be, 0 four samples, 1 eight, 2 sixteen
-fn vp9_loop_edge(p, step, along, n, size, level, sharp, depth): i64 {
-    # 8.8.4
+# 8.8.4: what the filters go by at a level, into l: words of four lanes, those that something is held against with 32768
+# more in each. sharp: loop_filter_sharpness; depth: BitDepth
+fn vp9_loop_limits(l, level, sharp, depth): i64 {
     var limit = level;
     if (sharp > 0) {
         limit = level >> (1 + (sharp > 4));
@@ -79069,186 +80062,415 @@ fn vp9_loop_edge(p, step, along, n, size, level, sharp, depth): i64 {
     }
     if (limit < 1) { limit = 1; }
     var bd = depth - 8;
-    var blimit = ((2 * (level + 2)) + limit) << bd;
-    limit = limit << bd;
-    var thresh = (level >> 4) << bd;
-    var one = 1 << bd;
-    while (n > 0) {
-        var p0 = load16(p - step);
-        var p1 = load16(p - (2 * step));
-        var p2 = load16(p - (3 * step));
-        var p3 = load16(p - (4 * step));
-        var q0 = load16(p);
-        var q1 = load16(p + step);
-        var q2 = load16(p + (2 * step));
-        var q3 = load16(p + (3 * step));
-        var dp = vp9_abs(p1 - p0);
-        var dq = vp9_abs(q1 - q0);
-        var no = ((vp9_abs(p0 - q0) * 2) + (vp9_abs(p1 - q1) >> 1)) > blimit;
-        no = no || (dp > limit) || (dq > limit) || (vp9_abs(p2 - p1) > limit) || (vp9_abs(q2 - q1) > limit);
-        no = no || (vp9_abs(p3 - p2) > limit) || (vp9_abs(q3 - q2) > limit);
-        if (no == 0) {
-            var flat = (size > 0) && (dp <= one) && (dq <= one) && (vp9_abs(p2 - p0) <= one);
-            flat = flat && (vp9_abs(q2 - q0) <= one) && (vp9_abs(p3 - p0) <= one) && (vp9_abs(q3 - q0) <= one);
-            if (flat == 0) { vp9_loop_narrow(p, step, p1, p0, q0, q1, (dp > thresh) || (dq > thresh), depth); }
-            elif ((size < 2) || (vp9_loop_flat2(p, step, p0, q0, one) == 0)) {
-                # a sum of eight, one of them left behind and one taken in from a place to the next
-                var sum = (3 * p3) + (2 * p2) + p1 + p0 + q0 + 4;
-                store16(p - (3 * step), sum >> 3);
-                sum = sum - p3 - p2 + p1 + q1;
-                store16(p - (2 * step), sum >> 3);
-                sum = sum - p3 - p1 + p0 + q2;
-                store16(p - step, sum >> 3);
-                sum = sum - p3 - p0 + q0 + q3;
-                store16(p, sum >> 3);
-                sum = sum - p2 - q0 + q1 + q3;
-                store16(p + step, sum >> 3);
-                sum = sum - p1 - q1 + q2 + q3;
-                store16(p + (2 * step), sum >> 3);
-            } else { vp9_loop_wide(p, step); }
+    var edge = ((2 * (level + 2)) + limit) << bd;
+    store64(l + VP9LL_INNER, ((limit << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_EDGE, (edge * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_QUARTER, ((edge >> 2) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_HIGH, (((level >> 4) << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_ONE, ((1 << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_DEPTH, depth);
+    store64(l + VP9LL_LOW, limit < 2);
+    return 0;
+}
+
+# In each lane of a + l - b and b + l - a bit 15 says that a and b are no further apart than L, l being L + 32768
+#inline
+fn vp9_near(a, b, l): i64 { return (a + l - b) & (b + l - a); }
+# |a - b| in each lane
+#inline
+fn vp9_apart(a, b): i64 {
+    var x = (a ^ b) & ((((a + VP9LF_TOPS - b) >> 15) & VP9IP_FOUR) * 65535);
+    return (b ^ x) - (a ^ x);
+}
+# u where a lane of m is all ones, and `old` where it is 0
+#inline
+fn vp9_where(old, u, m): i64 { return old ^ ((old ^ u) & m); }
+
+# Whether the four words before the four at an edge, and the four behind the four behind it, are all v
+fn vp9_loop_same(p, step, v): i64 {
+    var at = p + (step << 2);
+    if ((load64(at) != v) || (load64(p - (step << 2) - step) != v)) { return 0; }
+    at = at + step;
+    p = p - (step << 1) - (step << 2);
+    if ((load64(at) != v) || (load64(p) != v)) { return 0; }
+    at = at + step;
+    p = p - step;
+    return (load64(at) == v) && (load64(p) == v) && (load64(at + step) == v) && (load64(p - step) == v);
+}
+# 8.8.5 at four places along an edge. p: the first samples behind it, a word; step: bytes to those behind them; size:
+# the widest filter there may be, 0 four samples, 1 eight, 2 sixteen; l: VP9LL_*. How many samples on each side may have
+# changed: 0, 4 or 8. from: 0; or, when they lie on their side at p, where the picture has them, `along` bytes from a
+# row to the next: then the four samples furthest away on each side are not at p yet
+fn vp9_loop_four(p, step, size, l, from, along): i64 {
+    var two = step << 1;
+    var three = two + step;
+    var near = 0;
+    var p1 = load64(p - two);
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    if (size == 0) {
+        # where the samples beside the edge are near each other everywhere, and none differs by more than 1 across it,
+        # the narrow filter changes nothing
+        near = load64(l + VP9LL_HIGH);
+        if ((vp9_near(p0, q0, 0x8001800180018001) & vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS)
+          == VP9LF_TOPS) { return 0; }
+    }
+    var p2 = load64(p - three);
+    var q2 = load64(p + two);
+    var p3 = load64(p - three - step);
+    var q3 = load64(p + three);
+    if ((p0 == q0) && (size > 0)) {           # an average of samples that are the same is what they are
+        if (((p1 ^ p0) | (q1 ^ p0) | (p2 ^ p0) | (q2 ^ p0) | (p3 ^ p0) | (q3 ^ p0)) == 0) {
+            if (size == 1) { return 0; }
+            if (from == 0) { if (vp9_loop_same(p, step, p0) != 0) { return 0; } }
         }
+    }
+    var ok = VP9LF_TOPS;                      # filterMask,
+    var flat = 0;                             # and flatMask, all of it asked for where the first two are everywhere
+    var all = 0;
+    if (size > 0) {
+        near = load64(l + VP9LL_ONE);
+        flat = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS;
+        if (flat == VP9LF_TOPS) {
+            all = 1;
+            flat = flat & vp9_near(p2, p0, near) & vp9_near(q2, q0, near) & vp9_near(p3, p0, near)
+            & vp9_near(q3, q0, near);
+        }
+    }
+    # (what is flat everywhere has no step of more than 2 of these, and the limit is that much or more but at the lowest
+    # levels)
+    if ((flat != VP9LF_TOPS) || (load64(l + VP9LL_LOW) != 0)) {
+        near = load64(l + VP9LL_INNER);
+        ok = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & vp9_near(p2, p1, near) & vp9_near(q2, q1, near)
+        & VP9LF_TOPS;
+        if (ok == 0) { return 0; }
+        ok = ok & vp9_near(p3, p2, near) & vp9_near(q3, q2, near);
+    }
+    # (2 * |p0 - q0| + |p1 - q1| / 2 is within the edge's limit where they are within a quarter of it and all of it)
+    if ((ok & vp9_near(p0, q0, load64(l + VP9LL_QUARTER)) & vp9_near(p1, q1, load64(l + VP9LL_EDGE))) != ok) {
+        ok = ok & (load64(l + VP9LL_EDGE) - (2 * vp9_apart(p0, q0))
+          - ((vp9_apart(p1, q1) >> 1) & (32767 * VP9IP_FOUR)));
+    }
+    if (ok == 0) { return 0; }
+    var out = 4;
+    flat = flat & ok;
+    if ((flat != 0) && (all == 0)) {
+        near = load64(l + VP9LL_ONE);
+        flat = flat & vp9_near(p2, p0, near) & vp9_near(q2, q0, near) & vp9_near(p3, p0, near)
+        & vp9_near(q3, q0, near);
+    }
+    if (flat != 0) {
+        ok = ok ^ flat;
+        if (size == 2) {
+            if (from != 0) {                  # now they are asked for
+                dr_turn4(from - 16, along, p - 64, 8);
+                dr_turn4(from + 8, along, p + 32, 8);
+            }
+            var wide = vp9_loop_wide(p, step, flat, load64(l + VP9LL_ONE), p0, q0);
+            if (wide != 0) {                  # (what it made of its lanes stays)
+                out = 8;
+                flat = flat ^ wide;
+                if ((flat | ok) == 0) { return 8; }
+                p2 = load64(p - three);
+                p1 = load64(p - two);
+                p0 = load64(p - step);
+                q0 = load64(p);
+                q1 = load64(p + step);
+                q2 = load64(p + two);
+            }
+        }
+        if (flat != 0) {
+            flat = (flat >> 15) * 65535;
+            # a sum of eight, one of them left behind and one taken in from a place to the next
+            var sum = (3 * p3) + (2 * p2) + p1 + p0 + q0 + (4 * VP9IP_FOUR);
+            var a2 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p2 + p1 + q1;
+            var a1 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p1 + p0 + q2;
+            var a0 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p0 + q0 + q3;
+            var b0 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p2 - q0 + q1 + q3;
+            var b1 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p1 - q1 + q2 + q3;
+            sum = (sum >> 3) & (8191 * VP9IP_FOUR);
+            if (flat != (0 - 1)) {
+                a2 = vp9_where(p2, a2, flat);
+                a1 = vp9_where(p1, a1, flat);
+                a0 = vp9_where(p0, a0, flat);
+                b0 = vp9_where(q0, b0, flat);
+                b1 = vp9_where(q1, b1, flat);
+                sum = vp9_where(q2, sum, flat);
+            }
+            store64(p - three, a2);
+            store64(p - two, a1);
+            store64(p - step, a0);
+            store64(p, b0);
+            store64(p + step, b1);
+            store64(p + two, sum);
+            p1 = a1;
+            p0 = a0;
+            q0 = b0;
+            q1 = b1;
+        }
+        if (ok == 0) { return out; }
+    }
+    # hevMask, the other way round: where the samples beside the edge are near each other
+    near = load64(l + VP9LL_HIGH);
+    var calm = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS;
+    # 8.8.5.2, with half the range more in each lane. The standard takes that off the samples first; the differences are
+    # the same without, and a sum so cut and brought back is the sum cut to the samples' range
+    ok = (ok >> 15) * 65535;
+    calm = (calm >> 15) * 65535;
+    var depth = load64(l + VP9LL_DEPTH);
+    var half = (1 << (depth - 1)) * VP9IP_FOUR;
+    var top = (1 << depth) - 1;
+    var over = (65535 - top) * VP9IP_FOUR;
+    var w = half;
+    if ((ok & (calm ^ (0 - 1))) != 0) {       # the outer samples count only where it is not calm
+        w = p1 - q1 + half;
+        if ((w & over) != 0) { w = vp9_clip4(w + (8192 * VP9IP_FOUR), 8192, top); }
+        w = vp9_where(w, half, calm);
+    }
+    w = w + (3 * (q0 - p0));
+    if ((w & over) != 0) { w = vp9_clip4(w + (16384 * VP9IP_FOUR), 16384, top); }
+    half = half >> 3;
+    # what ( w + 4 ) >> 3 and ( w + 3 ) >> 3 are, of a w + 4 and a w + 3 cut to the range first
+    var a = w + (4 * VP9IP_FOUR);
+    a = ((a >> 3) & (8191 * VP9IP_FOUR)) - ((a >> depth) & VP9IP_FOUR) - half;
+    var b = w + (3 * VP9IP_FOUR);
+    b = p0 + ((b >> 3) & (8191 * VP9IP_FOUR)) - ((b >> depth) & VP9IP_FOUR) - half;
+    var c = q0 - a;
+    a = (((a + half + VP9IP_FOUR) >> 1) & (32767 * VP9IP_FOUR)) - (half >> 1);   # ( a + 1 ) >> 1
+    var d = p1 + a;
+    a = q1 - a;
+    if (((a | b | c | d) & over) != 0) {
+        a = vp9_clip4(a + (8192 * VP9IP_FOUR), 8192, top);
+        b = vp9_clip4(b + (8192 * VP9IP_FOUR), 8192, top);
+        c = vp9_clip4(c + (8192 * VP9IP_FOUR), 8192, top);
+        d = vp9_clip4(d + (8192 * VP9IP_FOUR), 8192, top);
+    }
+    calm = ok & calm;
+    if (calm != (0 - 1)) {
+        a = vp9_where(q1, a, calm);
+        b = vp9_where(p0, b, ok);
+        c = vp9_where(q0, c, ok);
+        d = vp9_where(p1, d, calm);
+    }
+    store64(p - two, d);
+    store64(p - step, b);
+    store64(p, c);
+    store64(p + step, a);
+    return out;
+}
+# 8.8.5.3 with log2Size 4, where flatMask2 has it: the four samples behind the first four are as the ones at the edge,
+# p0 and q0, on both sides. Seven samples on each side, each the average of sixteen about it. flat: bit 15 of the lanes
+# to ask for; near: VP9LL_ONE. The lanes that were filtered, as `flat` has them
+fn vp9_loop_wide(p, step, flat, near, p0, q0): i64 {
+    var at = p - (step << 2) - step;
+    var p4 = load64(at);
+    at = at - step;
+    var p5 = load64(at);
+    at = at - step;
+    var p6 = load64(at);
+    var p7 = load64(at - step);
+    var up = p0 + near;                       # vp9_near( , p0, near) of four, and of four with q0
+    var down = near - p0;
+    flat = flat & (up - p7) & (p7 + down) & (up - p6) & (p6 + down) & (up - p5) & (p5 + down) & (up - p4) & (p4 + down);
+    if (flat == 0) { return 0; }
+    var to = p + (step << 2);
+    var q4 = load64(to);
+    to = to + step;
+    var q5 = load64(to);
+    to = to + step;
+    var q6 = load64(to);
+    var q7 = load64(to + step);
+    up = q0 + near;
+    down = near - q0;
+    flat = flat & (up - q7) & (q7 + down) & (up - q6) & (q6 + down) & (up - q5) & (q5 + down) & (up - q4) & (q4 + down);
+    if (flat == 0) { return 0; }
+    var m = (flat >> 15) * 65535;
+    var v[112];   # bytes: 14 words, p6 to p0 and q0 to q6
+    store64(&v, p6);
+    store64(&v + 8, p5);
+    store64(&v + 16, p4);
+    store64(&v + 48, p0);
+    store64(&v + 56, q0);
+    store64(&v + 88, q4);
+    store64(&v + 96, q5);
+    store64(&v + 104, q6);
+    to = p - (step << 1);
+    store64(&v + 40, load64(to));
+    to = to - step;
+    store64(&v + 32, load64(to));
+    store64(&v + 24, load64(to - step));
+    to = p + step;
+    store64(&v + 64, load64(to));
+    to = to + step;
+    store64(&v + 72, load64(to));
+    store64(&v + 80, load64(to + step));
+    # the fifteen about a sample, those past an end that end's: first about p6, less what q0 brings
+    var sum = (7 * p7) + p6 + p5 + p4 + load64(&v + 24) + load64(&v + 32) + load64(&v + 40) + p0 + (8 * VP9IP_FOUR);
+    var i = 0;
+    while (i < 56) {      # p6 to p0: a p7 is left behind, and one of q0 to q6 taken in
+        sum = sum + load64(&v + 56 + i);
+        q0 = ((sum + load64(&v + i)) >> 4) & (4095 * VP9IP_FOUR);
+        if (m != (0 - 1)) { q0 = vp9_where(load64(&v + i), q0, m); }
+        store64(at, q0);
+        sum = sum - p7;
+        at = at + step;
+        i = i + 8;
+    }
+    sum = sum + q7;
+    while (i < 112) {     # q0 to q6: one of p7 to p1 is, and a q7
+        q0 = ((sum + load64(&v + i)) >> 4) & (4095 * VP9IP_FOUR);
+        if (m != (0 - 1)) { q0 = vp9_where(load64(&v + i), q0, m); }
+        store64(at, q0);
+        sum = sum + q7 - load64(&v + i - 56);
+        at = at + step;
+        i = i + 8;
+    }
+    return flat;
+}
+# Whether in each of four rows the samples about the edge at p are all the same: the four on each side, or eight where
+# the filter may be the widest. Then none changes, and no row needs to be laid on its side
+fn vp9_loop_even(p, along, size): i64 {
+    var n = 4;
+    while (n > 0) {
+        var v = load64(p);
+        if (v != load64(p - 8)) { return 0; }
+        if ((v << 16) != (v >> 16 << 16)) { return 0; }
+        if (size == 2) { if ((v != load64(p - 16)) || (v != load64(p + 8))) { return 0; } }
         p = p + along;
         n = n - 1;
     }
-    return 0;
-}
-# 8.8.5.1, flatMask2: whether the four samples behind the next four are as the ones at the edge, on both sides
-fn vp9_loop_flat2(p, step, p0, q0, one): i64 {
-    var i = 4;
-    while (i < 8) {
-        if (vp9_abs(load16(p - ((i + 1) * step)) - p0) > one) { return 0; }
-        if (vp9_abs(load16(p + (i * step)) - q0) > one) { return 0; }
-        i = i + 1;
-    }
     return 1;
 }
-# 8.8.5.2. The standard takes 2^(BitDepth-1) off the samples first; the differences are the same without, and a sum so
-# cut and brought back is the sum cut to the samples' range
-fn vp9_loop_narrow(p, step, p1, p0, q0, q1, high, depth): i64 {
-    var low = 0 - (1 << (depth - 1));
-    var top = 0 - low - 1;
-    var most = (1 << depth) - 1;
-    var f = 3 * (q0 - p0);
-    if (high != 0) { f = f + dr_clip3(low, top, p1 - q1); }
-    f = dr_clip3(low, top, f);
-    var a = dr_clip3(low, top, f + 4) >>> 3;
-    var b = dr_clip3(low, top, f + 3) >>> 3;
-    store16(p, dr_clip3(0, most, q0 - a));
-    store16(p - step, dr_clip3(0, most, p0 + b));
-    if (high == 0) {
-        a = (a + 1) >>> 1;
-        store16(p + step, dr_clip3(0, most, q1 - a));
-        store16(p - (2 * step), dr_clip3(0, most, p1 + a));
+# 8.8.5: n places along an edge, 4 or 8. p: the first sample behind it; step: bytes across it, along: bytes along it, of
+# which one is 2; size, l: as above
+fn vp9_loop_edge(p, step, along, n, size, l): i64 {
+    if (along == 2) {
+        vp9_loop_four(p, step, size, l, 0, 0);
+        if (n > 4) { vp9_loop_four(p + 8, step, size, l, 0, 0); }
+        return 0;
     }
-    return 0;
-}
-# 8.8.5.3 with log2Size 4: seven samples on each side, each the average of sixteen about it
-fn vp9_loop_wide(p, step): i64 {
-    var v[128];    # bytes: 16 i64: p7 to p0, q0 to q7
-    var i = 0;
-    var at = p - (8 * step);
-    while (i < 16) { store64(&v + (i * 8), load16(at)); at = at + step; i = i + 1; }
-    var first = load64(&v);
-    var last = load64(&v + 120);
-    var sum = 8 + (9 * first);               # the fifteen about the first of all, and that one again
-    i = 1;
-    while (i < 8) { sum = sum + load64(&v + (i * 8)); i = i + 1; }
-    # (at i: the samples i - 7 to i + 7, those past an end that end's, and i once more)
-    var before = first;
-    at = p - (7 * step);
-    i = 1;
-    while (i < 15) {
-        var new = last;
-        if (i < 9) { new = load64(&v + ((i + 7) * 8)); }
-        var old = first;
-        if (i > 8) { old = load64(&v + ((i - 8) * 8)); }
-        var here = load64(&v + (i * 8));
-        sum = sum + new - old + here - before;
-        store16(at, sum >> 4);
-        before = here;
-        at = at + step;
-        i = i + 1;
+    var t[128];   # bytes: sixteen words: the eight columns before the edge and the eight behind it, a word each
+    while (n > 0) {   # four rows laid on their side
+        if (vp9_loop_even(p, along, size) != 0) { p = p + (4 * along); n = n - 4; continue; }
+        dr_turn4(p - 8, along, &t + 32, 8);
+        dr_turn4(p, along, &t + 64, 8);
+        var did = vp9_loop_four(&t + 64, 8, size, l, p, along);
+        if (did != 0) {
+            dr_turn4(&t + 32, 8, p - 8, along);
+            dr_turn4(&t + 64, 8, p, along);
+            if (did == 8) {
+                dr_turn4(&t, 8, p - 16, along);
+                dr_turn4(&t + 96, 8, p + 8, along);
+            }
+        }
+        p = p + (4 * along);
+        n = n - 4;
     }
     return 0;
 }
 
-# 8.8.2: the edges of the superblock at `row`, `col` of plane c of the picture f. way 0: from left to right, 1: from
-# top to bottom
-fn vp9_loop_block(s, f, grid, table, row, col, c, way): i64 {
+# What the filter asks of a block, once for all its 8x8, into its record m, when it has been read: its level, and in
+# VP9MI_LOOP from the lowest bit on, two bits each, its transform's size, that in chroma, how wide it is and how high
+# (1, 2, 4 or 8 of 8x8 as 0 to 3); then 1 where its transforms' edges count too. t: the tile
+fn vp9_loop_says(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var ref = load8(m + VP9MI_REF);
+    var mode = load8(m + VP9MI_MODE);
+    var size = load8(m + VP9MI_SIZE);
+    var tx = load8(m + VP9MI_TX);
+    var at = (load8(m + VP9MI_SEGMENT) * 8) + (ref * 2) + ((mode > 9) && (mode != 12));
+    store8(m + VP9MI_LEVEL, load8(t + VP9TL_LEVELS + at));
+    tx = tx | (vp9_uv_tx(size, tx, load64(s + VP9S_SSX), load64(s + VP9S_SSY)) << 2);
+    tx = tx | (((0x3322211100000 >> (size * 4)) & 3) << 4) | (((0x3232121010000 >> (size * 4)) & 3) << 6);
+    store16(m + VP9MI_LOOP, tx | (((ref == 0) || (load8(m + VP9MI_SKIP) == 0)) << 8));
+    return 0;
+}
+# 8.8.2: the edges of the superblock at `row`, `col` of plane c of the picture f; limits: VP9LL_* of each level. way 0:
+# from left to right, 1: from top to bottom
+fn vp9_loop_block(s, f, grid, limits, row, col, c, way): i64 {
     var rows = load64(s + VP9S_ROWS);
     var cols = load64(s + VP9S_COLS);
-    var sharp = load64(s + VP9S_SHARP);
-    var depth = load64(s + VP9S_DEPTH);
     var ssx = 0;
     var ssy = 0;
     if (c > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
     var stride = dr_frame_plane_stride(f, c) * 2;
-    var base = dr_frame_plane_ptr(f, c);
     var step = 2;
     var along = stride;
     var sub = ssx;                           # of the plane in the direction one goes
-    if (way != 0) { step = stride; along = 2; sub = ssy; }
-    var y = 0;
-    while ((y < 8) && ((row + y) < rows)) {
-        var x = 0;
-        while ((x < 8) && ((col + x) < cols)) {
-            var r = row + y;
-            var k = col + x;
-            var m = load64(grid + (((r * cols) + k) * 8));
-            var ref = load8(m + VP9MI_REF);
-            var mode = load8(m + VP9MI_MODE);
-            var level = load8(table + (load8(m + VP9MI_SEGMENT) * 8) + (ref * 2) + ((mode > 9) && (mode != 12)));
+    var last = cols - 1;
+    if (way != 0) { step = stride; along = 2; sub = ssy; last = rows - 1; }
+    var tx_at = 8 + (2 * (c > 0));           # where in a block's word these are
+    var side_at = 12 + (2 * way);
+    var end = row + 8;
+    if (end > rows) { end = rows; }
+    var stop = col + 8;
+    if (stop > cols) { stop = cols; }
+    var r = row;
+    while (r < end) {
+        var g = grid + (((r * cols) + col) * 8);
+        var p = dr_frame_plane_ptr(f, c) + (((r * 8) >> ssy) * stride) + (((col * 8) >> ssx) * 2);
+        var k = col;
+        while (k < stop) {
+            var w = load32(load64(g) + VP9MI_LEVEL - 1) >> 8;
+            var level = w & 255;
             if (level != 0) {
-                var size = load8(m + VP9MI_SIZE);
-                var tx = load8(m + VP9MI_TX);
-                if (c > 0) { tx = vp9_uv_tx(size, tx, ssx, ssy); }
-                var p = base + (((r * 8) >> ssy) * stride) + (((k * 8) >> ssx) * 2);
-                var n = 8;                   # places along its edges, and whether it goes on behind its middle
-                var whole = 1;
+                var tx = (w >> tx_at) & 3;
                 var at = k;
-                var side = vp9_wide8(size);
-                var end = cols;
-                if (way != 0) {
-                    at = r;
-                    side = vp9_high8(size);
-                    end = rows;
-                    if ((ssx != 0) && (k == (cols - 1))) { n = 4; whole = 0; }
-                } elif ((ssy != 0) && (r == (rows - 1))) { n = 4; }
-                if ((sub != 0) && (at == (end - 1))) { whole = 0; }
-                var inside = (ref == 0) || (load8(m + VP9MI_SKIP) == 0);   # transforms' edges count
+                if (way != 0) { at = r; }
                 var unit = (at & 7) >> sub;  # in the superblock, in eights of samples
+                var inside = (w >> 16) & 1;  # transforms' edges count
                 # (sbSize is 16x16 at least in a plane of half the samples: only every other 8x8 is looked at there)
-                var starts = ((at & (side - 1)) == 0) || ((inside != 0) && ((unit & (((1 << tx) - 1) >> 1)) == 0));
-                if ((at > 0) && (starts != 0)) {
-                    var wide = tx;
-                    if (wide > 2) { wide = 2; }
-                    if ((tx == 0) && ((unit & 3) == 0)) { wide = 1; }
-                    if ((sub != 0) && (wide == 2) && (at == (end - 1))) { wide = 1; }
-                    vp9_loop_edge(p, step, along, n, wide, level, sharp, depth);
-                }
-                if ((tx == 0) && (inside != 0) && (whole != 0)) {
-                    vp9_loop_edge(p + (4 * step), step, along, n, 0, level, sharp, depth);
+                var starts = ((at & ((1 << ((w >> side_at) & 3)) - 1)) == 0)
+                || ((inside != 0) && ((unit & (((1 << tx) - 1) >> 1)) == 0));
+                if (((starts != 0) && (at > 0)) || ((tx == 0) && (inside != 0))) {
+                    var l = limits + (level * VP9LL_SIZE);
+                    var n = 8;               # places along its edges, and whether it goes on behind its middle
+                    var whole = (sub == 0) || (at != last);
+                    if (way != 0) { if ((ssx != 0) && (k == (cols - 1))) { n = 4; whole = 0; } }
+                    elif ((ssy != 0) && (r == (rows - 1))) { n = 4; }
+                    if ((at > 0) && (starts != 0)) {
+                        var wide = tx;
+                        if (wide > 2) { wide = 2; }
+                        if ((tx == 0) && ((unit & 3) == 0)) { wide = 1; }
+                        if ((sub != 0) && (wide == 2) && (at == last)) { wide = 1; }
+                        vp9_loop_edge(p, step, along, n, wide, l);
+                    }
+                    if ((tx == 0) && (inside != 0) && (whole != 0)) {
+                        vp9_loop_edge(p + (4 * step), step, along, n, 0, l);
+                    }
                 }
             }
-            x = x + 1 + ssx;
+            p = p + 16;
+            g = g + (8 << ssx);
+            k = k + 1 + ssx;
         }
-        y = y + 1 + ssy;
+        r = r + 1 + ssy;
     }
     return 0;
 }
 # The picture f, whose blocks are in `grid` (VP9TL_GRID)
 fn vp9_loop_picture(s, f, grid): i64 {
     if (load64(s + VP9S_LEVEL) == 0) { return 0; }
-    var table[64];   # bytes: VP9LF_TABLE
-    vp9_loop_levels(s, &table);
+    var limits[3584];   # bytes: VP9LL_SIZE for each level
+    var level = 1;
+    while (level < 64) {
+        vp9_loop_limits(&limits + (level * VP9LL_SIZE), level, load64(s + VP9S_SHARP), load64(s + VP9S_DEPTH));
+        level = level + 1;
+    }
     var c = 0;
     while (c < 3) {
         var row = 0;
         while (row < load64(s + VP9S_ROWS)) {
             var col = 0;
             while (col < load64(s + VP9S_COLS)) {
-                vp9_loop_block(s, f, grid, &table, row, col, c, 0);
-                vp9_loop_block(s, f, grid, &table, row, col, c, 1);
+                vp9_loop_block(s, f, grid, &limits, row, col, c, 0);
+                vp9_loop_block(s, f, grid, &limits, row, col, c, 1);
                 col = col + 8;
             }
             row = row + 8;
@@ -79516,6 +80738,7 @@ fn vp9_dec_block(t, r, c, size): i64 {
     if (load64(t + VP9TL_ERR) != DR_OK) { return 0; }
     var total = vp9_residual(t);
     if ((total == 0) && (size >= 3) && (load8(m + VP9MI_REF) != 0)) { store8(m + VP9MI_SKIP, 1); }
+    vp9_loop_says(t, m);
     var wide = vp9_wide8(size);
     var high = vp9_high8(size);
     if (wide > (cols - c)) { wide = cols - c; }
@@ -79689,6 +80912,7 @@ fn vp9_dec_frame(d, buf, len): i64 {
     if (e != DR_OK) { return e; }
     var t = load64(d + VP9D_TILE);
     vp9_make_factors(t);
+    vp9_loop_levels(s, t + VP9TL_LEVELS);
     if (load64(s + VP9S_INTRA) == 0) { vp9_inter_refs(t); }
     e = vp9_dec_tiles(d, p + size, buf + len);
     if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }

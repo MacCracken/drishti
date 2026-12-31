@@ -57,111 +57,215 @@ fn vp8_segment_factors(s, out): i64 {
     return 0;
 }
 
-# DCTextra (13.2): the bits behind dct_cat1 to dct_cat6, cat 0 to 5, on top of the range's first value
-fn vp8_read_extra(b, cat): i64 {
-    if (cat == 0) { return 5 + vbool_dec_bool(b, 159); }
-    if (cat == 1) {
-        var high = vbool_dec_bool(b, 165);
-        return 7 + (high << 1) + vbool_dec_bool(b, 145);
-    }
-    var p = 173 | (148 << 8) | (140 << 16);   # Pcat3
-    var v = 0;
-    var n = 3;
-    if (cat == 3) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); n = 4; }
-    if (cat == 4) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); n = 5; }
-    if (cat == 5) {   # Pcat6: eleven, the first three here
-        v = vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 243);
-        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
-        n = 8;
-    }
-    while (n > 0) {
-        v = (v << 1) + vbool_dec_bool(b, p & 255);
-        p = p >> 8;
-        n = n - 1;
-    }
-    return v + 3 + (2 << cat);   # 11, 19, 35, 67
-}
-
-# residual_block( ) (13.2, 13.3): a block's coefficients into c, those before `first` not coded. probs: of its type
-# [ 8 ][ 3 ][ 11 ]; ctx: how many of the blocks above and on the left have some; dc, ac: its factors. The place behind
-# the last token, 0 when there is none
-fn vp8_read_block(b, probs, ctx, first, dc, ac, c): i64 {
-    var bands = 0x7666666665463210;   # coeff_bands and zigzag, 4 bits a place
-    var zigzag = -92414186874371056;
-    var i = first;
-    var p = probs + (((i * 3) + ctx) * 11);   # (places 0 and 1 are of bands 0 and 1)
-    if (vbool_dec_bool(b, load8(p)) == 0) { return 0; }   # dct_eob
-    while (1) {
-        if (vbool_dec_bool(b, load8(p + 1)) == 0) {       # DCT_0: no end behind it
-            i = i + 1;
-            if (i == 16) { return 16; }
-            p = probs + (((bands >> (i * 4)) & 15) * 33);
-            continue;
-        }
-        var v = 1;
-        var next = 11;
-        if (vbool_dec_bool(b, load8(p + 2)) != 0) {
-            next = 22;
-            if (vbool_dec_bool(b, load8(p + 3)) == 0) {
-                v = 2;
-                if (vbool_dec_bool(b, load8(p + 4)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 5)); }
-            } elif (vbool_dec_bool(b, load8(p + 6)) == 0) {
-                v = vp8_read_extra(b, vbool_dec_bool(b, load8(p + 7)));
-            } else {
-                var high = vbool_dec_bool(b, load8(p + 8));
-                v = vp8_read_extra(b, 2 + (high << 1) + vbool_dec_bool(b, load8(p + 9 + high)));
-            }
-        }
-        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }
-        if (i == 0) { v = v * dc; } else { v = v * ac; }
-        store16(c + (((zigzag >> (i * 4)) & 15) * 2), v);
-        i = i + 1;
-        if (i == 16) { return 16; }
-        p = probs + (((bands >> (i * 4)) & 15) * 33) + next;
-        if (vbool_dec_bool(b, load8(p)) == 0) { return i; }
-    }
-    return 0;
-}
-
 # residual_data( ) (19.3) of a macroblock that has some. above, left: 9 bytes each, whether the blocks that border on it
 # have coefficients: 4 of Y, 2 of U, 2 of V, 1 of the last macroblock with a Y2 (13.3); they say it of this one behind
-# the call. y2: 1 where it has a Y2 block; f: its six factors; c: the coefficients, all 0 before. VP8TK_* of it
+# the call. y2: 1 where it has a Y2 block; f: its six factors; c: the coefficients, all 0 before. VP8TK_* of it.
+#
+# A block is residual_block( ) (13.2, 13.3), by the probabilities of its type [ 8 ][ 3 ][ 11 ]: by the place's band, and
+# by what came before: how many of the blocks above and on the left have some, then whether the last token was 0, 1 or
+# more. The bool decoder's state is in locals, and what vbool_dec_bool does with it is here for the four bools that most
+# tokens are made of.
+#
+# (Five locals live in registers: of those that last to the end of the outer loop the first five. So these are the
+# first, and what is done with them at the end is done inside it.)
 fn vp8_read_tokens(b, probs, above, left, y2, f, c): i64 {
+    var range = load64(b + VBOOL_RANGE);
+    var n = load64(b + VBOOL_AHEAD);
+    var v = load64(b + VBOOL_VALUE);
+    var i = 0;
+    var p = 0;
+    var split = 0;
+    var past = 0;                             # what of the window lies past the split: a bool of 0 where it is below 0
+    var x = 0;
+    var next = 0;
+    #ifdef VBOOL_TRACE
+    var who = load64(b + VBOOL_WHO) << 9;
+    #endif
     var got = 0;
-    var type = 3;
+    var k = 0;                                # the block: 0 to 23, but Y2 is first of all, as number 24
+    var odds = probs + 792;
     var first = 0;
-    var n = 0;
-    if (y2 != 0) {
-        n = vp8_read_block(b, probs + 264, load8(above + 8) + load8(left + 8), 0, load64(f + 16), load64(f + 24),
-          c + (VP8TK_Y2 * 2));
-        store8(above + 8, n > 0);
-        store8(left + 8, n > 0);
-        if (n > 0) { got = VP8TK_ANY; }
-        type = 0;
-        first = 1;
-    }
-    var odds = probs + (type * 264);
     var dc = load64(f);
     var ac = load64(f + 8);
-    var i = 0;
-    while (i < 24) {
-        var a = above + (i & 3);
-        var l = left + (i >> 2);
-        if (i >= 16) {   # U at 4 and 5, V at 6 and 7
-            if (i == 16) { odds = probs + 528; first = 0; dc = load64(f + 32); ac = load64(f + 40); }
-            a = above + 4 + ((i >> 1) & 2) + (i & 1);
-            l = left + 4 + ((i >> 1) & 2) + ((i >> 1) & 1);
-        }
-        n = vp8_read_block(b, odds, load8(a) + load8(l), first, dc, ac, c + (i * 32));
-        store8(a, n > 0);
-        store8(l, n > 0);
-        if (n > 0) { got = got | VP8TK_ANY; }
-        if (n > 1) { got = got | (1 << i); }
-        i = i + 1;
+    if (y2 != 0) {
+        k = 24;
+        odds = probs + 264;
+        dc = load64(f + 16);
+        ac = load64(f + 24);
     }
-    return got;
+    while (1) {
+        var above_at = above + (k & 3);
+        var left_at = left + (k >> 2);
+        if (k >= 16) {   # U at 4 and 5, V at 6 and 7, Y2 at 8
+            above_at = above + 4 + ((k >> 1) & 2) + (k & 1);
+            left_at = left + 4 + ((k >> 1) & 2) + ((k >> 1) & 1);
+            if (k == 24) { above_at = above + 8; left_at = left + 8; }
+        }
+        i = first;
+        p = odds + (((i * 3) + load8(above_at) + load8(left_at)) * 11);   # (places 0 and 1 are of bands 0 and 1)
+        while (1) {
+            split = (((range - 1) * load8(p)) >> 8) + 1;
+            past = v - (split << n);
+            if (past < 0) {                    # dct_eob
+                #ifdef VBOOL_TRACE
+                dr_tr_word((load8(p) << 1) | who);
+                #endif
+                range = split;
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+                break;
+            }
+            #ifdef VBOOL_TRACE
+            dr_tr_word(1 | (load8(p) << 1) | who);
+            #endif
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            while (1) {
+                split = (((range - 1) * load8(p + 1)) >> 8) + 1;
+                past = v - (split << n);
+                if (past >= 0) { break; }
+                #ifdef VBOOL_TRACE
+                dr_tr_word((load8(p + 1) << 1) | who);
+                #endif
+                range = split;                # DCT_0: no dct_eob behind it
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+                i = i + 1;
+                if (i == 16) { break; }
+                p = odds + (((0x7666666665463210 >> (i * 4)) & 15) * 33);   # coeff_bands, 4 bits a place
+            }
+            if (i == 16) { break; }
+            #ifdef VBOOL_TRACE
+            dr_tr_word(1 | (load8(p + 1) << 1) | who);
+            #endif
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            x = 1;
+            next = 11;
+            split = (((range - 1) * load8(p + 2)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 2) << 1) | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                next = 22;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            if (next == 22) {
+                store64(b + VBOOL_RANGE, range);
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                x = vbool_dec_large(b, p + 3, 254 | (254 << 8) | (243 << 16), 3, 0);   # (Pcat6: eleven)
+                range = load64(b + VBOOL_RANGE);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            if (i == 0) { x = x * dc; } else { x = x * ac; }
+            split = (range + 1) >> 1;         # the sign, at even odds
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | 256 | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                x = 0 - x;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store16(c + (k * 32) + (((0xFEB7ADC963258410 >> (i * 4)) & 15) * 2), x);   # zigzag
+            i = i + 1;
+            if (i == 16) { break; }
+            p = odds + (((0x7666666665463210 >> (i * 4)) & 15) * 33) + next;
+        }
+        # i: the place behind the last token
+        if (i > first) {
+            store8(above_at, 1);
+            store8(left_at, 1);
+            got = got | VP8TK_ANY;
+            if (i > 1) { got = got | (1 << k); }
+        } else {
+            store8(above_at, 0);
+            store8(left_at, 0);
+        }
+        k = k + 1;
+        if (k == 25) {
+            got = got & VP8TK_ANY;
+            k = 0;
+            odds = probs;
+            first = 1;
+            dc = load64(f);
+            ac = load64(f + 8);
+        } elif (k == 16) {
+            odds = probs + 528;
+            first = 0;
+            dc = load64(f + 32);
+            ac = load64(f + 40);
+        } elif (k == 24) {
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            return got;
+        }
+    }
+    return 0;
 }
 # A macroblock without coefficients (13.1): its borders say so, but that of Y2 only if it had one
 fn vp8_no_tokens(above, left, y2): i64 {

@@ -70,15 +70,104 @@ fn vp9_inter_refs(t): i64 {
 
 # ================================================================ the filters
 
-# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 8192
-fn vp9_clip4(v, low, top): i64 {
-    v = v + ((32768 - low) * VP9IP_FOUR);
-    v = v & (((v >> 15) & VP9IP_FOUR) * 32767);
-    return (v | ((((v + ((32767 - top) * VP9IP_FOUR)) >> 15) & VP9IP_FOUR) * 65535)) & (top * VP9IP_FOUR);
+# A sum of taps over four samples of 8 bits, rounded, >> 7 and not cut yet: 128 more, by VP9IP_BIAS8, and here 32640
+# more than that. Then each that is in 0..255 has bit 15, and none but the lower eight beside it
+#inline
+fn vp9_mc_sum8(z): i64 {
+    return (((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR)) + (32640 * VP9IP_FOUR);
+}
+# ...where one of them is outside that
+fn vp9_mc_cut8(z): i64 { return vp9_clip4(z - (32640 * VP9IP_FOUR), 128, 255); }
+# w x h samples of 8 bits at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and
+# the taps at c (0.11.4; of more bits: vp9_mc_across)
+fn vp9_mc_across8(s, ss, o, os, w, h, c): i64 {
+    var x = 0;
+    var z = 0;
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    ss = ss - (w * 2);
+    os = os - (w * 2);
+    while (h > 0) {
+        x = w;
+        while (x > 0) {
+            z = (load64(s - 4) * c1) + (load64(s - 2) * c2) + (load64(s) * c3) + (load64(s + 2) * c4)
+            + (load64(s + 4) * c5) + (load64(s + 6) * c6);
+            if ((c0 | c7) != 0) { z = z + (load64(s - 6) * c0) + (load64(s + 8) * c7); }
+            z = vp9_mc_sum8(z);
+            if ((z & 0xFF00FF00FF00FF00) != 0x8000800080008000) { z = vp9_mc_cut8(z); }
+            store64(o, z & (255 * VP9IP_FOUR));
+            s = s + 8;
+            o = o + 8;
+            x = x - 4;
+        }
+        s = s + ss;
+        o = o + os;
+        h = h - 1;
+    }
+    return 0;
+}
+# ...each by eight rows, of which the first is at s: four columns at a time, of which each sample is loaded once
+fn vp9_mc_down8(s, ss, o, os, w, h, c): i64 {
+    var c0 = load64(c);
+    var c1 = load64(c + 8);
+    var c2 = load64(c + 16);
+    var c3 = load64(c + 24);
+    var c4 = load64(c + 32);
+    var c5 = load64(c + 40);
+    var c6 = load64(c + 48);
+    var c7 = load64(c + 56);
+    while (w > 0) {
+        var p = s;
+        var q = o;
+        var r0 = load64(p);
+        p = p + ss;
+        var r1 = load64(p);
+        p = p + ss;
+        var r2 = load64(p);
+        p = p + ss;
+        var r3 = load64(p);
+        p = p + ss;
+        var r4 = load64(p);
+        p = p + ss;
+        var r5 = load64(p);
+        p = p + ss;
+        var r6 = load64(p);
+        p = p + ss;
+        var y = h;
+        while (y > 0) {
+            var r7 = load64(p);
+            var z = (r1 * c1) + (r2 * c2) + (r3 * c3) + (r4 * c4) + (r5 * c5) + (r6 * c6);
+            if ((c0 | c7) != 0) { z = z + (r0 * c0) + (r7 * c7); }
+            z = vp9_mc_sum8(z);
+            if ((z & 0xFF00FF00FF00FF00) != 0x8000800080008000) { z = vp9_mc_cut8(z); }
+            store64(q, z & (255 * VP9IP_FOUR));
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = r6;
+            r6 = r7;
+            p = p + ss;
+            q = q + os;
+            y = y - 1;
+        }
+        s = s + 8;
+        o = o + 8;
+        w = w - 4;
+    }
+    return 0;
 }
 # w x h samples at s, ss bytes a row, to o, os a row, each by the eight samples from three before it on and the taps at
 # c. depth: BitDepth
 fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
+    if (depth == 8) { return vp9_mc_across8(s, ss, o, os, w, h, c); }
     var c0 = load64(c);
     var c1 = load64(c + 8);
     var c2 = load64(c + 16);
@@ -93,35 +182,25 @@ fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
         var x = 0;
         while (x < w) {
             var p = s + x;
-            var z = 0;
-            if (depth == 8) {
-                z = (load64(p - 6) * c0) + (load64(p - 4) * c1) + (load64(p - 2) * c2) + (load64(p) * c3)
-                + (load64(p + 2) * c4) + (load64(p + 4) * c5) + (load64(p + 6) * c6) + (load64(p + 8) * c7);
-                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
-                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
-                else { z = vp9_clip4(z, 128, 255); }
-            } else {
-                var a = load64(p - 6);
-                var b = load64(p - 4);
-                z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
-                var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
-                a = load64(p - 2);
-                b = load64(p);
-                z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
-                y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
-                a = load64(p + 2);
-                b = load64(p + 4);
-                z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
-                y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
-                a = load64(p + 6);
-                b = load64(p + 8);
-                z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
-                y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
-                z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
-                y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
-                z = vp9_clip4(z | (y << 16), 2048, top);
-            }
-            store64(o + x, z);
+            var a = load64(p - 6);
+            var b = load64(p - 4);
+            var z = ((a & VP9IP_LANES) * c0) + ((b & VP9IP_LANES) * c1);
+            var y = (((a >> 16) & VP9IP_LANES) * c0) + (((b >> 16) & VP9IP_LANES) * c1);
+            a = load64(p - 2);
+            b = load64(p);
+            z = z + ((a & VP9IP_LANES) * c2) + ((b & VP9IP_LANES) * c3);
+            y = y + (((a >> 16) & VP9IP_LANES) * c2) + (((b >> 16) & VP9IP_LANES) * c3);
+            a = load64(p + 2);
+            b = load64(p + 4);
+            z = z + ((a & VP9IP_LANES) * c4) + ((b & VP9IP_LANES) * c5);
+            y = y + (((a >> 16) & VP9IP_LANES) * c4) + (((b >> 16) & VP9IP_LANES) * c5);
+            a = load64(p + 6);
+            b = load64(p + 8);
+            z = z + ((a & VP9IP_LANES) * c6) + ((b & VP9IP_LANES) * c7);
+            y = y + (((a >> 16) & VP9IP_LANES) * c6) + (((b >> 16) & VP9IP_LANES) * c7);
+            z = ((z + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+            y = ((y + ((VP9IP_BIAS + 64) * 0x100000001)) >> 7) & VP9IP_LANES;
+            store64(o + x, vp9_clip4(z | (y << 16), 2048, top));
             x = x + 8;
         }
         s = s + ss;
@@ -133,6 +212,9 @@ fn vp9_mc_across(s, ss, o, os, w, h, c, depth): i64 {
 # ...each by eight rows, of which the first is at s: of the row r of h those from ( y + r * step ) >> 4 on, by the taps
 # of its sixteenth among those of a filter at `filter`. y: 0 to 15; step: 16 where the picture has this one's size
 fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
+    if ((depth == 8) && (step == 16)) {
+        return vp9_mc_down8(s + ((y >> 4) * ss), ss, o, os, w, h, filter + ((y & 15) * 64));
+    }
     var top = (1 << depth) - 1;
     w = w * 2;
     while (h > 0) {
@@ -164,9 +246,7 @@ fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
                 z = z + (load64(p) * c5);
                 p = p + ss;
                 z = z + (load64(p) * c6) + (load64(p + ss) * c7);
-                z = ((z + ((VP9IP_BIAS8 + 64) * VP9IP_FOUR)) >> 7) & (511 * VP9IP_FOUR);
-                if (((z - (128 * VP9IP_FOUR)) & (0xFF00 * VP9IP_FOUR)) == 0) { z = z - (128 * VP9IP_FOUR); }
-                else { z = vp9_clip4(z, 128, 255); }
+                z = vp9_mc_cut8(vp9_mc_sum8(z));
             } else {
                 var a = load64(p);
                 var b = load64(p + ss);
@@ -201,8 +281,37 @@ fn vp9_mc_down(s, ss, o, os, w, h, filter, y, step, depth): i64 {
     }
     return 0;
 }
+# ...across a picture of another size, of 8 bits (0.11.4; of more: vp9_mc_steps). A word of four samples times the word
+# of their taps the other way round has the sum of the four products in its upper lane, and what lies below it is
+# between -2^46 and 2^48 - 2^46, so that with 2^46 more it is as if it were not there.
+fn vp9_mc_steps8(s, ss, o, os, w, h, filter, x, step): i64 {
+    var c = 0;
+    while (c < w) {
+        var k = filter + ((x & 15) * 64);
+        var first = load64(k + 24) + (load64(k + 16) << 16) + (load64(k + 8) << 32) + (load64(k) << 48);
+        var second = load64(k + 56) + (load64(k + 48) << 16) + (load64(k + 40) << 32) + (load64(k + 32) << 48);
+        var p = s + ((x >> 4) * 2);
+        var q = o + (c * 2);
+        var y = h;
+        while (y > 0) {
+            # (the sum is -13770 .. 46410: with 128 of what it is cut to, and what rounds it, in 16 bits)
+            var v = (((load64(p) * first) + 0x400000000000) >> 48)
+            + (((load64(p + 8) * second) + 0x400000000000) >> 48);
+            v = (((v + 16448) & 65535) >> 7) - 128;
+            if ((v & (0 - 256)) != 0) { if (v < 0) { v = 0; } else { v = 255; } }
+            store16(q, v);
+            p = p + ss;
+            q = q + os;
+            y = y - 1;
+        }
+        x = x + step;
+        c = c + 1;
+    }
+    return 0;
+}
 # ...across a picture of another size, from the sixteenth x of the sample three behind s on, in steps of `step`
 fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
+    if (depth == 8) { return vp9_mc_steps8(s, ss, o, os, w, h, filter, x, step); }
     var top = (1 << depth) - 1;
     var c = 0;
     while (c < w) {
@@ -237,14 +346,33 @@ fn vp9_mc_steps(s, ss, o, os, w, h, filter, x, step, depth): i64 {
 }
 # w x h samples as they are, or with `two` the mean of them and those that are there, a half up
 fn vp9_mc_put(s, ss, o, os, w, h, two): i64 {
+    var x = 0;
     w = w * 2;
-    while (h > 0) {
-        var x = 0;
-        if (two == 0) { while (x < w) { store64(o + x, load64(s + x)); x = x + 8; } }
-        while (x < w) {
-            store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
-            x = x + 8;
+    if (two != 0) {
+        while (h > 0) {
+            x = w;
+            while (x > 0) {
+                x = x - 8;
+                store64(o + x, ((load64(o + x) + load64(s + x) + VP9IP_FOUR) >> 1) & (0x7FFF * VP9IP_FOUR));
+            }
+            s = s + ss;
+            o = o + os;
+            h = h - 1;
         }
+        return 0;
+    }
+    while (h > 0) {
+        x = w;
+        while (x >= 32) {
+            x = x - 32;
+            var p = s + x;
+            var q = o + x;
+            store64(q, load64(p));
+            store64(q + 8, load64(p + 8));
+            store64(q + 16, load64(p + 16));
+            store64(q + 24, load64(p + 24));
+        }
+        while (x > 0) { x = x - 8; store64(o + x, load64(s + x)); }
         s = s + ss;
         o = o + os;
         h = h - 1;

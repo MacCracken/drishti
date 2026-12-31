@@ -58,110 +58,193 @@ fn vp9_make_factors(t): i64 {
     return 0;
 }
 
-# read_coef( ), 6.4.26, of the tokens from DCT_VAL_CATEGORY1 (cat 1) to 6: their extra bits on top of the range's
-# first value
-fn vp9_read_extra(b, cat, depth): i64 {
-    if (cat == 1) { return 5 + vbool_dec_bool(b, 159); }
-    var v = 0;
-    var n = cat;
-    var p = 165 | (145 << 8);                # cat_probs
-    if (cat == 3) { p = 173 | (148 << 8) | (140 << 16); }
-    if (cat == 4) { p = 176 | (155 << 8) | (140 << 16) | (135 << 24); }
-    if (cat == 5) { p = 180 | (157 << 8) | (141 << 16) | (134 << 24) | (130 << 32); }
-    if (cat == 6) {
-        n = depth - 8;                       # high_bit
-        while (n > 0) { v = (v << 1) + vbool_dec_bool(b, 255); n = n - 1; }
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 254);
-        v = (v << 1) + vbool_dec_bool(b, 252);
-        v = (v << 1) + vbool_dec_bool(b, 249);
-        v = (v << 1) + vbool_dec_bool(b, 243);
-        p = 230 | (196 << 8) | (177 << 16) | (153 << 24) | (140 << 32) | (133 << 40) | (130 << 48) | (129 << 56);
-        n = 8;
-    }
-    while (n > 0) {
-        v = (v << 1) + vbool_dec_bool(b, p & 255);
-        p = p >> 8;
-        n = n - 1;
-    }
-    return v + 3 + (1 << cat);               # 7, 11, 19, 35, 67
-}
-
 # tokens( ), 6.4.24: the coefficients of a transform into the 32 bits each at coefs, by their positions; those that
 # are 0 are not written, and the bits that the places of the others have between them go to VP9TL_MOST. scan: its words
-# (VP9T_SCAN), n: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma, whether
-# the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How many
-# places the block has a token for, or 0
-fn vp9_read_tokens(t, scan, n, at, ctx, f, coefs): i64 {
+# (VP9T_SCAN), last: how many places it has; at: which of coef_probs, times 36: by its size, whether it is chroma,
+# whether the block is inter; ctx: how many of what is above and on the left have some; f: the factors, dc then ac. How
+# many places the block has a token for, or 0.
+#
+# The bool decoder's state is in locals, and what vbool_dec_bool does with it is here for the four bools that most
+# tokens are made of; and those locals are the first, so that they have registers (vp8_read_tokens).
+fn vp9_read_tokens(t, scan, last, at, ctx, f, coefs): i64 {
     var b = load64(t + VP9TL_BOOLS);
+    var range = load64(b + VBOOL_RANGE);
+    var n = load64(b + VBOOL_AHEAD);
+    var v = load64(b + VBOOL_VALUE);
+    var p = 0;                                # the probabilities of the place's band and context,
+    var c = 0;                                # and its number
+    var split = 0;
+    var past = 0;                             # what of the window lies past the split: a bool of 0 where it is below 0
+    var w = load64(scan);
+    #ifdef VBOOL_TRACE
+    var who = load64(b + VBOOL_WHO) << 9;
+    #endif
     var s = load64(t + VP9TL_STATE);
     var probs = s + VP9S_PROBS + VP9P_COEF + (at * 4);
+    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4) - probs;
     var counts = s + VP9S_COUNTS + VP9C_TOKEN + (at * 16);
-    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4);
     var cache = load64(t + VP9TL_CACHE);
-    var half = n == 1024;                    # dqDenom
+    var half = last == 1024;                  # dqDenom
     var factor = load32(f);
-    var c = 0;
     var most = 0;
-    var i = ctx;                             # band and context
-    while (c < n) {
-        var w = load64(scan + (c * 8));
-        if (c > 0) {
-            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
-        }
-        store32(mores + (i * 4), load32(mores + (i * 4)) + 1);
-        if (vbool_dec_bool(b, load8(probs + (i * 4))) == 0) {   # more_coefs
-            vp9_count(counts + (i * 16), 3);
+    p = probs + (ctx * 4);
+    while (1) {
+        store32(p + mores, load32(p + mores) + 1);
+        var q = counts + ((p - probs) * 4);
+        split = (((range - 1) * load8(p)) >> 8) + 1;
+        past = v - (split << n);
+        #ifdef VBOOL_TRACE
+        dr_tr_word((past >= 0) | (load8(p) << 1) | who);
+        #endif
+        if (past < 0) {                        # more_coefs
+            store32(q + 12, load32(q + 12) + 1);
+            range = split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            if (n < 0) { vbool_dec_refill(b); }
             store64(t + VP9TL_MOST, most);
             return c;
         }
-        while (vbool_dec_bool(b, load8(probs + (i * 4) + 1)) == 0) {   # ZERO_TOKEN: no more_coefs behind it
-            vp9_count(counts + (i * 16), 0);
+        v = past;
+        range = range - split;
+        split = load8(&VBOOL_SHIFT + range);
+        range = range << split;
+        n = n - split;
+        if (n < 0) {
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            vbool_dec_refill(b);
+            n = load64(b + VBOOL_AHEAD);
+            v = load64(b + VBOOL_VALUE);
+        }
+        while (1) {
+            split = (((range - 1) * load8(p + 1)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 1) << 1) | who);
+            #endif
+            if (past >= 0) { break; }
+            range = split;                    # ZERO_TOKEN: no more_coefs behind it
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store32(q, load32(q) + 1);
             store8(cache + (w & 65535), 0);
             factor = load32(f + 4);
             c = c + 1;
-            if (c == n) { store64(t + VP9TL_MOST, most); return n; }
+            if (c == last) { break; }
             w = load64(scan + (c * 8));
-            i = ((w >> 48) * 6) + ((1 + load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535))) >> 1);
+            p = load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535)) + 1;
+            p = probs + (((w >> 48) * 24) + ((p >> 1) * 4));
+            q = counts + ((p - probs) * 4);
         }
-        var v = 1;
-        var energy = 1;
-        var p = load8(probs + (i * 4) + 2);
-        if (vbool_dec_bool(b, p) == 0) { vp9_count(counts + (i * 16), 1); }
-        else {
-            vp9_count(counts + (i * 16), 2);
-            p = VP9_T + VP9T_PARETO + (p * 8);
-            if (vbool_dec_bool(b, load8(p)) == 0) {
-                v = 2;
-                energy = 2;
-                if (vbool_dec_bool(b, load8(p + 1)) != 0) { v = 3 + vbool_dec_bool(b, load8(p + 2)); energy = 3; }
-            } elif (vbool_dec_bool(b, load8(p + 3)) == 0) {
-                energy = 4;
-                v = vp9_read_extra(b, 1 + vbool_dec_bool(b, load8(p + 4)), 8);
-            } else {
-                energy = 5;
-                var cat = 3;
-                if (vbool_dec_bool(b, load8(p + 5)) != 0) { cat = 5 + vbool_dec_bool(b, load8(p + 7)); }
-                else { cat = 3 + vbool_dec_bool(b, load8(p + 6)); }
-                v = vp9_read_extra(b, cat, load64(s + VP9S_DEPTH));
+        if (c < last) {
+            v = past;
+            range = range - split;
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
             }
+            var x = 1;
+            var energy = 1;
+            split = (((range - 1) * load8(p + 2)) >> 8) + 1;
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | (load8(p + 2) << 1) | who);
+            #endif
+            if (past < 0) {
+                store32(q + 4, load32(q + 4) + 1);
+                range = split;
+                split = load8(&VBOOL_SHIFT + range);
+                range = range << split;
+                n = n - split;
+                if (n < 0) {
+                    store64(b + VBOOL_AHEAD, n);
+                    store64(b + VBOOL_VALUE, v);
+                    vbool_dec_refill(b);
+                    n = load64(b + VBOOL_AHEAD);
+                    v = load64(b + VBOOL_VALUE);
+                }
+            } else {
+                store32(q + 8, load32(q + 8) + 1);
+                range = range - split;
+                split = load8(&VBOOL_SHIFT + range);
+                n = n - split;
+                store64(b + VBOOL_RANGE, range << split);
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, past);
+                if (n < 0) { vbool_dec_refill(b); }
+                # pareto( ), 9.3.2; high_bit: two more of 10 bits, four of 12; and the first of cat6_prob
+                x = vbool_dec_large(b, VP9_T + VP9T_PARETO + (load8(p + 2) * 8),
+                  254 | (254 << 8) | (254 << 16) | (252 << 24) | (249 << 32) | (243 << 40), 6,
+                  load64(s + VP9S_DEPTH) - 8);
+                energy = 2 + (x > 2) + (x > 4) + (x > 10);
+                range = load64(b + VBOOL_RANGE);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store8(cache + (w & 65535), energy);
+            x = (x * factor) >> half;
+            split = (range + 1) >> 1;         # sign_bit, at even odds
+            past = v - (split << n);
+            #ifdef VBOOL_TRACE
+            dr_tr_word((past >= 0) | 256 | who);
+            #endif
+            if (past < 0) { range = split; }
+            else {
+                v = past;
+                range = range - split;
+                x = 0 - x;
+            }
+            split = load8(&VBOOL_SHIFT + range);
+            range = range << split;
+            n = n - split;
+            if (n < 0) {
+                store64(b + VBOOL_AHEAD, n);
+                store64(b + VBOOL_VALUE, v);
+                vbool_dec_refill(b);
+                n = load64(b + VBOOL_AHEAD);
+                v = load64(b + VBOOL_VALUE);
+            }
+            store32(coefs + ((w & 65535) * 4), x);
+            most = most | (w & 65535);
+            #ifdef VBOOL_TRACE
+            store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
+            x = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
+            store64(t + VP9TL_COEF_SUM, (load64(t + VP9TL_COEF_SUM) * 1000003) ^ (w & 65535) ^ (x << 16));
+            #endif
+            factor = load32(f + 4);
+            c = c + 1;
         }
-        store8(cache + (w & 65535), energy);
-        v = (v * factor) >> half;
-        if (vbool_dec_bool(b, 128) != 0) { v = 0 - v; }   # sign_bit
-        store32(coefs + ((w & 65535) * 4), v);
-        most = most | (w & 65535);
-        #ifdef VBOOL_TRACE
-        store64(t + VP9TL_COEF_N, load64(t + VP9TL_COEF_N) + 1);
-        v = load32(coefs + ((w & 65535) * 4));   # (as it stands there)
-        store64(t + VP9TL_COEF_SUM, (load64(t + VP9TL_COEF_SUM) * 1000003) ^ (w & 65535) ^ (v << 16));
-        #endif
-        factor = load32(f + 4);
-        c = c + 1;
+        if (c == last) {
+            store64(b + VBOOL_RANGE, range);
+            store64(b + VBOOL_AHEAD, n);
+            store64(b + VBOOL_VALUE, v);
+            store64(t + VP9TL_MOST, most);
+            return c;
+        }
+        w = load64(scan + (c * 8));
+        p = load8(cache + ((w >> 16) & 65535)) + load8(cache + ((w >> 32) & 65535)) + 1;
+        p = probs + (((w >> 48) * 24) + ((p >> 1) * 4));
     }
-    store64(t + VP9TL_MOST, most);
-    return n;
+    return 0;
 }
 
 # The scan of a transform (get_scan( ), 6.4.25), its first word: 0 the default, 1 the col scan, 2 the row scan by the

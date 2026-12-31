@@ -1,8 +1,8 @@
 # @public — drishti VP8: the loop filter (RFC 6386 clause 15; 0.11.0): the simple filter and the normal one, over a
 # whole picture once it is made.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp8_mode.cyr
-# and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3, dr_turn4),
+# src/vp8_mode.cyr and src/vp8_hdr.cyr. Every symbol carries the vp8_ prefix.
 #
 # WHAT THE FILTER NEEDS of a macroblock is a byte (vp8_loop_byte): its level, 0 to 63, and whether its inner edges are
 # filtered. So the records of the modes need not stay until the picture is made.
@@ -10,11 +10,29 @@
 # THE NUMBERS. The RFC filters samples less 128, cut to -128..127. The differences are the same without the 128, and a
 # sum so cut and brought back is the sum cut to 0..255; so nothing is subtracted here.
 #
+# FOUR PLACES AT A TIME (0.11.4). Samples lie 16 bits wide in a picture, and four of them are a word of four lanes. What
+# is filtered across is a word for each sample's distance from the edge; between columns the samples are laid on their
+# side first (dr_turn4). What may fall below 0 has a bias that is said beside it, so that no lane borrows from the next;
+# this holds for the places too that are not filtered, whose results are thrown away.
+#
 # A frame whose own loop_filter_level is 0 is not filtered at all, whatever its segments say (clause 15).
 
 enum Vp8Loop {
     VP8L_LEVEL = 63;
     VP8L_INNER = 64;
+    VP8L_ONES  = 0x0001000100010001;
+    VP8L_TOPS  = 0x8000800080008000;
+}
+# The limits of a macroblock (15.4) for four lanes, each with 32768 more, and whether the simple filter is asked for
+enum Vp8LoopLimits {
+    VP8LL_INNER   = 0;    # the interior limit
+    VP8LL_HEV     = 8;    # high edge variance
+    VP8LL_SIMPLE  = 16;
+    VP8LL_LIMIT   = 24;   # the edge's, inside a macroblock,
+    VP8LL_QUARTER = 32;   # and a quarter of it;
+    # +48, +56: the same between macroblocks
+    VP8LL_LEVEL   = 72;   # the level, a number: 0 before there are any
+    VP8LL_SIZE    = 80;
 }
 
 # The level of a macroblock (9.3, 9.4, and calculate_filter_parameters in 20.6, for the prose gives no formula): the
@@ -45,85 +63,228 @@ fn vp8_loop_byte(s, m, seg, any): i64 {
     return level;
 }
 
-# |x|
-fn vp8_abs(x): i64 {
-    if (x < 0) { return 0 - x; }
-    return x;
+# In each lane of a + l - b and b + l - a bit 15 says that a and b are no further apart than L, l being L + 32768
+#inline
+fn vp8_near(a, b, l): i64 { return (a + l - b) & (b + l - a); }
+# |a - b| in each lane
+#inline
+fn vp8_apart(a, b): i64 {
+    var x = (a ^ b) & ((((a + VP8L_TOPS - b) >> 15) & VP8L_ONES) * 65535);
+    return (b ^ x) - (a ^ x);
 }
-# common_adjust (15.2) with the outer taps, or without them: the two samples at the edge, p their second. What was
-# taken off it
-fn vp8_adjust(p, step, outer): i64 {
-    var p0 = load16(p - step);
-    var q0 = load16(p);
-    var a = 3 * (q0 - p0);
-    if (outer != 0) { a = a + dr_clip3(0 - 128, 127, load16(p - (2 * step)) - load16(p + step)); }
-    a = dr_clip3(0 - 128, 127, a);
-    var b = dr_clip3(0 - 128, 127, a + 3) >>> 3;
-    a = dr_clip3(0 - 128, 127, a + 4) >>> 3;
-    store16(p, dr_clip3(0, 255, q0 - a));
-    store16(p - step, dr_clip3(0, 255, p0 + b));
-    return a;
+# What common_adjust (15.2) takes off the sample behind the edge, and 16 more: ( w + 4 ) >> 3 of w cut to 127 first. v:
+# w + 132, w of -128 to 127; what it adds to the one before the edge is the same of w + 131
+#inline
+fn vp8_taken(v): i64 { return ((v >> 3) & (63 * VP8L_ONES)) - ((v >> 8) & VP8L_ONES); }
+
+# Samples made anew, some of them outside 0..255, a lane below 0 having borrowed from the next: cut to it
+#inline
+fn vp8_whole(u): i64 { return vp8_cut4(u + (256 * VP8L_ONES), 256); }
+# u where a lane of m is all ones, and `old` where it is 0
+#inline
+fn vp8_where(old, u, m): i64 { return old ^ ((old ^ u) & m); }
+# simple_segment (15.2) at four places. p: the first samples behind the edge, a word; step: bytes to those behind them;
+# l: the edge's two limits, as from VP8LL_LIMIT on. 1 when something may have changed
+fn vp8_loop_simple4(p, step, l): i64 {
+    var p1 = load64(p - (step << 1));
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    if ((p0 == q0) && (p1 == q1)) { return 0; }   # (nothing is taken off)
+    var ok = VP8L_TOPS;
+    if ((vp8_near(p0, q0, load64(l + 8)) & vp8_near(p1, q1, load64(l)) & VP8L_TOPS) != VP8L_TOPS) {   # as below
+        ok = load64(l) - (2 * vp8_apart(p0, q0)) - ((vp8_apart(p1, q1) >> 1) & (32767 * VP8L_ONES));
+        ok = ok & VP8L_TOPS;
+        if (ok == 0) { return 0; }
+    }
+    ok = (ok >> 15) * 65535;
+    var w = p1 - q1 + (384 * VP8L_ONES);
+    if ((w & VP8R_HIGHS) == (256 * VP8L_ONES)) { w = w ^ (256 * VP8L_ONES); } else { w = vp8_cut4(w, 256); }
+    w = w + (3 * (q0 - p0));
+    if ((w & VP8R_HIGHS) != 0) { w = vp8_cut4(w + (1024 * VP8L_ONES), 1024); }
+    q1 = q0 + (16 * VP8L_ONES) - vp8_taken(w + (4 * VP8L_ONES));
+    p1 = p0 - (16 * VP8L_ONES) + vp8_taken(w + (3 * VP8L_ONES));
+    if (((p1 | q1) & VP8R_HIGHS) != 0) { p1 = vp8_whole(p1); q1 = vp8_whole(q1); }
+    if (ok != (0 - 1)) { q1 = vp8_where(q0, q1, ok); p1 = vp8_where(p0, p1, ok); }
+    store64(p, q1);
+    store64(p - step, p1);
+    return 1;
 }
-# simple_segment (15.2) for the 16 places along an edge of luma. p: the first sample behind the edge; step: bytes across
-# the edge, along: bytes along it
-fn vp8_loop_simple(p, step, along, limit): i64 {
-    var i = 0;
-    while (i < 16) {
-        var d = vp8_abs(load16(p - step) - load16(p)) * 2;
-        if ((d + (vp8_abs(load16(p - (2 * step)) - load16(p + step)) >> 1)) <= limit) { vp8_adjust(p, step, 1); }
-        p = p + along;
-        i = i + 1;
+# The normal filter (15.3) at four places: MBfilter between macroblocks (whole 1), subblock_filter inside one. l: the
+# limits, VP8LL_*
+fn vp8_loop_four(p, step, whole, l): i64 {
+    var two = step << 1;
+    var three = two + step;
+    var inner = load64(l + VP8LL_HEV);
+    var p1 = load64(p - two);
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    # the places where the samples beside the edge are near each other. Where all are, and none differs across the edge
+    # by more than 1 (or, between macroblocks, none at all, and the next ones by 2), all that is taken off or added is 0
+    var calm = vp8_near(p1, p0, inner) & vp8_near(q1, q0, inner) & VP8L_TOPS;
+    if (calm == VP8L_TOPS) {
+        if (whole == 0) {
+            if ((vp8_near(p0, q0, VP8L_TOPS + VP8L_ONES) & VP8L_TOPS) == VP8L_TOPS) { return 0; }
+        } elif (p0 == q0) {
+            if ((vp8_near(p1, q1, VP8L_TOPS + (2 * VP8L_ONES)) & VP8L_TOPS) == VP8L_TOPS) { return 0; }
+        }
+        calm = 0 - 1;
+    } else { calm = (calm >> 15) * 65535; }
+    # filter_yes: the samples of each side
+    inner = load64(l + VP8LL_INNER);
+    var p2 = load64(p - three);
+    var q2 = load64(p + two);
+    var a = p1 + inner;                       # (vp8_near, of sums that two of them have)
+    var b = q1 + inner;
+    var ok = (a - p0) & (p0 + inner - p1) & (b - q0) & (q0 + inner - q1) & (a - p2) & (b - q2);
+    if ((ok & VP8L_TOPS) == 0) { return 0; }
+    a = p2 + inner;
+    b = q2 + inner;
+    ok = ok & (a - p1) & (b - q1);
+    var c = load64(p - three - step);
+    var d = load64(p + three);
+    ok = ok & (a - c) & (c + inner - p2) & (b - d) & (d + inner - q2) & VP8L_TOPS;
+    # 2 * |p0 - q0| + |p1 - q1| / 2 is no more than the edge's limit where they are no more than a quarter of it and all
+    # of it; that is most often so everywhere
+    l = l + (whole * 24);
+    if ((ok & vp8_near(p0, q0, load64(l + VP8LL_QUARTER)) & vp8_near(p1, q1, load64(l + VP8LL_LIMIT))) != ok) {
+        ok = ok & (load64(l + VP8LL_LIMIT) - (2 * vp8_apart(p0, q0))
+          - ((vp8_apart(p1, q1) >> 1) & (32767 * VP8L_ONES)));
+    }
+    if (ok == 0) { return 0; }
+    ok = (ok >> 15) * 65535;
+    # w + 128: the sum of the taps, cut to -128..127; inside a macroblock the outer ones count only where it is not calm
+    var w = 128 * VP8L_ONES;
+    if ((whole != 0) || (calm != (0 - 1))) {
+        w = p1 - q1 + (384 * VP8L_ONES);
+        if ((w & VP8R_HIGHS) == (256 * VP8L_ONES)) { w = w ^ (256 * VP8L_ONES); } else { w = vp8_cut4(w, 256); }
+        if (whole == 0) { w = w ^ ((w ^ (128 * VP8L_ONES)) & calm); }
+    }
+    w = w + (3 * (q0 - p0));
+    if ((w & VP8R_HIGHS) != 0) { w = vp8_cut4(w + (1024 * VP8L_ONES), 1024); }
+    a = 0;
+    b = 0;
+    if ((whole == 0) || (calm != (0 - 1))) {   # common_adjust: p0 and q0 anew
+        a = vp8_taken(w + (4 * VP8L_ONES));
+        b = p0 + vp8_taken(w + (3 * VP8L_ONES)) - (16 * VP8L_ONES);
+    }
+    calm = ok & calm;                         # who has the samples behind those two changed as well
+    if (whole == 0) {
+        c = q0 + (16 * VP8L_ONES) - a;
+        a = (((a + VP8L_ONES) >> 1) & (31 * VP8L_ONES)) - (8 * VP8L_ONES);   # ( a + 1 ) >> 1
+        d = p1 + a;
+        a = q1 - a;
+        if (((a | b | c | d) & VP8R_HIGHS) != 0) {
+            a = vp8_whole(a);
+            b = vp8_whole(b);
+            c = vp8_whole(c);
+            d = vp8_whole(d);
+        }
+        if (calm != (0 - 1)) {
+            a = vp8_where(q1, a, calm);
+            b = vp8_where(p0, b, ok);
+            c = vp8_where(q0, c, ok);
+            d = vp8_where(p1, d, calm);
+        }
+        store64(p - two, d);
+        store64(p - step, b);
+        store64(p, c);
+        store64(p + step, a);
+        return 1;
+    }
+    # ( 27 * w + 63 ) >> 7, and so on (at most 27 * 128 / 128: the RFC's cut does nothing)
+    var high = b;
+    var low = q0 + (16 * VP8L_ONES) - a;
+    a = ((((27 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (27 * VP8L_ONES);
+    b = p0 + a;
+    a = q0 - a;
+    c = ((((18 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (18 * VP8L_ONES);
+    d = p1 + c;
+    c = q1 - c;
+    w = ((((9 * w) + (63 * VP8L_ONES)) >> 7) & (511 * VP8L_ONES)) - (9 * VP8L_ONES);
+    var e = p2 + w;
+    w = q2 - w;
+    if (((a | b | c | d | e | w) & VP8R_HIGHS) != 0) {
+        a = vp8_whole(a);
+        b = vp8_whole(b);
+        c = vp8_whole(c);
+        d = vp8_whole(d);
+        e = vp8_whole(e);
+        w = vp8_whole(w);
+    }
+    if (calm != (0 - 1)) {
+        if (calm != ok) {                     # some that are filtered are not calm
+            if (((high | low) & VP8R_HIGHS) != 0) { high = vp8_whole(high); low = vp8_whole(low); }
+            b = vp8_where(high, b, calm);
+            a = vp8_where(low, a, calm);
+        }
+        b = vp8_where(p0, b, ok);
+        a = vp8_where(q0, a, ok);
+        c = vp8_where(q1, c, calm);
+        d = vp8_where(p1, d, calm);
+        e = vp8_where(p2, e, calm);
+        w = vp8_where(q2, w, calm);
+    }
+    store64(p - three, e);
+    store64(p - two, d);
+    store64(p - step, b);
+    store64(p, a);
+    store64(p + step, c);
+    store64(p + two, w);
+    return 1;
+}
+# One of the two at the edge before p. l: the limits, VP8LL_*
+#inline
+fn vp8_loop_at(p, step, whole, l): i64 {
+    if (load64(l + VP8LL_SIMPLE) != 0) { return vp8_loop_simple4(p, step, l + VP8LL_LIMIT + (whole * 24)); }
+    return vp8_loop_four(p, step, whole, l);
+}
+# Four rows of a macroblock's luma at p, by the simple filter: it asks for two samples on each side of an edge, which
+# are a word of each row
+fn vp8_loop_simple_rows(p, stride, left, inside, l): i64 {
+    var t[32];   # bytes: four words
+    var x = 0;
+    while (x < 16) {
+        if (((x == 0) && (left != 0)) || ((x > 0) && (inside != 0))) {
+            dr_turn4(p - 4, stride, &t, 8);
+            var did = vp8_loop_simple4(&t + 16, 8, l + VP8LL_LIMIT + ((x == 0) * 24));
+            if (did != 0) { dr_turn4(&t, 8, p - 4, stride); }
+        }
+        p = p + 8;
+        x = x + 4;
     }
     return 0;
 }
-# The normal filter (15.3) for n places along an edge: MBfilter between macroblocks (whole 1), subblock_filter inside
-# one
-fn vp8_loop_normal(p, step, along, n, whole, limit, inner, hev): i64 {
-    while (n > 0) {
-        var p1 = load16(p - (2 * step));
-        var p0 = load16(p - step);
-        var q0 = load16(p);
-        var q1 = load16(p + step);
-        var p2 = load16(p - (3 * step));
-        var q2 = load16(p + (2 * step));
-        # filter_yes
-        var no = ((vp8_abs(p0 - q0) * 2) + (vp8_abs(p1 - q1) >> 1)) > limit;
-        no = no || (vp8_abs(p2 - p1) > inner) || (vp8_abs(p1 - p0) > inner);
-        no = no || (vp8_abs(q2 - q1) > inner) || (vp8_abs(q1 - q0) > inner);
-        no = no || (vp8_abs(load16(p - (4 * step)) - p2) > inner) || (vp8_abs(load16(p + (3 * step)) - q2) > inner);
-        if (no == 0) {
-            var high = (vp8_abs(p1 - p0) > hev) || (vp8_abs(q1 - q0) > hev);
-            if (high) {
-                vp8_adjust(p, step, 1);
-            } elif (whole == 0) {
-                var a = (vp8_adjust(p, step, 0) + 1) >>> 1;
-                store16(p + step, dr_clip3(0, 255, q1 - a));
-                store16(p - (2 * step), dr_clip3(0, 255, p1 + a));
-            } else {
-                var w = dr_clip3(0 - 128, 127, dr_clip3(0 - 128, 127, p1 - q1) + (3 * (q0 - p0)));
-                var b = ((27 * w) + 63) >>> 7;   # (27 * 128 / 128 at most: the RFC's cut does nothing)
-                store16(p, dr_clip3(0, 255, q0 - b));
-                store16(p - step, dr_clip3(0, 255, p0 + b));
-                b = ((18 * w) + 63) >>> 7;
-                store16(p + step, dr_clip3(0, 255, q1 - b));
-                store16(p - (2 * step), dr_clip3(0, 255, p1 + b));
-                b = ((9 * w) + 63) >>> 7;
-                store16(p + (2 * step), dr_clip3(0, 255, q2 - b));
-                store16(p - (3 * step), dr_clip3(0, 255, p2 + b));
-            }
-        }
-        p = p + along;
-        n = n - 1;
+# Four rows of a macroblock at p, n samples wide, by the normal filter: its left edge where there is one (left), and
+# those inside it (inside)
+fn vp8_loop_rows(p, stride, n, left, inside, l): i64 {
+    var t[160];   # bytes: twenty words: the four columns before the macroblock and the sixteen of it, a word each
+    var at = &t + 32;
+    var did = 0;
+    dr_turn4(p, stride, at, 8);
+    if (left != 0) {
+        dr_turn4(p - 8, stride, at - 32, 8);
+        did = vp8_loop_four(at, 8, 1, l);
+        if (did != 0) { dr_turn4(at - 32, 8, p - 8, stride); }
     }
+    if (inside != 0) {
+        var end = at + (n * 8) - 32;
+        while (at < end) {
+            at = at + 32;
+            dr_turn4(p + 8, stride, at, 8);
+            var now = vp8_loop_four(at, 8, 0, l);
+            if ((did | now) != 0) { dr_turn4(at - 32, 8, p, stride); }
+            did = now;
+            p = p + 8;
+        }
+    }
+    if (did != 0) { dr_turn4(at, 8, p, stride); }
     return 0;
 }
 
-# One macroblock (15.1), at x, y in macroblocks: its left edge, the ones inside it from left to right, its upper edge,
-# the ones inside from top to bottom. f: the picture
-fn vp8_loop_mb(s, f, x, y, byte): i64 {
-    var level = byte & VP8L_LEVEL;
-    if (level == 0) { return 0; }
-    # 15.4
+# The limits of a level (15.4) into l, VP8LL_*
+fn vp8_loop_limits(s, level, l): i64 {
     var sharp = load64(s + VP8S_SHARP);
     var inner = level;
     if (sharp != 0) {
@@ -133,37 +294,52 @@ fn vp8_loop_mb(s, f, x, y, byte): i64 {
     if (inner == 0) { inner = 1; }
     var hev = (level >= 15) + (level >= 40);
     if ((load64(s + VP8S_KEY) == 0) && (level >= 20)) { hev = hev + 1; }
-    var edge = ((level + 2) * 2) + inner;
-    var sub = (level * 2) + inner;
-    var simple = load64(s + VP8S_SIMPLE);
+    store64(l + VP8LL_LEVEL, level);
+    store64(l + VP8LL_INNER, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_HEV, (hev * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_SIMPLE, load64(s + VP8S_SIMPLE));
+    inner = inner + (level * 2);
+    store64(l + VP8LL_LIMIT, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + VP8LL_QUARTER, ((inner >> 2) * VP8L_ONES) + VP8L_TOPS);
+    inner = inner + 4;
+    store64(l + 24 + VP8LL_LIMIT, (inner * VP8L_ONES) + VP8L_TOPS);
+    store64(l + 24 + VP8LL_QUARTER, ((inner >> 2) * VP8L_ONES) + VP8L_TOPS);
+    return 0;
+}
+# One macroblock (15.1), at x, y in macroblocks: its left edge, the ones inside it from left to right, its upper edge,
+# the ones inside from top to bottom. f: the picture; l: the limits of the last one's level, made anew for another
+fn vp8_loop_mb(s, f, x, y, byte, l): i64 {
+    var level = byte & VP8L_LEVEL;
+    if (level == 0) { return 0; }
+    if (level != load64(l + VP8LL_LEVEL)) { vp8_loop_limits(s, level, l); }
+    var simple = load64(l + VP8LL_SIMPLE);
+    var inside = byte & VP8L_INNER;
+    var n = 16;
     var c = 0;
     while (c < 3) {
         var stride = dr_frame_plane_stride(f, c) * 2;
-        var n = 16;
-        if (c > 0) { n = 8; }
         var p = dr_frame_plane_ptr(f, c) + (y * n * stride) + (x * n * 2);
-        var dir = 0;
-        while (dir < 2) {
-            var step = 2;
-            var along = stride;
-            var there = x > 0;
-            if (dir == 1) { step = stride; along = 2; there = y > 0; }
-            if (there) {
-                if (simple != 0) { vp8_loop_simple(p, step, along, edge); }
-                else { vp8_loop_normal(p, step, along, n, 1, edge, inner, hev); }
+        var i = 0;
+        if ((x > 0) || (inside != 0)) {
+            while (i < n) {
+                if (simple != 0) { vp8_loop_simple_rows(p + (i * stride), stride, x > 0, inside, l); }
+                else { vp8_loop_rows(p + (i * stride), stride, n, x > 0, inside, l); }
+                i = i + 4;
             }
-            if ((byte & VP8L_INNER) != 0) {
-                var i = 4;
-                while (i < n) {
-                    if (simple != 0) { vp8_loop_simple(p + (i * step), step, along, sub); }
-                    else { vp8_loop_normal(p + (i * step), step, along, n, 0, sub, inner, hev); }
-                    i = i + 4;
-                }
+        }
+        i = 0;
+        while (i < n) {   # four columns at a time
+            if (y > 0) { vp8_loop_at(p, stride, 1, l); }
+            if (inside != 0) {
+                var k = 4;
+                while (k < n) { vp8_loop_at(p + (k * stride), stride, 0, l); k = k + 4; }
             }
-            dir = dir + 1;
+            p = p + 8;
+            i = i + 4;
         }
         if (simple != 0) { return 0; }   # (luma alone)
         c = c + 1;
+        n = 8;
     }
     return 0;
 }
@@ -171,11 +347,13 @@ fn vp8_loop_mb(s, f, x, y, byte): i64 {
 # The whole picture f of cols x rows macroblocks; bytes: vp8_loop_byte of each
 fn vp8_loop_picture(s, f, bytes, cols, rows): i64 {
     if (load64(s + VP8S_LEVEL) == 0) { return 0; }
+    var l[80];   # bytes: VP8LL_SIZE
+    store64(&l + VP8LL_LEVEL, 0);
     var y = 0;
     while (y < rows) {
         var x = 0;
         while (x < cols) {
-            vp8_loop_mb(s, f, x, y, load8(bytes));
+            vp8_loop_mb(s, f, x, y, load8(bytes), &l);
             bytes = bytes + 1;
             x = x + 1;
         }

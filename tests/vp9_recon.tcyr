@@ -178,6 +178,7 @@ fn intra(): i64 {
 }
 fn loop(): i64 {
     var room = alloc(4096);
+    var limits[56];   # bytes: VP9LL_SIZE
     var p = room + 64;
     var i = 0;
     while (i < 4000) {
@@ -231,7 +232,8 @@ fn loop(): i64 {
             }
             k = k + 1;
         }
-        vp9_loop_edge(p + (8 * step), step, along, n, size, level, sharp, 8 + s);
+        vp9_loop_limits(&limits, level, sharp, 8 + s);
+        vp9_loop_edge(p + (8 * step), step, along, n, size, &limits);
         k = 0;
         while (k < n) {
             var x = 0;
@@ -403,6 +405,114 @@ fn places(): i64 {
     return part(6, "where a vector points, near what is cut of it, in references of every size");
 }
 
+# Four places at once are what each is by itself, and between columns what they are between rows: over lines that are
+# flat, all but flat or not at all, side by side, so that each short cut is held to the long way, which a line beside it
+# asks for
+fn lanes(): i64 {
+    var all = alloc(1024);     # 16 words: four lines across an edge between rows
+    var side = alloc(1024);    # the same between columns, 32 bytes a row
+    var one = alloc(1024);
+    var limits[56];
+    var bad = 0;
+    var turned = 0;
+    var kinds = 0;
+    var i = 0;
+    while (i < 12000) {
+        var s = 2 * below(3);
+        var top = (256 << s) - 1;
+        var size = below(3);
+        vp9_loop_limits(&limits, 1 + below(63), below(8) * below(2), 8 + s);
+        var c = 0;
+        var k = 0;
+        while (c < 4) {
+            var how = below(8);
+            var base = below(top + 1);
+            k = 0;
+            while (k < 16) {
+                var v = base;                                    # 0, 1: all the same
+                if ((how == 2) && (k == below(16))) { v = v + 1; }        # but for one or two,
+                if ((how == 3) && ((k < 4) || (k > 11))) { v = v + below(2); }   # or for the outer ones
+                if (how == 4) { v = v + ((k > 7) << s); }        # a step across the edge
+                if (how == 5) { v = v + below(1 + (2 << s)); }
+                if (how == 6) { v = v + (below(12) << s) + ((k > 7) * (below(30) << s)); }
+                if (how == 7) { v = sample(8 + s); }
+                store16(all + (k * 8) + (c * 2), dr_clip3(0, top, v));
+                store16(side + (c * 32) + (k * 2), dr_clip3(0, top, v));
+                k = k + 1;
+            }
+            c = c + 1;
+        }
+        c = 0;
+        while (c < 4) {
+            k = 0;
+            while (k < 16) { store64(one + (k * 8), load16(all + (k * 8) + (c * 2)) * VP9X_FOUR); k = k + 1; }
+            vp9_loop_edge(one + 64, 8, 2, 4, size, &limits);
+            k = 0;
+            while (k < 16) { store16(one + 256 + (k * 8) + (c * 2), load16(one + (k * 8))); k = k + 1; }
+            c = c + 1;
+        }
+        vp9_loop_edge(all + 64, 8, 2, 4, size, &limits);
+        vp9_loop_edge(side + 16, 2, 32, 4, size, &limits);
+        k = 0;
+        while (k < 16) {
+            if (load64(all + (k * 8)) != load64(one + 256 + (k * 8))) { bad = bad + 1; }
+            c = 0;
+            while (c < 4) {
+                if (load16(all + (k * 8) + (c * 2)) != load16(side + (c * 32) + (k * 2))) { turned = turned + 1; }
+                c = c + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "four places at once are what each is alone");
+    assert_eq(turned, 0, "and between columns what they are between rows");
+    return 0;
+}
+# What the loop filter keeps of a block is what the block says, for every size, transform and format
+fn says(): i64 {
+    var t = alloc(VP9TL_BYTES);
+    var s = alloc(VP9S_SIZE);
+    var m = alloc(VP9MI_BYTES);
+    dr_fill(t, 0, VP9TL_BYTES);
+    dr_fill(s, 0, VP9S_SIZE);
+    store64(t + VP9TL_STATE, s);
+    var k = 0;
+    while (k < 64) { store8(t + VP9TL_LEVELS + k, 63 - k); k = k + 1; }
+    var bad = 0;
+    var i = 0;
+    while (i < 20000) {
+        dr_fill(m, 0, VP9MI_BYTES);
+        var size = below(13);
+        var tx = below(4);
+        var ref = below(4);
+        var mode = below(14);
+        var skip = below(2);
+        var segment = below(8);
+        store64(s + VP9S_SSX, below(2));
+        store64(s + VP9S_SSY, below(2));
+        store8(m + VP9MI_SIZE, size);
+        store8(m + VP9MI_TX, tx);
+        store8(m + VP9MI_REF, ref);
+        store8(m + VP9MI_MODE, mode);
+        store8(m + VP9MI_SKIP, skip);
+        store8(m + VP9MI_SEGMENT, segment);
+        vp9_loop_says(t, m);
+        var w = load16(m + VP9MI_LOOP);
+        var level = 63 - ((segment * 8) + (ref * 2) + ((mode > 9) && (mode != 12)));
+        if (load8(m + VP9MI_LEVEL) != level) { bad = bad + 1; }
+        if ((w & 3) != tx) { bad = bad + 1; }
+        if (((w >> 2) & 3) != vp9_uv_tx(size, tx, load64(s + VP9S_SSX), load64(s + VP9S_SSY))) { bad = bad + 1; }
+        if ((1 << ((w >> 4) & 3)) != vp9_wide8(size)) { bad = bad + 1; }
+        if ((1 << ((w >> 6) & 3)) != vp9_high8(size)) { bad = bad + 1; }
+        if ((w >> 8) != ((ref == 0) || (skip == 0))) { bad = bad + 1; }
+        if (load32(m + VP9MI_SUB) != 0) { bad = bad + 1; }       # (and nothing behind it)
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "what the loop filter asks of a block is what the block says");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     X = 1;
@@ -414,6 +524,8 @@ fn main() {
     lines();
     inter();
     places();
+    lanes();
+    says();
     return assert_summary();
 }
 

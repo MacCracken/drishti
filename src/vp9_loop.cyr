@@ -1,7 +1,8 @@
 # @public — drishti VP9: the loop filter (8.8; 0.11.2), over a whole picture once it is made.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3), src/vp9_hdr.cyr,
-# src/vp9_mv.cyr (Vp9Mi, the grid) and src/vp9_token.cyr (vp9_uv_tx). Every symbol carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (the planes, dr_clip3, dr_turn4),
+# src/vp9_hdr.cyr, src/vp9_mv.cyr (Vp9Mi, the grid), src/vp9_token.cyr (vp9_uv_tx) and src/vp9_inter.cyr (vp9_clip4,
+# VP9IP_FOUR). Every symbol carries the vp9_ prefix.
 #
 # THE ORDER is the standard's: superblock by superblock, in each first the edges across which one goes from left to
 # right, then those from top to bottom. The planes know nothing of each other, so each is filtered by itself.
@@ -14,12 +15,28 @@
 #
 # HOW FAR. The samples an edge changes are up to seven on each side, eight are read. A wide filter that would reach over
 # the frame's end in chroma gives way to the next smaller one (8.8.3).
+#
+# FOUR PLACES AT A TIME (0.11.4). Samples lie 16 bits wide in a picture, and four of them are a word of four lanes. What
+# is filtered across is a word for each sample's distance from the edge; between columns the samples are laid on their
+# side first (dr_turn4). Where a lane may fall below 0 it is said how that is met, for the places that are not filtered
+# too, whose results are thrown away. Of up to 12 bits, the sum of sixteen samples is a lane's.
 
 enum Vp9Loop {
-    VP9LF_TABLE = 64;      # bytes: the level [ segment ][ ref_frame ][ 1 for a mode that moves ]
+    VP9LF_TOPS  = 0x8000800080008000;   # each lane's top bit
+}
+# What the filters go by at a level (vp9_loop_limits), for four lanes, with 32768 more in each; but for the last two
+enum Vp9LoopLimits {
+    VP9LL_INNER   = 0;     # limit
+    VP9LL_EDGE    = 8;     # blimit,
+    VP9LL_QUARTER = 16;    # and a quarter of it
+    VP9LL_HIGH    = 24;    # thresh
+    VP9LL_ONE     = 32;    # what flat is: 1, of 8 bits
+    VP9LL_DEPTH   = 40;    # BitDepth,
+    VP9LL_LOW     = 48;    # and 1 where limit is less than 2, before BitDepth's shift: numbers
+    VP9LL_SIZE    = 56;
 }
 
-# 8.8.1: the levels, into `table`
+# 8.8.1: the levels, into the 64 bytes at `table` (VP9TL_LEVELS)
 fn vp9_loop_levels(s, table): i64 {
     var frame = load64(s + VP9S_LEVEL);
     var shift = frame >> 5;
@@ -43,15 +60,9 @@ fn vp9_loop_levels(s, table): i64 {
     return 0;
 }
 
-#inline
-fn vp9_abs(x): i64 {
-    if (x < 0) { return 0 - x; }
-    return x;
-}
-# 8.8.5: n places along an edge. p: the first sample behind it; step: bytes across it, along: bytes along it; size: the
-# widest filter there may be, 0 four samples, 1 eight, 2 sixteen
-fn vp9_loop_edge(p, step, along, n, size, level, sharp, depth): i64 {
-    # 8.8.4
+# 8.8.4: what the filters go by at a level, into l: words of four lanes, those that something is held against with 32768
+# more in each. sharp: loop_filter_sharpness; depth: BitDepth
+fn vp9_loop_limits(l, level, sharp, depth): i64 {
     var limit = level;
     if (sharp > 0) {
         limit = level >> (1 + (sharp > 4));
@@ -59,186 +70,415 @@ fn vp9_loop_edge(p, step, along, n, size, level, sharp, depth): i64 {
     }
     if (limit < 1) { limit = 1; }
     var bd = depth - 8;
-    var blimit = ((2 * (level + 2)) + limit) << bd;
-    limit = limit << bd;
-    var thresh = (level >> 4) << bd;
-    var one = 1 << bd;
-    while (n > 0) {
-        var p0 = load16(p - step);
-        var p1 = load16(p - (2 * step));
-        var p2 = load16(p - (3 * step));
-        var p3 = load16(p - (4 * step));
-        var q0 = load16(p);
-        var q1 = load16(p + step);
-        var q2 = load16(p + (2 * step));
-        var q3 = load16(p + (3 * step));
-        var dp = vp9_abs(p1 - p0);
-        var dq = vp9_abs(q1 - q0);
-        var no = ((vp9_abs(p0 - q0) * 2) + (vp9_abs(p1 - q1) >> 1)) > blimit;
-        no = no || (dp > limit) || (dq > limit) || (vp9_abs(p2 - p1) > limit) || (vp9_abs(q2 - q1) > limit);
-        no = no || (vp9_abs(p3 - p2) > limit) || (vp9_abs(q3 - q2) > limit);
-        if (no == 0) {
-            var flat = (size > 0) && (dp <= one) && (dq <= one) && (vp9_abs(p2 - p0) <= one);
-            flat = flat && (vp9_abs(q2 - q0) <= one) && (vp9_abs(p3 - p0) <= one) && (vp9_abs(q3 - q0) <= one);
-            if (flat == 0) { vp9_loop_narrow(p, step, p1, p0, q0, q1, (dp > thresh) || (dq > thresh), depth); }
-            elif ((size < 2) || (vp9_loop_flat2(p, step, p0, q0, one) == 0)) {
-                # a sum of eight, one of them left behind and one taken in from a place to the next
-                var sum = (3 * p3) + (2 * p2) + p1 + p0 + q0 + 4;
-                store16(p - (3 * step), sum >> 3);
-                sum = sum - p3 - p2 + p1 + q1;
-                store16(p - (2 * step), sum >> 3);
-                sum = sum - p3 - p1 + p0 + q2;
-                store16(p - step, sum >> 3);
-                sum = sum - p3 - p0 + q0 + q3;
-                store16(p, sum >> 3);
-                sum = sum - p2 - q0 + q1 + q3;
-                store16(p + step, sum >> 3);
-                sum = sum - p1 - q1 + q2 + q3;
-                store16(p + (2 * step), sum >> 3);
-            } else { vp9_loop_wide(p, step); }
+    var edge = ((2 * (level + 2)) + limit) << bd;
+    store64(l + VP9LL_INNER, ((limit << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_EDGE, (edge * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_QUARTER, ((edge >> 2) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_HIGH, (((level >> 4) << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_ONE, ((1 << bd) * VP9IP_FOUR) + VP9LF_TOPS);
+    store64(l + VP9LL_DEPTH, depth);
+    store64(l + VP9LL_LOW, limit < 2);
+    return 0;
+}
+
+# In each lane of a + l - b and b + l - a bit 15 says that a and b are no further apart than L, l being L + 32768
+#inline
+fn vp9_near(a, b, l): i64 { return (a + l - b) & (b + l - a); }
+# |a - b| in each lane
+#inline
+fn vp9_apart(a, b): i64 {
+    var x = (a ^ b) & ((((a + VP9LF_TOPS - b) >> 15) & VP9IP_FOUR) * 65535);
+    return (b ^ x) - (a ^ x);
+}
+# u where a lane of m is all ones, and `old` where it is 0
+#inline
+fn vp9_where(old, u, m): i64 { return old ^ ((old ^ u) & m); }
+
+# Whether the four words before the four at an edge, and the four behind the four behind it, are all v
+fn vp9_loop_same(p, step, v): i64 {
+    var at = p + (step << 2);
+    if ((load64(at) != v) || (load64(p - (step << 2) - step) != v)) { return 0; }
+    at = at + step;
+    p = p - (step << 1) - (step << 2);
+    if ((load64(at) != v) || (load64(p) != v)) { return 0; }
+    at = at + step;
+    p = p - step;
+    return (load64(at) == v) && (load64(p) == v) && (load64(at + step) == v) && (load64(p - step) == v);
+}
+# 8.8.5 at four places along an edge. p: the first samples behind it, a word; step: bytes to those behind them; size:
+# the widest filter there may be, 0 four samples, 1 eight, 2 sixteen; l: VP9LL_*. How many samples on each side may have
+# changed: 0, 4 or 8. from: 0; or, when they lie on their side at p, where the picture has them, `along` bytes from a
+# row to the next: then the four samples furthest away on each side are not at p yet
+fn vp9_loop_four(p, step, size, l, from, along): i64 {
+    var two = step << 1;
+    var three = two + step;
+    var near = 0;
+    var p1 = load64(p - two);
+    var p0 = load64(p - step);
+    var q0 = load64(p);
+    var q1 = load64(p + step);
+    if (size == 0) {
+        # where the samples beside the edge are near each other everywhere, and none differs by more than 1 across it,
+        # the narrow filter changes nothing
+        near = load64(l + VP9LL_HIGH);
+        if ((vp9_near(p0, q0, 0x8001800180018001) & vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS)
+          == VP9LF_TOPS) { return 0; }
+    }
+    var p2 = load64(p - three);
+    var q2 = load64(p + two);
+    var p3 = load64(p - three - step);
+    var q3 = load64(p + three);
+    if ((p0 == q0) && (size > 0)) {           # an average of samples that are the same is what they are
+        if (((p1 ^ p0) | (q1 ^ p0) | (p2 ^ p0) | (q2 ^ p0) | (p3 ^ p0) | (q3 ^ p0)) == 0) {
+            if (size == 1) { return 0; }
+            if (from == 0) { if (vp9_loop_same(p, step, p0) != 0) { return 0; } }
         }
+    }
+    var ok = VP9LF_TOPS;                      # filterMask,
+    var flat = 0;                             # and flatMask, all of it asked for where the first two are everywhere
+    var all = 0;
+    if (size > 0) {
+        near = load64(l + VP9LL_ONE);
+        flat = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS;
+        if (flat == VP9LF_TOPS) {
+            all = 1;
+            flat = flat & vp9_near(p2, p0, near) & vp9_near(q2, q0, near) & vp9_near(p3, p0, near)
+            & vp9_near(q3, q0, near);
+        }
+    }
+    # (what is flat everywhere has no step of more than 2 of these, and the limit is that much or more but at the lowest
+    # levels)
+    if ((flat != VP9LF_TOPS) || (load64(l + VP9LL_LOW) != 0)) {
+        near = load64(l + VP9LL_INNER);
+        ok = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & vp9_near(p2, p1, near) & vp9_near(q2, q1, near)
+        & VP9LF_TOPS;
+        if (ok == 0) { return 0; }
+        ok = ok & vp9_near(p3, p2, near) & vp9_near(q3, q2, near);
+    }
+    # (2 * |p0 - q0| + |p1 - q1| / 2 is within the edge's limit where they are within a quarter of it and all of it)
+    if ((ok & vp9_near(p0, q0, load64(l + VP9LL_QUARTER)) & vp9_near(p1, q1, load64(l + VP9LL_EDGE))) != ok) {
+        ok = ok & (load64(l + VP9LL_EDGE) - (2 * vp9_apart(p0, q0))
+          - ((vp9_apart(p1, q1) >> 1) & (32767 * VP9IP_FOUR)));
+    }
+    if (ok == 0) { return 0; }
+    var out = 4;
+    flat = flat & ok;
+    if ((flat != 0) && (all == 0)) {
+        near = load64(l + VP9LL_ONE);
+        flat = flat & vp9_near(p2, p0, near) & vp9_near(q2, q0, near) & vp9_near(p3, p0, near)
+        & vp9_near(q3, q0, near);
+    }
+    if (flat != 0) {
+        ok = ok ^ flat;
+        if (size == 2) {
+            if (from != 0) {                  # now they are asked for
+                dr_turn4(from - 16, along, p - 64, 8);
+                dr_turn4(from + 8, along, p + 32, 8);
+            }
+            var wide = vp9_loop_wide(p, step, flat, load64(l + VP9LL_ONE), p0, q0);
+            if (wide != 0) {                  # (what it made of its lanes stays)
+                out = 8;
+                flat = flat ^ wide;
+                if ((flat | ok) == 0) { return 8; }
+                p2 = load64(p - three);
+                p1 = load64(p - two);
+                p0 = load64(p - step);
+                q0 = load64(p);
+                q1 = load64(p + step);
+                q2 = load64(p + two);
+            }
+        }
+        if (flat != 0) {
+            flat = (flat >> 15) * 65535;
+            # a sum of eight, one of them left behind and one taken in from a place to the next
+            var sum = (3 * p3) + (2 * p2) + p1 + p0 + q0 + (4 * VP9IP_FOUR);
+            var a2 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p2 + p1 + q1;
+            var a1 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p1 + p0 + q2;
+            var a0 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p3 - p0 + q0 + q3;
+            var b0 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p2 - q0 + q1 + q3;
+            var b1 = (sum >> 3) & (8191 * VP9IP_FOUR);
+            sum = sum - p1 - q1 + q2 + q3;
+            sum = (sum >> 3) & (8191 * VP9IP_FOUR);
+            if (flat != (0 - 1)) {
+                a2 = vp9_where(p2, a2, flat);
+                a1 = vp9_where(p1, a1, flat);
+                a0 = vp9_where(p0, a0, flat);
+                b0 = vp9_where(q0, b0, flat);
+                b1 = vp9_where(q1, b1, flat);
+                sum = vp9_where(q2, sum, flat);
+            }
+            store64(p - three, a2);
+            store64(p - two, a1);
+            store64(p - step, a0);
+            store64(p, b0);
+            store64(p + step, b1);
+            store64(p + two, sum);
+            p1 = a1;
+            p0 = a0;
+            q0 = b0;
+            q1 = b1;
+        }
+        if (ok == 0) { return out; }
+    }
+    # hevMask, the other way round: where the samples beside the edge are near each other
+    near = load64(l + VP9LL_HIGH);
+    var calm = vp9_near(p1, p0, near) & vp9_near(q1, q0, near) & VP9LF_TOPS;
+    # 8.8.5.2, with half the range more in each lane. The standard takes that off the samples first; the differences are
+    # the same without, and a sum so cut and brought back is the sum cut to the samples' range
+    ok = (ok >> 15) * 65535;
+    calm = (calm >> 15) * 65535;
+    var depth = load64(l + VP9LL_DEPTH);
+    var half = (1 << (depth - 1)) * VP9IP_FOUR;
+    var top = (1 << depth) - 1;
+    var over = (65535 - top) * VP9IP_FOUR;
+    var w = half;
+    if ((ok & (calm ^ (0 - 1))) != 0) {       # the outer samples count only where it is not calm
+        w = p1 - q1 + half;
+        if ((w & over) != 0) { w = vp9_clip4(w + (8192 * VP9IP_FOUR), 8192, top); }
+        w = vp9_where(w, half, calm);
+    }
+    w = w + (3 * (q0 - p0));
+    if ((w & over) != 0) { w = vp9_clip4(w + (16384 * VP9IP_FOUR), 16384, top); }
+    half = half >> 3;
+    # what ( w + 4 ) >> 3 and ( w + 3 ) >> 3 are, of a w + 4 and a w + 3 cut to the range first
+    var a = w + (4 * VP9IP_FOUR);
+    a = ((a >> 3) & (8191 * VP9IP_FOUR)) - ((a >> depth) & VP9IP_FOUR) - half;
+    var b = w + (3 * VP9IP_FOUR);
+    b = p0 + ((b >> 3) & (8191 * VP9IP_FOUR)) - ((b >> depth) & VP9IP_FOUR) - half;
+    var c = q0 - a;
+    a = (((a + half + VP9IP_FOUR) >> 1) & (32767 * VP9IP_FOUR)) - (half >> 1);   # ( a + 1 ) >> 1
+    var d = p1 + a;
+    a = q1 - a;
+    if (((a | b | c | d) & over) != 0) {
+        a = vp9_clip4(a + (8192 * VP9IP_FOUR), 8192, top);
+        b = vp9_clip4(b + (8192 * VP9IP_FOUR), 8192, top);
+        c = vp9_clip4(c + (8192 * VP9IP_FOUR), 8192, top);
+        d = vp9_clip4(d + (8192 * VP9IP_FOUR), 8192, top);
+    }
+    calm = ok & calm;
+    if (calm != (0 - 1)) {
+        a = vp9_where(q1, a, calm);
+        b = vp9_where(p0, b, ok);
+        c = vp9_where(q0, c, ok);
+        d = vp9_where(p1, d, calm);
+    }
+    store64(p - two, d);
+    store64(p - step, b);
+    store64(p, c);
+    store64(p + step, a);
+    return out;
+}
+# 8.8.5.3 with log2Size 4, where flatMask2 has it: the four samples behind the first four are as the ones at the edge,
+# p0 and q0, on both sides. Seven samples on each side, each the average of sixteen about it. flat: bit 15 of the lanes
+# to ask for; near: VP9LL_ONE. The lanes that were filtered, as `flat` has them
+fn vp9_loop_wide(p, step, flat, near, p0, q0): i64 {
+    var at = p - (step << 2) - step;
+    var p4 = load64(at);
+    at = at - step;
+    var p5 = load64(at);
+    at = at - step;
+    var p6 = load64(at);
+    var p7 = load64(at - step);
+    var up = p0 + near;                       # vp9_near( , p0, near) of four, and of four with q0
+    var down = near - p0;
+    flat = flat & (up - p7) & (p7 + down) & (up - p6) & (p6 + down) & (up - p5) & (p5 + down) & (up - p4) & (p4 + down);
+    if (flat == 0) { return 0; }
+    var to = p + (step << 2);
+    var q4 = load64(to);
+    to = to + step;
+    var q5 = load64(to);
+    to = to + step;
+    var q6 = load64(to);
+    var q7 = load64(to + step);
+    up = q0 + near;
+    down = near - q0;
+    flat = flat & (up - q7) & (q7 + down) & (up - q6) & (q6 + down) & (up - q5) & (q5 + down) & (up - q4) & (q4 + down);
+    if (flat == 0) { return 0; }
+    var m = (flat >> 15) * 65535;
+    var v[112];   # bytes: 14 words, p6 to p0 and q0 to q6
+    store64(&v, p6);
+    store64(&v + 8, p5);
+    store64(&v + 16, p4);
+    store64(&v + 48, p0);
+    store64(&v + 56, q0);
+    store64(&v + 88, q4);
+    store64(&v + 96, q5);
+    store64(&v + 104, q6);
+    to = p - (step << 1);
+    store64(&v + 40, load64(to));
+    to = to - step;
+    store64(&v + 32, load64(to));
+    store64(&v + 24, load64(to - step));
+    to = p + step;
+    store64(&v + 64, load64(to));
+    to = to + step;
+    store64(&v + 72, load64(to));
+    store64(&v + 80, load64(to + step));
+    # the fifteen about a sample, those past an end that end's: first about p6, less what q0 brings
+    var sum = (7 * p7) + p6 + p5 + p4 + load64(&v + 24) + load64(&v + 32) + load64(&v + 40) + p0 + (8 * VP9IP_FOUR);
+    var i = 0;
+    while (i < 56) {      # p6 to p0: a p7 is left behind, and one of q0 to q6 taken in
+        sum = sum + load64(&v + 56 + i);
+        q0 = ((sum + load64(&v + i)) >> 4) & (4095 * VP9IP_FOUR);
+        if (m != (0 - 1)) { q0 = vp9_where(load64(&v + i), q0, m); }
+        store64(at, q0);
+        sum = sum - p7;
+        at = at + step;
+        i = i + 8;
+    }
+    sum = sum + q7;
+    while (i < 112) {     # q0 to q6: one of p7 to p1 is, and a q7
+        q0 = ((sum + load64(&v + i)) >> 4) & (4095 * VP9IP_FOUR);
+        if (m != (0 - 1)) { q0 = vp9_where(load64(&v + i), q0, m); }
+        store64(at, q0);
+        sum = sum + q7 - load64(&v + i - 56);
+        at = at + step;
+        i = i + 8;
+    }
+    return flat;
+}
+# Whether in each of four rows the samples about the edge at p are all the same: the four on each side, or eight where
+# the filter may be the widest. Then none changes, and no row needs to be laid on its side
+fn vp9_loop_even(p, along, size): i64 {
+    var n = 4;
+    while (n > 0) {
+        var v = load64(p);
+        if (v != load64(p - 8)) { return 0; }
+        if ((v << 16) != (v >> 16 << 16)) { return 0; }
+        if (size == 2) { if ((v != load64(p - 16)) || (v != load64(p + 8))) { return 0; } }
         p = p + along;
         n = n - 1;
     }
-    return 0;
-}
-# 8.8.5.1, flatMask2: whether the four samples behind the next four are as the ones at the edge, on both sides
-fn vp9_loop_flat2(p, step, p0, q0, one): i64 {
-    var i = 4;
-    while (i < 8) {
-        if (vp9_abs(load16(p - ((i + 1) * step)) - p0) > one) { return 0; }
-        if (vp9_abs(load16(p + (i * step)) - q0) > one) { return 0; }
-        i = i + 1;
-    }
     return 1;
 }
-# 8.8.5.2. The standard takes 2^(BitDepth-1) off the samples first; the differences are the same without, and a sum so
-# cut and brought back is the sum cut to the samples' range
-fn vp9_loop_narrow(p, step, p1, p0, q0, q1, high, depth): i64 {
-    var low = 0 - (1 << (depth - 1));
-    var top = 0 - low - 1;
-    var most = (1 << depth) - 1;
-    var f = 3 * (q0 - p0);
-    if (high != 0) { f = f + dr_clip3(low, top, p1 - q1); }
-    f = dr_clip3(low, top, f);
-    var a = dr_clip3(low, top, f + 4) >>> 3;
-    var b = dr_clip3(low, top, f + 3) >>> 3;
-    store16(p, dr_clip3(0, most, q0 - a));
-    store16(p - step, dr_clip3(0, most, p0 + b));
-    if (high == 0) {
-        a = (a + 1) >>> 1;
-        store16(p + step, dr_clip3(0, most, q1 - a));
-        store16(p - (2 * step), dr_clip3(0, most, p1 + a));
+# 8.8.5: n places along an edge, 4 or 8. p: the first sample behind it; step: bytes across it, along: bytes along it, of
+# which one is 2; size, l: as above
+fn vp9_loop_edge(p, step, along, n, size, l): i64 {
+    if (along == 2) {
+        vp9_loop_four(p, step, size, l, 0, 0);
+        if (n > 4) { vp9_loop_four(p + 8, step, size, l, 0, 0); }
+        return 0;
     }
-    return 0;
-}
-# 8.8.5.3 with log2Size 4: seven samples on each side, each the average of sixteen about it
-fn vp9_loop_wide(p, step): i64 {
-    var v[128];    # bytes: 16 i64: p7 to p0, q0 to q7
-    var i = 0;
-    var at = p - (8 * step);
-    while (i < 16) { store64(&v + (i * 8), load16(at)); at = at + step; i = i + 1; }
-    var first = load64(&v);
-    var last = load64(&v + 120);
-    var sum = 8 + (9 * first);               # the fifteen about the first of all, and that one again
-    i = 1;
-    while (i < 8) { sum = sum + load64(&v + (i * 8)); i = i + 1; }
-    # (at i: the samples i - 7 to i + 7, those past an end that end's, and i once more)
-    var before = first;
-    at = p - (7 * step);
-    i = 1;
-    while (i < 15) {
-        var new = last;
-        if (i < 9) { new = load64(&v + ((i + 7) * 8)); }
-        var old = first;
-        if (i > 8) { old = load64(&v + ((i - 8) * 8)); }
-        var here = load64(&v + (i * 8));
-        sum = sum + new - old + here - before;
-        store16(at, sum >> 4);
-        before = here;
-        at = at + step;
-        i = i + 1;
+    var t[128];   # bytes: sixteen words: the eight columns before the edge and the eight behind it, a word each
+    while (n > 0) {   # four rows laid on their side
+        if (vp9_loop_even(p, along, size) != 0) { p = p + (4 * along); n = n - 4; continue; }
+        dr_turn4(p - 8, along, &t + 32, 8);
+        dr_turn4(p, along, &t + 64, 8);
+        var did = vp9_loop_four(&t + 64, 8, size, l, p, along);
+        if (did != 0) {
+            dr_turn4(&t + 32, 8, p - 8, along);
+            dr_turn4(&t + 64, 8, p, along);
+            if (did == 8) {
+                dr_turn4(&t, 8, p - 16, along);
+                dr_turn4(&t + 96, 8, p + 8, along);
+            }
+        }
+        p = p + (4 * along);
+        n = n - 4;
     }
     return 0;
 }
 
-# 8.8.2: the edges of the superblock at `row`, `col` of plane c of the picture f. way 0: from left to right, 1: from
-# top to bottom
-fn vp9_loop_block(s, f, grid, table, row, col, c, way): i64 {
+# What the filter asks of a block, once for all its 8x8, into its record m, when it has been read: its level, and in
+# VP9MI_LOOP from the lowest bit on, two bits each, its transform's size, that in chroma, how wide it is and how high
+# (1, 2, 4 or 8 of 8x8 as 0 to 3); then 1 where its transforms' edges count too. t: the tile
+fn vp9_loop_says(t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var ref = load8(m + VP9MI_REF);
+    var mode = load8(m + VP9MI_MODE);
+    var size = load8(m + VP9MI_SIZE);
+    var tx = load8(m + VP9MI_TX);
+    var at = (load8(m + VP9MI_SEGMENT) * 8) + (ref * 2) + ((mode > 9) && (mode != 12));
+    store8(m + VP9MI_LEVEL, load8(t + VP9TL_LEVELS + at));
+    tx = tx | (vp9_uv_tx(size, tx, load64(s + VP9S_SSX), load64(s + VP9S_SSY)) << 2);
+    tx = tx | (((0x3322211100000 >> (size * 4)) & 3) << 4) | (((0x3232121010000 >> (size * 4)) & 3) << 6);
+    store16(m + VP9MI_LOOP, tx | (((ref == 0) || (load8(m + VP9MI_SKIP) == 0)) << 8));
+    return 0;
+}
+# 8.8.2: the edges of the superblock at `row`, `col` of plane c of the picture f; limits: VP9LL_* of each level. way 0:
+# from left to right, 1: from top to bottom
+fn vp9_loop_block(s, f, grid, limits, row, col, c, way): i64 {
     var rows = load64(s + VP9S_ROWS);
     var cols = load64(s + VP9S_COLS);
-    var sharp = load64(s + VP9S_SHARP);
-    var depth = load64(s + VP9S_DEPTH);
     var ssx = 0;
     var ssy = 0;
     if (c > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
     var stride = dr_frame_plane_stride(f, c) * 2;
-    var base = dr_frame_plane_ptr(f, c);
     var step = 2;
     var along = stride;
     var sub = ssx;                           # of the plane in the direction one goes
-    if (way != 0) { step = stride; along = 2; sub = ssy; }
-    var y = 0;
-    while ((y < 8) && ((row + y) < rows)) {
-        var x = 0;
-        while ((x < 8) && ((col + x) < cols)) {
-            var r = row + y;
-            var k = col + x;
-            var m = load64(grid + (((r * cols) + k) * 8));
-            var ref = load8(m + VP9MI_REF);
-            var mode = load8(m + VP9MI_MODE);
-            var level = load8(table + (load8(m + VP9MI_SEGMENT) * 8) + (ref * 2) + ((mode > 9) && (mode != 12)));
+    var last = cols - 1;
+    if (way != 0) { step = stride; along = 2; sub = ssy; last = rows - 1; }
+    var tx_at = 8 + (2 * (c > 0));           # where in a block's word these are
+    var side_at = 12 + (2 * way);
+    var end = row + 8;
+    if (end > rows) { end = rows; }
+    var stop = col + 8;
+    if (stop > cols) { stop = cols; }
+    var r = row;
+    while (r < end) {
+        var g = grid + (((r * cols) + col) * 8);
+        var p = dr_frame_plane_ptr(f, c) + (((r * 8) >> ssy) * stride) + (((col * 8) >> ssx) * 2);
+        var k = col;
+        while (k < stop) {
+            var w = load32(load64(g) + VP9MI_LEVEL - 1) >> 8;
+            var level = w & 255;
             if (level != 0) {
-                var size = load8(m + VP9MI_SIZE);
-                var tx = load8(m + VP9MI_TX);
-                if (c > 0) { tx = vp9_uv_tx(size, tx, ssx, ssy); }
-                var p = base + (((r * 8) >> ssy) * stride) + (((k * 8) >> ssx) * 2);
-                var n = 8;                   # places along its edges, and whether it goes on behind its middle
-                var whole = 1;
+                var tx = (w >> tx_at) & 3;
                 var at = k;
-                var side = vp9_wide8(size);
-                var end = cols;
-                if (way != 0) {
-                    at = r;
-                    side = vp9_high8(size);
-                    end = rows;
-                    if ((ssx != 0) && (k == (cols - 1))) { n = 4; whole = 0; }
-                } elif ((ssy != 0) && (r == (rows - 1))) { n = 4; }
-                if ((sub != 0) && (at == (end - 1))) { whole = 0; }
-                var inside = (ref == 0) || (load8(m + VP9MI_SKIP) == 0);   # transforms' edges count
+                if (way != 0) { at = r; }
                 var unit = (at & 7) >> sub;  # in the superblock, in eights of samples
+                var inside = (w >> 16) & 1;  # transforms' edges count
                 # (sbSize is 16x16 at least in a plane of half the samples: only every other 8x8 is looked at there)
-                var starts = ((at & (side - 1)) == 0) || ((inside != 0) && ((unit & (((1 << tx) - 1) >> 1)) == 0));
-                if ((at > 0) && (starts != 0)) {
-                    var wide = tx;
-                    if (wide > 2) { wide = 2; }
-                    if ((tx == 0) && ((unit & 3) == 0)) { wide = 1; }
-                    if ((sub != 0) && (wide == 2) && (at == (end - 1))) { wide = 1; }
-                    vp9_loop_edge(p, step, along, n, wide, level, sharp, depth);
-                }
-                if ((tx == 0) && (inside != 0) && (whole != 0)) {
-                    vp9_loop_edge(p + (4 * step), step, along, n, 0, level, sharp, depth);
+                var starts = ((at & ((1 << ((w >> side_at) & 3)) - 1)) == 0)
+                || ((inside != 0) && ((unit & (((1 << tx) - 1) >> 1)) == 0));
+                if (((starts != 0) && (at > 0)) || ((tx == 0) && (inside != 0))) {
+                    var l = limits + (level * VP9LL_SIZE);
+                    var n = 8;               # places along its edges, and whether it goes on behind its middle
+                    var whole = (sub == 0) || (at != last);
+                    if (way != 0) { if ((ssx != 0) && (k == (cols - 1))) { n = 4; whole = 0; } }
+                    elif ((ssy != 0) && (r == (rows - 1))) { n = 4; }
+                    if ((at > 0) && (starts != 0)) {
+                        var wide = tx;
+                        if (wide > 2) { wide = 2; }
+                        if ((tx == 0) && ((unit & 3) == 0)) { wide = 1; }
+                        if ((sub != 0) && (wide == 2) && (at == last)) { wide = 1; }
+                        vp9_loop_edge(p, step, along, n, wide, l);
+                    }
+                    if ((tx == 0) && (inside != 0) && (whole != 0)) {
+                        vp9_loop_edge(p + (4 * step), step, along, n, 0, l);
+                    }
                 }
             }
-            x = x + 1 + ssx;
+            p = p + 16;
+            g = g + (8 << ssx);
+            k = k + 1 + ssx;
         }
-        y = y + 1 + ssy;
+        r = r + 1 + ssy;
     }
     return 0;
 }
 # The picture f, whose blocks are in `grid` (VP9TL_GRID)
 fn vp9_loop_picture(s, f, grid): i64 {
     if (load64(s + VP9S_LEVEL) == 0) { return 0; }
-    var table[64];   # bytes: VP9LF_TABLE
-    vp9_loop_levels(s, &table);
+    var limits[3584];   # bytes: VP9LL_SIZE for each level
+    var level = 1;
+    while (level < 64) {
+        vp9_loop_limits(&limits + (level * VP9LL_SIZE), level, load64(s + VP9S_SHARP), load64(s + VP9S_DEPTH));
+        level = level + 1;
+    }
     var c = 0;
     while (c < 3) {
         var row = 0;
         while (row < load64(s + VP9S_ROWS)) {
             var col = 0;
             while (col < load64(s + VP9S_COLS)) {
-                vp9_loop_block(s, f, grid, &table, row, col, c, 0);
-                vp9_loop_block(s, f, grid, &table, row, col, c, 1);
+                vp9_loop_block(s, f, grid, &limits, row, col, c, 0);
+                vp9_loop_block(s, f, grid, &limits, row, col, c, 1);
                 col = col + 8;
             }
             row = row + 8;

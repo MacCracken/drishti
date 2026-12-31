@@ -18,7 +18,8 @@
 enum Vp9Transform {
     VP9X_DCT  = 0;         # TxType: DCT_DCT, ADST_DCT (its columns' is the sine transform), DCT_ADST, ADST_ADST
     VP9X_WHT  = 4;         # ...or, in a lossless frame, this
-    VP9X_WORK = 8704;      # bytes to work in: 32 x 32 i64, and a line of 32 in and one out
+    VP9X_WORK = 10752;     # bytes to work in: 32 x 32 i64, a line of 32 in and one out, and 32 x 32 residues of 16 bits
+    VP9X_FOUR = 0x0001000100010001;
 }
 
 # Round2( x, 14 )
@@ -440,22 +441,54 @@ fn vp9_itx_line(x, y, log, how): i64 {
     }
     return vp9_idct32(x, 8, y);
 }
-# n residues, `v` each, onto the n x n samples at p, `stride` bytes from a row to the next, cut to 0..top
+# Four lanes cut to 0 .. top: each is a sample and `low` more, less than 32768 all together
+fn vp9_clip4(v, low, top): i64 {
+    v = v + ((32768 - low) * VP9X_FOUR);
+    v = v & (((v >> 15) & VP9X_FOUR) * 32767);
+    return (v | ((((v + ((32767 - top) * VP9X_FOUR)) >> 15) & VP9X_FOUR) * 65535)) & (top * VP9X_FOUR);
+}
+# n x n residues, `v` each, onto the samples at p, `stride` bytes from a row to the next, cut to 0..top: four at a time.
+# (A sample that falls below 0 takes from the next one in its word, which the second sum gives back.)
 fn vp9_add_flat(p, stride, n, v, top): i64 {
     if (v == 0) { return 0; }
-    var i = 0;
-    while (i < n) {
+    v = dr_clip3(0 - 8192, 8191, v) * VP9X_FOUR;
+    var over = (65535 - top) * VP9X_FOUR;
+    var i = n;
+    while (i > 0) {
+        var x = n;
         var q = p;
-        var end = p + (n * 2);
-        while (q < end) {
-            var s = load16(q) + v;
-            if (s < 0) { s = 0; }
-            if (s > top) { s = top; }
-            store16(q, s);
-            q = q + 2;
+        while (x > 0) {
+            var s = load64(q) + v;
+            if ((s & over) != 0) { s = vp9_clip4(s + (8192 * VP9X_FOUR), 8192, top); }
+            store64(q, s);
+            q = q + 8;
+            x = x - 4;
         }
         p = p + stride;
-        i = i + 1;
+        i = i - 1;
+    }
+    return 0;
+}
+# ...and those at r, -8192 to 8191, 16 bits each by rows
+fn vp9_add_block(p, stride, n, r, top): i64 {
+    var over = (65535 - top) * VP9X_FOUR;
+    var i = n;
+    while (i > 0) {
+        var x = n;
+        var q = p;
+        while (x > 0) {
+            var s = load64(r);
+            if (s != 0) {
+                s = load64(q) + (s ^ 0x8000800080008000) - 0x8000800080008000;
+                if ((s & over) != 0) { s = vp9_clip4(s + (8192 * VP9X_FOUR), 8192, top); }
+                store64(q, s);
+            }
+            r = r + 8;
+            q = q + 8;
+            x = x - 4;
+        }
+        p = p + stride;
+        i = i - 1;
     }
     return 0;
 }
@@ -491,34 +524,47 @@ fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
             store32(c + (i * 4), 0);
             i = i + 1;
         }
-        vp9_itx_line(x, y, log, across);
-        var to = w + (r * 8);                # (turned over: a column's values one behind the other)
-        i = 0;
-        while (i < n) {
-            store64(to, load64(y + (i * 8)));
-            to = to + (n * 8);
-            i = i + 1;
+        if (down == 0) { vp9_itx_line(x, w + (r * n * 8), log, across); }
+        else {                               # (turned over: a column's values one behind the other)
+            vp9_itx_line(x, y, log, across);
+            var to = w + (r * 8);
+            i = 0;
+            while (i < n) {
+                store64(to, load64(y + (i * 8)));
+                to = to + (n * 8);
+                i = i + 1;
+            }
         }
         c = c + (n * 4);
         r = r + 1;
     }
+    # (a sample is cut to its range, and is the same for a residue that is cut to this first: so it has room in 16 bits)
+    var res = w + 8704;
+    var row = n * 2;
+    if (down == 0) { dr_fill(w + (high * n * 8), 0, (n - high) * n * 8); }
     i = 0;
     while (i < n) {
-        x = w + (i * n * 8);
-        r = high;
-        while (r < n) { store64(x + (r * 8), 0); r = r + 1; }
-        vp9_itx_line(x, y, log, down);
-        var q = p + (i * 2);
-        r = 0;
-        while (r < n) {
-            var s = load16(q) + ((load64(y + (r * 8)) + half) >>> shift);
-            if (s < 0) { s = 0; }
-            if (s > top) { s = top; }
-            store16(q, s);
-            q = q + stride;
-            r = r + 1;
+        if (down == 0) {                     # (the cosine transform takes a column where it stands)
+            if (log == 2) { vp9_idct4(w + (i * 8), 32, y); }
+            elif (log == 3) { vp9_idct8(w + (i * 8), 64, y); }
+            elif (log == 4) { vp9_idct16(w + (i * 8), 128, y); }
+            else { vp9_idct32(w + (i * 8), 256, y); }
+        } else {
+            x = w + (i * n * 8);
+            r = high;
+            while (r < n) { store64(x + (r * 8), 0); r = r + 1; }
+            vp9_itx_line(x, y, log, down);
+        }
+        var q = res + (i * 2);
+        var from = y;
+        r = n;
+        while (r > 0) {
+            store16(q, dr_clip3(0 - 8192, 8191, (load64(from) + half) >>> shift));
+            from = from + 8;
+            q = q + row;
+            r = r - 1;
         }
         i = i + 1;
     }
-    return 0;
+    return vp9_add_block(p, stride, n, res, top);
 }

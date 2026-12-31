@@ -12,6 +12,7 @@
 #   make bench-codecs   — drishti against dav1d, aomdec, aomenc and rav1e (docs/benchmarks.md)
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
 #   make bench-h265     — drishti's H.265 decoder against libde265 and ffmpeg, and its bar (docs/benchmarks.md)
+#   make bench-vpx      — drishti's VP8 and VP9 decoders against libvpx without SIMD and ffmpeg, and their bar (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
 #   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, and 2,000 drawn ones, vs libvpx and ffmpeg
@@ -118,6 +119,12 @@ bench-h264:
 .PHONY: bench-h265
 bench-h265:
 	@scripts/h265-bench.py
+
+.PHONY: bench-vpx
+# VP8's and VP9's part of docs/benchmarks.md: needs ffmpeg, libvpx (scripts/refs/vpx_ref.py build) and its streams, which make
+# conformance-vp8 and -vp9 fetch; scripts/vpx-bench.py vp8 for one of them
+bench-vpx:
+	@scripts/vpx-bench.py
 
 .PHONY: fuzz
 # .fcyr harnesses are plain exit-0 programs — run through `cyrius test`

@@ -11,8 +11,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   sizes, depths and chroma formats, by one decoder to the published MD5s. `vpxenc`: 92 clips of VP8 and 133 of VP9 that libvpx's encoder makes there, at each of its
   speeds, in every profile and with each of its tools, judged by the port, by libvpx and by ffmpeg.
 
+- `make bench-vpx` (`scripts/vpx-bench.py`, `programs/bench-vpx.cyr`): both decoders over all of libvpx's streams against libvpx without SIMD and ffmpeg, and the bar
+  they are held to: at most 1.5 times libvpx's CPU time, for each codec over all its streams.
+
 ### Changed
 
+- **Both decoders are two to three times as fast**, picture for picture the same. The loop filters, the six-tap filter, the residue and VP8's transform take four
+  samples at a time, edges in flat areas are left alone at once, tokens are read with the bool decoder's state at hand, VP9's loop filter asks each
+  block once, and prediction from a picture of another size takes two multiplications a sample instead of eight.
 - **VP9's memory has a bound with a proof** ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)): less than 140 bytes
   for each luma sample of the largest picture in 4:2:0, 272 in 4:4:4, whatever sizes come in what order.
 - `vp9_decoder_set_frame_size_limit` refuses a frame, too, whose whole superblocks have more than four times the limit's samples (and more
