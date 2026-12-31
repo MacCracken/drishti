@@ -635,7 +635,8 @@ class Own(gate8.Own):
     def judged(self):
         k = dict(choices.DEFAULTS, **self.sets)
         inter = self.frames - 1 if k['decide'] & choices.INTER and k['keyint'] != 1 else 0   # (which take the port some five times as long)
-        return self.w * self.h * (self.frames + 4 * inter) * (1 + (k['decide'] & choices.FULL > 0)) <= JUDGED
+        hidden = sum(not c.show for c in choices.plan(k, self.frames))
+        return self.w * self.h * (self.frames + 4 * inter + 5 * hidden) * (1 + (k['decide'] & choices.FULL > 0)) <= JUDGED
 
 
 # ffmpeg's sources, and black and white noise, which is as far from any prediction as a picture can be
@@ -651,7 +652,7 @@ def own(seed):
     return Own(r.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, r.choice((1, 2, 3, 6)) if seed % 3 == 0 else r.choice((1, 2, 4, 9)),
                q=r.choice((0, 1, 2, 20, 60, 100, 140, 180, 220, 255, r.randint(0, 255))), qstep=r.choice((0, 0, 77)), made=r.choice((-1, -1, -1, 0, 255)), decide=decide,
                level=r.choice((-1, -1, -1, 0, 63, r.randint(1, 62))), sharp=r.choice((0, 0, r.randint(1, 7))), tiles=r.choice((0, 0, 1, 2, 6)), rows=r.choice((0, 0, 1, 2)),
-               refs=r.choice((3, 3, 2, 1)), keyint=r.choice((0, 0, 0, 1, 3)), force=r.choice((0, 0, 0, 2)))
+               refs=r.choice((3, 3, 2, 1)), keyint=r.choice((0, 0, 0, 1, 3)), force=r.choice((0, 0, 0, 2)), ahead=r.choice((0, 0, 3, 5)), aheadq=r.choice((-1, -1, r.randint(0, 255))))
 
 
 def owns():
@@ -726,7 +727,7 @@ def everything(cases):
         with open(path) as f:
             for k, n in json.load(f).items():
                 tot[k] = tot.get(k, 0) + n
-    names = ['%dx%d' % x for x in ref.SIDES] + ['transforms of %d' % (4 << k) for k in range(4)] + ['without a coefficient', 'from the last picture', 'from the golden one', 'from altref']
+    names = ['%dx%d' % x for x in ref.SIDES] + ['transforms of %d' % (4 << k) for k in range(4)] + ['without a coefficient', 'from the last picture', 'from the golden one', 'from altref', 'from two pictures']
     lacks = [name for k, name in enumerate(names) if tot.get(str(k), 0) < 100] + ['judged'] * (tot.get('judged', 0) < 2000)
     return 'enc', 'enc-all', 'REGRESSED' if lacks else 'MATCHED', 'too few of: %s' % ', '.join(lacks) if lacks else \
         'blocks: ' + ', '.join('%d %s' % (tot[str(k)], name) for k, name in enumerate(names)) + '; %d judged' % tot['judged']

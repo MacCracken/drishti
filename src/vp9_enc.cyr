@@ -101,7 +101,13 @@ enum Vp9Enc {
     VP9E_HINTS  = 240;    # the vector that was found last in each picture [ 4 ], 32 bits each, by ref_frame
     VP9E_MVC    = 256;    # Vp9MvCost
     VP9E_MODES  = 264;    # vp9_enc_p_modes'
-    VP9E_SIZE   = 272;
+    VP9E_BESTREF = 272;   # the picture that the 8x8 decided last seemed best from: its small blocks look there
+    VP9E_SMALL  = 280;    # a small block's record by each of the pictures [ 4 ], VP9MI_BYTES each
+    VP9E_AHEAD  = 472;    # whether altref is a picture coded ahead of its turn, and how many are shown before it
+    VP9E_LEFT   = 480;
+    VP9E_AHEADQ = 488;    # the quantizer index of such a picture, -1: that of the others
+    VP9E_HIDDEN = 496;    # 1 when the last call coded one
+    VP9E_SIZE   = 504;
 }
 # The scratch of the search
 enum Vp9EncScr {
@@ -1241,14 +1247,14 @@ fn vp9_enc_level(e): i64 {
 # What the frame says of itself but for its probabilities and the filter's level: one that is shown, of profile 0;
 # key: whether it is a key frame, which every later one may refer to. What is not set here is 0, as vp9_state_init
 # left it: no colour space is named, no deltas, no segments
-fn vp9_enc_header(e, key): i64 {
+fn vp9_enc_header(e, key, show): i64 {
     var s = load64(e + VP9E_STATE);
     var q = load64(e + VP9E_Q);
     store64(s + VP9S_LAST_TYPE, load64(s + VP9S_TYPE));
     store64(s + VP9S_CLEAR_MAP, 0);
     store64(s + VP9S_TYPE, VP9_KEY_FRAME);
     if (key == 0) { store64(s + VP9S_TYPE, VP9_NON_KEY_FRAME); }
-    store64(s + VP9S_SHOW, 1);
+    store64(s + VP9S_SHOW, show);
     store64(s + VP9S_DEPTH, 8);
     store64(s + VP9S_SSX, 1);
     store64(s + VP9S_SSY, 1);
@@ -1260,9 +1266,10 @@ fn vp9_enc_header(e, key): i64 {
     store64(s + VP9S_REFRESH, 255);
     store64(s + VP9S_FILTER, 0);
     store64(s + VP9S_HP, 0);
+    store64(s + VP9S_REF_MODE, 0);
     dr_fill(s + VP9S_INDEX, 0, 24);
     if (key == 0) {
-        vp9_enc_refer(e);
+        vp9_enc_refer(e, show);
         store64(s + VP9S_FILTER, 4);          # (each block says its own)
         store64(s + VP9S_HP, q < VP9ENC_FINE);
         store64(s + VP9S_FITS, 14);           # (all three references are of this size)
@@ -1338,13 +1345,20 @@ fn vp9_enc_tiles(e): i64 {
     return 0;
 }
 # The source, padded already, as the next frame: its bytes at *out, *out_len of them
-fn vp9_enc_frame(e, out, out_len): i64 {
+fn vp9_enc_frame(e, show, out, out_len): i64 {
     var d = load64(e + VP9E_DEC);
     var w = load64(e + VP9E_WHOLE);
     var s = load64(e + VP9E_STATE);
-    var key = vp9_enc_key_due(e);
-    vp9_enc_header(e, key);
-    if (key != 0) { store64(e + VP9E_GOLD, 1); store64(e + VP9E_HINTS, 0); store64(e + VP9E_HINTS + 8, 0); }
+    var key = (show != 0) && (vp9_enc_key_due(e) != 0);
+    vp9_enc_header(e, key, show);
+    if (key != 0) {
+        store64(e + VP9E_GOLD, 1);
+        store64(e + VP9E_AHEAD, 0);
+        store64(e + VP9E_LEFT, 0);
+        store64(e + VP9E_HINTS, 0);
+        store64(e + VP9E_HINTS + 8, 0);
+    }
+    store64(e + VP9E_BESTREF, 1);
     var err = vp9_dec_place(d);
     if (err == DR_OK) { err = vp9_dec_frame_take(d); }
     if (err != DR_OK) { return err; }
@@ -1366,6 +1380,8 @@ fn vp9_enc_frame(e, out, out_len): i64 {
     vp9_refresh_probs(s);
     vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
+    if (show == 0) { return DR_OK; }
+    store64(e + VP9E_LEFT, load64(e + VP9E_LEFT) - 1);
     store64(e + VP9E_ISKEY, key);
     store64(e + VP9E_FORCE, 0);
     store64(e + VP9E_SINCE, (load64(e + VP9E_SINCE) * (1 - key)) + 1);
@@ -1396,6 +1412,7 @@ fn vp9_encoder_new(q, decide, out_err): i64 {
     store64(e + VP9E_MVC, dr_alloc_keep(VP9MC_SIZE));
     store64(e + VP9E_MODES, dr_alloc_keep(280));
     store64(e + VP9E_REFS, 3);
+    store64(e + VP9E_AHEADQ, 0 - 1);
     if ((load64(e + VP9E_ARENA) == 0) || (load64(e + VP9E_DEC) == 0) || (load64(e + VP9E_WHOLE) == 0)) { return 0; }
     if ((load64(e + VP9E_COSTS) == 0) || (load64(e + VP9E_SCR) == 0)) { return 0; }
     if ((load64(e + VP9E_MVC) == 0) || (load64(e + VP9E_MODES) == 0)) { return 0; }
@@ -1442,6 +1459,13 @@ fn vp9_encoder_set_refs(e, n): i64 {
     store64(e + VP9E_REFS, n);
     return DR_OK;
 }
+# The quantizer index of the pictures that are coded ahead of their turn: 0 to 255, or -1, the default: that of the
+# others
+fn vp9_encoder_set_ahead_q(e, q): i64 {
+    if ((e == 0) || (q < (0 - 1)) || (q > 255)) { return DR_ERR_BOUNDS; }
+    store64(e + VP9E_AHEADQ, q);
+    return DR_OK;
+}
 # A key frame every n frames at least; 0, the default: none behind the first
 fn vp9_encoder_set_key_interval(e, n): i64 {
     if ((e == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
@@ -1459,7 +1483,12 @@ fn vp9_encoder_last_key(e): i64 {
     if (e == 0) { return 0; }
     return load64(e + VP9E_ISKEY);
 }
-# What stopped it, DR_OK when nothing has; how many frames it has coded
+# Whether the last call coded a picture ahead of its turn
+fn vp9_encoder_last_ahead(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + VP9E_HIDDEN);
+}
+# What stopped it, DR_OK when nothing has; how many pictures it has shown
 fn vp9_encoder_err(e): i64 {
     if (e == 0) { return DR_ERR_BOUNDS; }
     return load64(e + VP9E_ERR);
@@ -1470,9 +1499,9 @@ fn vp9_encoder_count(e): i64 {
 }
 # How many blocks the last frame has of the size k (VP9MI_SIZE: 0 4x4, 1 4x8, 2 8x4, 3 8x8, 4 8x16 ... 12 64x64); and of
 # them, k - 13 being the transform size, 0 4x4 to 3 32x32, those with luma's of it; 17: those with no coefficient;
-# 18, 19 and 20: those predicted from the last picture, the golden one and altref
+# 18, 19 and 20: those predicted from the last picture, the golden one and altref, or first from it; 21: those from two
 fn vp9_encoder_blocks(e, k): i64 {
-    if ((e == 0) || (k < 0) || (k > 20) || (vp9_encoder_count(e) == 0)) { return 0; }
+    if ((e == 0) || (k < 0) || (k > 21) || (vp9_encoder_count(e) == 0)) { return 0; }
     var s = load64(e + VP9E_STATE);
     var t = load64(e + VP9E_TILE);
     var n = load64(s + VP9S_COLS) * load64(s + VP9S_ROWS);
@@ -1484,7 +1513,8 @@ fn vp9_encoder_blocks(e, k): i64 {
             if (k < 13) { many = many + (load8(m + VP9MI_SIZE) == k); }
             elif (k < 17) { many = many + (load8(m + VP9MI_TX) == (k - 13)); }
             elif (k < 18) { many = many + load8(m + VP9MI_SKIP); }
-            else { many = many + (load8(m + VP9MI_REF) == (k - 17)); }
+            elif (k < 21) { many = many + (load8(m + VP9MI_REF) == (k - 17)); }
+            else { many = many + (load8(m + VP9MI_REF + 1) != 0); }
         }
         i = i + 1;
     }
@@ -1526,6 +1556,14 @@ fn vp9_enc_first(e, wide, high): i64 {
 # all of the first one's size), and nothing has changed; DR_ERR_OOM, or DR_ERR_OVERSIZE for a picture or a tile that is
 # too large, which stay. The reconstruction is only to be read.
 fn vp9_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
+    return vp9_encoder_encode_ahead(e, src, 0, 1, out_len, out_recon, out_err);
+}
+# The same, with a picture that is shown later, n pictures behind src: it is coded first and hidden, so that this one
+# and those until then may be predicted from it as from the past ones; the two are one chunk, a superframe (Annex B).
+# When its turn comes it is handed in as src, like every other, and takes a few percent of that. later 0: none. Nor is it
+# coded where src is a key frame, or where fewer than three pictures may be referred to: vp9_encoder_last_ahead says
+# so
+fn vp9_encoder_encode_ahead(e, src, later, n, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     if (out_recon != 0) { store64(out_recon, 0); }
     store64(out_err, DR_ERR_BOUNDS);
@@ -1537,14 +1575,37 @@ fn vp9_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
     var wide = dr_frame_width(src);
     var high = dr_frame_height(src);
     if ((load64(e + VP9E_W) != 0) && ((wide != load64(e + VP9E_W)) || (high != load64(e + VP9E_H)))) { return 0; }
+    if (later != 0) {
+        if ((n < 1) || (vp9_enc_takes(later) == 0)) { return 0; }
+        if ((dr_frame_width(later) != wide) || (dr_frame_height(later) != high)) { return 0; }
+    }
     dr_arena_reset(load64(e + VP9E_ARENA));
     var scope = dr_alloc_scope(load64(e + VP9E_ARENA));
     var rc = DR_OK;
     var out = 0;
     if (load64(e + VP9E_W) == 0) { rc = vp9_enc_first(e, wide, high); }
     if (rc == DR_OK) {
-        dr_frame_spread(src, load64(e + VP9E_SRC));
-        rc = vp9_enc_frame(e, &out, out_len);
+        var first = 0;                        # the later one's frame, and its bytes
+        var size = 0;
+        store64(e + VP9E_HIDDEN, 0);
+        if ((later != 0) && (load64(e + VP9E_REFS) == 3) && (vp9_enc_key_due(e) == 0)) {
+            dr_frame_spread(later, load64(e + VP9E_SRC));
+            var q = load64(e + VP9E_Q);
+            if (load64(e + VP9E_AHEADQ) >= 0) { vp9_encoder_set_q(e, load64(e + VP9E_AHEADQ)); }
+            rc = vp9_enc_frame(e, 0, &first, &size);
+            vp9_encoder_set_q(e, q);
+            store64(e + VP9E_HIDDEN, 1);
+            store64(e + VP9E_AHEAD, 1);
+            store64(e + VP9E_LEFT, n);
+        }
+        if (rc == DR_OK) {
+            dr_frame_spread(src, load64(e + VP9E_SRC));
+            rc = vp9_enc_frame(e, 1, &out, out_len);
+        }
+        if ((rc == DR_OK) && (first != 0)) {
+            out = vp9_write_superframe(first, size, out, load64(out_len), out_len);
+            if (out == 0) { rc = DR_ERR_OOM; }
+        }
     }
     dr_alloc_scope(scope);
     store64(e + VP9E_ERR, rc);

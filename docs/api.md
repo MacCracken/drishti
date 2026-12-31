@@ -710,8 +710,8 @@ is stricter than libvpx and ffmpeg: nothing but zeros may stand behind the entro
 
 ## Encoding VP9 (`src/vp9_enc.cyr`)
 
-Since 0.11.6: a picture in, a frame out, which libvpx, ffmpeg and drishti decode to the encoder's own reconstruction, sample for sample
-(`make conformance-vp9`). **Key frames alone so far**, each picture by itself, in profile 0 (8 bits, 4:2:0): those that are predicted from others come with 0.11.7, rate control with 0.11.8.
+Since 0.11.6 key frames, since 0.11.7 pictures predicted from others: a picture in, a frame out, which libvpx, ffmpeg and drishti decode to the
+encoder's own reconstruction, sample for sample (`make conformance-vp9`). Profile 0 (8 bits, 4:2:0), at a fixed quantizer: rate control comes with 0.11.8.
 
 ```cyrius
 var err = 0;
@@ -732,27 +732,38 @@ while (k < count) {
 
 | bit | decision |
 |---|---|
-| `VP9ENC_DECIDE_PART` 1, `_SUB` 2 | how each square of 64 samples is divided, down to 8x8; and these into 8x4, 4x8 or 4x4, each part with a mode of its own |
+| `VP9ENC_DECIDE_PART` 1, `_SUB` 2 | how each square of 64 samples is divided, down to 8x8; and these into 8x4, 4x8 or 4x4, each part with a mode or a vector of its own |
 | `VP9ENC_DECIDE_TX` 4 | the size of each block's transforms, 32x32 to 4x4 |
 | `VP9ENC_DECIDE_Y` 8, `_UV` 16 | the mode of luma, and of chroma, of ten |
 | `VP9ENC_DECIDE_LOOP` 32 | the loop filter's level, by trying levels from three sixteenths of the index on, towards less error of all three planes |
-| `VP9ENC_DECIDE_FULL` 64 | not in `_ALL`: weigh every mode with every transform size, not only those that seem worth it. Twice the time for some 0.6% of the bits |
+| `VP9ENC_DECIDE_P` 64 | blocks predicted from earlier pictures: from which one or two of three, by which vectors, to an eighth of a sample below index 200, through which of three filters, with a residue or without. Without this bit every frame is a key frame |
+| `VP9ENC_DECIDE_FULL` 256 | not in `_ALL`: weigh every mode with every transform size, and look in every picture, not only where it seems worth it. Of a key frame it takes twice the time for some 0.6% of the bits |
 
-0 decides nothing: blocks as large as they can be, the plainest stream there is. **`VP9ENC_DECIDE_ALL` (63) decides everything.**
+0 decides nothing: blocks as large as they can be, the plainest stream there is. **`VP9ENC_DECIDE_ALL` (127) decides everything.** Any other bit is refused.
 
 `vp9_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture: 8 bits, 4:2:0, 1 to 65536 samples a side and at most 2^28 in all, every one the size of
 the first. It returns the frame's bytes, the payload of an IVF frame or of a WebM or Matroska block (drishti writes IVF:
 `dr_ivf_writer_init`, with the FourCC `VP90`), and at `*recon` (pass 0 when it is not wanted) the picture a decoder shows for it: read it, do
 not write to it.
 
+`vp9_encoder_encode_ahead(enc, src, later, n, &len, &recon, &err)` is the same with a second picture, the one that will be shown `n` pictures behind `src`. It
+is coded first and hidden, so that `src` and every picture until then can be predicted from what comes as from what has been; the two frames are one chunk, a
+superframe. When its turn comes, hand it in as `src` like every other: it then takes 1 to 9% of the bytes it took before. Whether this pays depends on what is filmed: with one of every
+eight pictures coded so, a scan over a page took 12% fewer bits and a hand-held camera 9% more. It is left out where `src` becomes a key frame and where fewer than
+three pictures may be referred to; `vp9_encoder_last_ahead` says whether it was coded.
+
 | function | |
 |---|---|
 | `vp9_encoder_set_q(enc, q)` | the index from the next picture on |
+| `vp9_encoder_set_ahead_q(enc, q)` | the index of the pictures coded ahead of their turn; -1, the default: that of the others |
+| `vp9_encoder_set_refs(enc, n)` | how many pictures a block may be predicted from: 1, the last; 2, the golden one too, a new one every four frames; 3, the default, altref too, which is the golden one before or a picture coded ahead of its turn. With three a block may take the mean of two, altref and one of the others. Each is searched, so fewer are faster |
+| `vp9_encoder_set_key_interval(enc, n)`, `vp9_encoder_force_key(enc)`, `vp9_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
 | `vp9_encoder_set_tiles(enc, cols, rows)` | 2^cols tiles across (0 to 6), which a decoder may read side by side, and 2^rows down (0 to 2). There are as many across as the width has room for, four superblocks each at least (256 samples, but for what the picture's edge cuts off the last), and needs, 4096 samples each at most |
 | `vp9_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7. At index 0 there is no filter |
-| `vp9_encoder_blocks(enc, k)`, `vp9_encoder_count(enc)`, `vp9_encoder_err(enc)` | the last frame's blocks: k 0 to 12 those of a size (4x4, 4x8, 8x4, 8x8 ... 64x64), 13 to 16 those with transforms of 4, 8, 16, 32, 17 those without a coefficient; the frames coded; the sticky error |
+| `vp9_encoder_blocks(enc, k)`, `vp9_encoder_count(enc)`, `vp9_encoder_err(enc)` | the last frame's blocks: k 0 to 12 those of a size (4x4, 4x8, 8x4, 8x8 ... 64x64), 13 to 16 those with transforms of 4, 8, 16, 32, 17 those without a coefficient, 18 to 20 those predicted from the last picture, from the golden one, from altref alone, 21 those from two (each counted under the first of them, too); the pictures shown; the sticky error |
 
-**What it does not do** yet: pictures predicted from others, a target bitrate, segments, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
+**What it does not do** yet: a target bitrate, key frames where the scene changes (such a picture is an inter frame of intra blocks until
+`vp9_encoder_force_key`), segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
 space is written as unknown. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take: another depth, format or size than it should have, a sample above 255. A first picture of more than 2^28 samples is
 `DR_ERR_OVERSIZE` and stops it, as every failure while a picture is coded does.

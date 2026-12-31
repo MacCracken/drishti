@@ -40,7 +40,10 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
         return 60 + (120 * ((((x * (a - 4)) + (y * (b - 2)) + 4096) >> 3) & 1)) + (mix(x, y, s + (7 * k)) & 7);
     }
     if (kind == 8) { return 40 + (60 * (((x >> (5 - half)) + seed) & 3)) + (mix(x, y, s + (7 * k)) & 3); }
-    if (kind == 9) { return least(40 + (x * a) + (y * b), 200) + ((k > 0) && (mix(x, y, s + (7 * k)) == 9)); }
+    if (kind == 9) {
+        var one = (k > 0) && (mix(x, y, s + (7 * k)) == 9) && (mix(y, x, s + k) < 80);
+        return least(40 + (x * a) + (y * b), 200) + one;
+    }
     var u = (4 * x) + (k * (((seed % 23) - 11) >>> half)) + 4096;
     var t = (4 * y) + (k * (((seed % 17) - 8) >>> half)) + 4096;
     var i = u >> 5;
@@ -83,6 +86,7 @@ fn seen(x, f): i64 {
     return x;
 }
 
+var Hidden = 0;   # frames of a clip that are not shown
 # 1 where the encoder's state behind a frame is that of who has read it: all of the header, the saved contexts, the
 # counts, and of the frames that later ones may refer to their sizes and formats
 fn state(e): i64 {
@@ -95,27 +99,30 @@ fn state(e): i64 {
         same = same && memeq(a + at + VP9SL_W, b + at + VP9SL_W, VP9SL_SIZE - VP9SL_W) && (load64(a + at) != 0);
         i = i + 1;
     }
-    return same && (load64(load64(e + VP9E_DEC) + VP9D_TURN) == ((vp9_encoder_count(e) & 1)));
+    return same && (load64(load64(e + VP9E_DEC) + VP9D_TURN) == ((vp9_encoder_count(e) + Hidden) & 1));
 }
 var States = 0;
 var Frames = 0;
 
-fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows, made, refs, keyint, force, bytes, sum,
-  pics, kinds): i64 {
+fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows, made, refs, keyint, force, ahead,
+  aheadq, bytes, sum, pics, kinds): i64 {
     var err = 0;
     if (made < 0) { made = q; }
     var e = vp9_encoder_new(made, decide, &err);
     if (made != q) { vp9_encoder_set_q(e, q); }
     var set = vp9_encoder_set_loop_filter(e, level, sharp) + vp9_encoder_set_tiles(e, tiles, rows);
     set = set + vp9_encoder_set_refs(e, refs) + vp9_encoder_set_key_interval(e, keyint);
+    set = set + vp9_encoder_set_ahead_q(e, aheadq);
     assert_eq(set, DR_OK, "a clip's settings");
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    var later = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    Hidden = 0;
     var x = 7;
     var y = 7;
     var n = 0;
     var k = 0;
-    var many[168];   # bytes: 21 i64
-    dr_fill(&many, 0, 168);
+    var many[176];   # bytes: 22 i64
+    dr_fill(&many, 0, 176);
     vp9_decoder_reset(Dec);
     while (k < frames) {
         picture(src, seed, kind, k);
@@ -123,14 +130,21 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows
         if ((k > 0) && (k == force)) { vp9_encoder_force_key(e); }
         var len = 0;
         var rec = 0;
-        var out = vp9_encoder_encode(e, src, &len, &rec, &err);
+        var next = 0;                         # (programs/vp9-enc.cyr's rule)
+        var far = 0;
+        if ((ahead > 0) && (k > 0)) {
+            if (((k - 1) % ahead) == 0) { far = least(ahead - 1, frames - 1 - k); }
+            if (far > 0) { picture(later, seed, kind, k + far); next = later; }
+        }
+        var out = vp9_encoder_encode_ahead(e, src, next, far, &len, &rec, &err);
         if (out == 0) { assert_eq(err, DR_OK, "a clip is coded"); return 0; }
+        Hidden = Hidden + vp9_encoder_last_ahead(e);
         var i = 0;
         while (i < len) { x = fold(x, load8(out + i)); i = i + 1; }
         n = n + len;
         y = seen(y, rec);
         i = 0;
-        while (i < 21) {
+        while (i < 22) {
             store64(&many + (i * 8), load64(&many + (i * 8)) + vp9_encoder_blocks(e, i));
             i = i + 1;
         }
@@ -146,7 +160,7 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows
     assert_eq(vp9_encoder_count(e), frames, "...and that it says so");
     x = 7;
     k = 0;
-    while (k < 21) { x = fold(x, load64(&many + (k * 8))); k = k + 1; }
+    while (k < 22) { x = fold(x, load64(&many + (k * 8))); k = k + 1; }
     assert_eq(x, kinds, "...and of what sizes its blocks are");
     Clips = Clips + 1;
     Frames = Frames + frames;
@@ -492,7 +506,12 @@ fn refusals() {
     no = no + (vp9_encoder_count(0) == 0) + (vp9_encoder_blocks(0, 0) == 0);
     no = no + (vp9_encoder_set_refs(0, 1) == DR_ERR_BOUNDS) + (vp9_encoder_set_key_interval(0, 1) == DR_ERR_BOUNDS);
     no = no + (vp9_encoder_force_key(0) == DR_ERR_BOUNDS) + (vp9_encoder_last_key(0) == 0);
-    assert_eq(no, 10, "no encoder");
+    no = no + (vp9_encoder_set_ahead_q(0, 1) == DR_ERR_BOUNDS) + (vp9_encoder_last_ahead(0) == 0);
+    assert_eq(no, 12, "no encoder");
+    no = (vp9_encoder_set_ahead_q(e, 0 - 2) == DR_ERR_BOUNDS) + (vp9_encoder_set_ahead_q(e, 256) == DR_ERR_BOUNDS);
+    assert_eq(no, 2, "an index under -1 or over 255");
+    yes = vp9_encoder_set_ahead_q(e, 255) + vp9_encoder_set_ahead_q(e, 0) + vp9_encoder_set_ahead_q(e, 0 - 1);
+    assert_eq(yes, DR_OK, "...and between them");
     no = (vp9_encoder_set_refs(e, 0) == DR_ERR_BOUNDS) + (vp9_encoder_set_refs(e, 4) == DR_ERR_BOUNDS);
     no = no + (vp9_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS);
     assert_eq(no, 3, "no reference, four of them, a key frame every -1 frames");
@@ -534,6 +553,25 @@ fn refusals() {
     assert_eq(vp9_encoder_encode(e, other, &len, &rec, &err), 0, "...of another width");
     assert_eq(err, DR_ERR_BOUNDS, "...is refused");
     assert_eq(vp9_encoder_count(e), 1, "one was coded");
+    # a later picture that it does not take
+    no = 0;
+    i = 0;
+    while (i < 5) {
+        var n = 3;
+        f = good;
+        if (i == 0) { n = 0; }
+        if (i == 1) { f = other; }
+        if (i == 2) { f = past; }
+        if (i == 3) { f = dr_frame_new(20, 22, 3, 1, 1, 8, 0, &err); dr_frame_fill(f, 0, 1); }
+        if (i == 4) { f = dr_frame_new(20, 20, 3, 0, 0, 8, 0, &err); }
+        len = 5;
+        rec = 5;
+        no = no + (vp9_encoder_encode_ahead(e, good, f, n, &len, &rec, &err) == 0) + (err == DR_ERR_BOUNDS);
+        no = no + (len == 0) + (rec == 0);
+        i = i + 1;
+    }
+    assert_eq(no, 20, "a later picture none pictures later, wider, past 255, higher, or of another format");
+    assert_eq(vp9_encoder_count(e) + vp9_encoder_err(e), 1, "...and nothing has changed");
     no = 0;
     i = 0;
     var area = 0;
@@ -547,7 +585,7 @@ fn refusals() {
     i = 13;
     while (i < 17) { no = no - vp9_encoder_blocks(e, i); i = i + 1; }
     assert_eq(no, 0, "each with its transforms' size");
-    assert_eq(vp9_encoder_blocks(e, 0 - 1) + vp9_encoder_blocks(e, 21), 0, "...and nothing else");
+    assert_eq(vp9_encoder_blocks(e, 0 - 1) + vp9_encoder_blocks(e, 22), 0, "...and nothing else");
     return 0;
 }
 fn e_new(q): i64 {
@@ -682,6 +720,69 @@ fn defaults() {
     assert_eq(load64(load64(e + VP9E_STATE) + VP9S_LEVEL), 15, "three sixteenths of the index is the filter's level");
     var one_block = vp9_encoder_blocks(e, 11) + vp9_encoder_blocks(e, 13 + 3);
     assert_eq(one_block, 2, "and one block of 64x32, its transforms of 32");
+    return 0;
+}
+
+# When a picture is coded ahead of its turn, and when not; and the index that says how long the two frames are, for
+# sizes that take one byte to four
+fn ahead() {
+    test_group("a picture ahead of its turn");
+    var err = 0;
+    var src = dr_frame_new(24, 24, 3, 1, 1, 8, 0, &err);
+    var later = dr_frame_new(24, 24, 3, 1, 1, 8, 0, &err);
+    var e = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);
+    var len = 0;
+    var got = 0;
+    var frames = 0;
+    var where[128];   # bytes: vp9_superframe's
+    var k = 0;
+    while (k < 9) {
+        picture(src, 60, 4, k);
+        picture(later, 60, 4, k + 2);
+        if (k == 3) { vp9_encoder_force_key(e); }                    # (and the first one is a key frame)
+        if (k == 5) { vp9_encoder_set_refs(e, 2); }
+        if (k == 6) { vp9_encoder_set_refs(e, 3); }
+        var next = later;
+        if (k == 7) { next = 0; }
+        var out = vp9_encoder_encode_ahead(e, src, next, 2, &len, 0, &err);
+        got = (got * 10) + vp9_encoder_last_ahead(e);
+        frames = (frames * 10) + vp9_superframe(out, len, &where, &err);
+        k = k + 1;
+    }
+    assert_eq(got, 11010101, "with inter frames that have three references");
+    assert_eq(frames, 122121212, "...and they are two in their chunk");
+    # the quantizer of one ahead is its own, and the next frame's is what it was
+    vp9_encoder_set_ahead_q(e, 33);
+    vp9_encoder_encode_ahead(e, src, later, 2, &len, 0, &err);
+    k = load64(e + VP9E_Q) + load64(load64(e + VP9E_STATE) + VP9S_Q);
+    assert_eq(k, 160, "its own quantizer changes no other's");
+    # sizes of one byte to four
+    var al = arena_allocator(1 << 26);
+    alloc_push(al);
+    var a = alloc(1 << 24);
+    dr_fill(a, 7, 1 << 24);
+    var right = 0;
+    k = 0;
+    while (k < 8) {
+        var x = 1;
+        var y = 255;
+        if (k == 1) { x = 256; }
+        if (k == 2) { y = 256; }
+        if (k == 3) { x = 65535; }
+        if (k == 4) { y = 65536; }
+        if (k == 5) { x = 65536; y = 3; }
+        if (k == 6) { x = (1 << 24) - 1; }
+        if (k == 7) { x = 5; y = 1 << 24; }
+        store8(a, k + 1);
+        var chunk = vp9_write_superframe(a, x, a, y, &len);
+        var bytes = 1 + (k > 0) + (k > 3) + (k > 6);
+        right = right + (len == (x + y + 2 + (2 * bytes))) + (vp9_superframe(chunk, len, &where, &err) == 2);
+        right = right + (load64(&where) == 0) + (load64(&where + 8) == x) + (load64(&where + 16) == x);
+        right = right + (load64(&where + 24) == y) + memeq(chunk, a, x) + memeq(chunk + x, a, y);
+        k = k + 1;
+    }
+    alloc_pop();
+    assert_eq(right, 64, "both frames, and where they are");
     return 0;
 }
 
@@ -823,17 +924,19 @@ fn memory() {
     return 0;
 }
 var Small = 0;   # a picture for the sweep
-# how: 0 a tile; 1 one that grows; 2 four rows of them
+# how: 0 a tile; 1 one that grows; 2 four rows of them; 3 the second frame with a picture ahead of its turn
 fn oom_op(how): i64 {
     var err = 0;
-    var e = vp9_encoder_new(60 * (how != 1), VP9ENC_DECIDE_LOOP, &err);
+    var e = vp9_encoder_new(60 * (how != 1), VP9ENC_DECIDE_LOOP | VP9ENC_DECIDE_P, &err);
     if (e == 0) { return err; }
-    vp9_encoder_set_tiles(e, 0, how);
+    if (how < 3) { vp9_encoder_set_tiles(e, 0, how); }
     var len = 0;
     var rec = 0;
     var k = 0;
     while (k < 2) {
-        if (vp9_encoder_encode(e, Small, &len, &rec, &err) == 0) {
+        var later = 0;
+        if (how == 3) { later = Small; }
+        if (vp9_encoder_encode_ahead(e, Small, later, 1, &len, &rec, &err) == 0) {
             if ((len != 0) || (rec != 0) || (vp9_encoder_err(e) != err)) { return 0 - 1; }
             return err;
         }
@@ -850,6 +953,7 @@ fn oom() {
     assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure is DR_ERR_OOM, and stays");
     assert_gt(n, 30, "...over every allocation of two frames");
     assert_eq(dr_alloc_sweep(&oom_op, 2, &n), 0, "...and of four tiles");
+    assert_eq(dr_alloc_sweep(&oom_op, 3, &n), 0, "...and with a picture ahead of its turn");
     var loud = dr_frame_new(48, 48, 3, 1, 1, 8, 0, &err);
     picture(loud, 5, 1, 0);
     Small = loud;
@@ -884,6 +988,7 @@ fn main() {
     refusals();
     sides();
     defaults();
+    ahead();
     outside();
     beyond();
     memory();
