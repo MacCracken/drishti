@@ -24,11 +24,18 @@ rate control for both encoders, and the bar for quality, are 0.11.8's.
   libvpx and ffmpeg agreed with the encoder on every one of them. Only the source shows it. A transform reaching over the frame's edge took its residue there from what the last trial
   had left: legal, and another stream by chance. Now what was predicted is repeated there, as the source is.
 - **How choices are held**: the second encoder in Python (`scripts/refs/vp9_enc_ref.py`) searches, predicts and decides every inter block again. It agreed at its first
-  complete run, block for block. 103 clips are pinned that way, and the gate judges the small ones of its 488.
+  complete run, block for block. 126 clips are pinned that way, and the gate judges the small ones of its 488.
 - **How good it is so far** (`build/vpx-tools/bd9.py` with `INTER=1`, luma, twelve pictures of each of five clips at four fixed quantizers): 4.6% fewer bits than
   `vpxenc --good --cpu-used=0` in one pass that looks at nothing ahead (`--lag-in-frames=0`; 0.7 to 10.4% by clip), for 3.3 to 5.2 times its instructions without SIMD (`mobile`, index
   160 and 40). With two passes and its hidden pictures vpxenc does better than so; that comparison, and the bar, are 0.11.8's.
-- **What planted faults and a fresh review found.** XX
+- **What planted faults and a fresh review found.** Of 2,558 small faults 267 lived; most change nothing that can be seen, and code that did nothing is
+  gone. Two of the others would have written broken streams from states that no clip reached: a block whose first vector needed no residue and whose second did, and
+  contexts left behind by a residue that lost. Clips were sought fault by fault (`seek9.py`, which draws inter clips now), and which probabilities an inter frame sends is
+  tested by drawn counts, for small clips send one in a hundred frames. The review coded some 11,000 pictures of its own, 6,000 of them by an encoder that decides at random, up to 17,000
+  samples a side, and found **no wrong stream, no loss at index 0, no byte touched that was not its own**. What it did find: the gate judged one block from a golden
+  picture and five from two pictures, of 12,000; nothing held index 0 to the source; no inter frame in the gate was wider than 1,100 samples; the second vector weighed in full
+  was often the first again; and seven sentences were untrue. All of it is repaired. Of its 70 faults of meaning 19 lived; of 83 planted in the
+  final code one does, which changes where a search begins in the first block behind a hidden frame.
 - **Gates at the cut:** XX
 
 **0.11.6** — cut 2026-12-31. **drishti emits VP9 key frames that others decode**, and what they make of them is the encoder's own

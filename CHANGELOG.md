@@ -17,7 +17,8 @@ the pictures that the encoder says they will. A target bitrate comes with 0.11.8
   frames are one chunk, a superframe. `vp9_encoder_set_ahead_q` gives such pictures a quantizer of their own.
 - Under it: the motion search (`src/vp9_me.cyr`) and the decisions of an inter frame (`src/vp9_enc_p.cyr`).
 - The second encoder in Python (`scripts/refs/vp9_enc_ref.py`) decides inter frames too: the search, vectors, references, filters, hidden frames. The section `enc`
-  of `make conformance-vp9` draws clips with all of it, and the suite pins 103 clips that it has judged.
+  of `make conformance-vp9` draws clips with all of it, some made so that textures move and scenes come back, all of which are judged choice by choice; at index 0
+  it holds every picture to the source. The suite pins 126 clips that it has judged.
 
 ### Changed
 
