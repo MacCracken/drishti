@@ -1862,7 +1862,7 @@ def begins(f):
     return key or not show and bool(b.f(1))
 
 
-def outcomes(data, tables, pictures=None):
+def outcomes(data, tables, pictures=None, most=MOST):
     """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: its lines; or ('passed', None) for
     one that needs a frame before it where none was read (an intra-only one too, by a context that no frame saved), or ('refused', why),
     and then the ones up to the next that needs none are passed"""
@@ -1874,7 +1874,7 @@ def outcomes(data, tables, pictures=None):
             s, on, n = Stream(tables, pictures), False, n + 1
             continue
         for f in frames:
-            s.most = MOST
+            s.most = most
             if not on and not begins(f):
                 yield 'passed', None
             else:

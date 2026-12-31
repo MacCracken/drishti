@@ -1297,6 +1297,173 @@ def gate_vp8(at):
 
 
 @case
+def gate_vpx_streams(at):
+    """what conformance-vp8.py and -vp9.py make of invalid files, of several streams in one and of clips that libvpx's encoder makes (0.11.4): each
+    can go red, and what is no witness of anything is not a pass"""
+    for name in ('conformance-vp8.py', 'conformance-vp9.py'):
+        nine = name.endswith('vp9.py')
+        g = load(name)
+        g8, ref = g.gate8 if nine else g, g.ref
+        wd = os.path.join(at, 'nine' if nine else 'eight')
+        g.WORK, g.vpx.TRACED, ref.SPEC, g8.ENCODER = wd, os.path.join(wd, 'traced'), os.path.join(wd, 'text'), os.path.join(wd, 'vpxenc')
+        os.makedirs(g.vpx.TRACED)
+        os.makedirs(os.path.join(wd, 'build'))
+        there = {'ffmpeg'}
+        g.shutil = types.SimpleNamespace(which=lambda tool: tool if tool in there else None, rmtree=shutil.rmtree)
+        for f in (os.path.join(g.vpx.TRACED, 'vpxdec'), ref.SPEC, g8.ENCODER):
+            open(f, 'w').close()
+        file = os.path.join(wd, 'file')
+        make = g.ivf if nine else lambda chunks: ref.ivf(chunks, 64, 64)
+
+        def told(sec, v, says=None):
+            got = g.case(v, sec)[2:]
+            expect(got[0] == ('REGRESSED' if says else 'MATCHED') and (says or '') in got[1], '%s %s, %s: %s' % (name, sec, says, got))
+        with open(file, 'wb') as f:
+            f.write(make([b'\0abc', b'\0def']))
+
+        # invalid ones: something of them is refused
+        v, end = types.SimpleNamespace(name='v', file=lambda: (file, None)), {'why': None, 'refused': 1, 'large': False}
+
+        def hurt(wd_, stream, *a):
+            a[-1]['refused'] += end['refused']
+            return end['why']
+        sound_hurt, g.hurt = g.hurt, hurt
+        if nine:
+            def outcomes(*a):
+                if end['large']:
+                    raise ref.TooLarge
+                return []
+            ref.outcomes = outcomes
+        ref.Tables = lambda: None
+        told('invalid', v)
+        end['refused'] = 0
+        told('invalid', v, 'nothing of it is refused')
+        end.update(refused=1, why='its frames are')
+        told('invalid', v, 'its frames are')
+        v.file = lambda: (None, 'skip: no network')
+        expect(g.case(v, 'invalid')[2:] == ('SKIPPED', 'no network'), 'one that is not there')
+        v.file = lambda: (file, None)
+        g8.manifest = g.manifest = lambda: []
+        if nine:   # too large for the port: libvpx is the judge
+            end['large'] = True
+            read, lines, libvpx = ['F 0 1 1 0 8 8', 'p 1 2 3'], {'x': None}, {'lines': None, 'code': 1}
+            g.driven = lambda wd_, stream, poison=False: ((lines['x'], 'SUMMARY used=0 frames 2 passed 0 error 0 unlike 0', []), None)
+            g.traced = lambda wd_, path: (libvpx['lines'], libvpx['code'])
+            for x, theirs, code, says in ((read + ['E 1 1'], read, 1, None), (read + ['E 1 1'], read + ['E 1'], 1, None), (read + ['E 1 1'], read, 0, 'ends with exit 0'),
+                                          (['F 0 1 1 0 8 8', 'p 1 2 4', 'E 1 1'], read, 1, 'libvpx reads 1 frames'), (['E 0 1', 'E 1 77'], read, 1, 'libvpx reads 1 frames'),
+                                          (read + ['F 1 0 1 0 8 8', 'p 1 2 3'], read, 1, 'libvpx reads 1 frames'), (read, read, 1, 'libvpx reads 1 frames')):
+                lines['x'], libvpx['lines'], libvpx['code'] = x, theirs, code
+                told('invalid', v, says)
+            end['large'] = False
+        g.hurt = sound_hurt
+
+        # several in one file: a cut one, then a whole one, all of whose pictures come with the MD5s of each
+        key = b'\x10' if not nine else b'\x82'
+        parts = [[[key + b'a', key + b'b', key + b'c'], ['a', 'b', 'c'], 2], [[key + b'd', key + b'e'], ['d', 'e'], 2]]
+        v = types.SimpleNamespace(name='j', parts=lambda vectors, kinds: (parts, None))
+        if nine:
+            says = [x for n in range(4) for x in ('F %d 1 1 0 8 8' % n, 'p %d 0 0' % n)]
+            good, error = [(n, x) for n, x in enumerate('abde')], ' passed 0 error %d '
+        else:
+            says, good, error = ['F %d 1 1 0 8 8' % n for n in range(4)], list('abde'), ' passed=0 error=%d'
+
+        def joined(sums=None, theirs=None, code=0, stops=0, says_=None):
+            text = says if theirs is None else theirs
+            if nine:
+                g.driven = lambda wd_, stream, poison=False: ((says, 'x' + error % stops, good if sums is None else sums), None)
+                g.traced = lambda wd_, path: (text, code)
+            else:
+                g.driven = lambda prog, wd_, stream, poison=False: ((says, good if sums is None else sums, 'x' + error % stops), None)
+                g.traced = lambda wd_, path: None if code else text
+            told('joined', v, says_)
+        joined()
+        joined(good[:3], says_='the first wrong one' if nine else '3 pictures of 4')
+        joined(good[:2] + [good[3], good[2]], says_='the first wrong one')
+        joined(theirs=says[:-1] + ['p 9'], says_='line')
+        joined(code=1, says_='libvpx does not decode it')
+        joined(stops=1, says_='error')
+        v.parts = lambda vectors, kinds: (None, 'skip: no network')
+        expect(g.case(v, 'joined')[2:] == ('SKIPPED', 'no network'), 'streams that are not there')
+        # what is joined: files of more than one kind, the last of them whole, the same every time
+        stock = [types.SimpleNamespace(name='%d' % n, pictures=n, files=lambda n=n: ((file, ['%d' % n]), None)) for n in range(1, 40)]
+        turn = iter(range(10 ** 6))
+        for k in range(20):
+            got, why = g8.Joined(k).parts(stock, lambda data: ([b'1', b'2', b'3'], next(turn) // 4))
+            expect(why is None and 3 <= len(got) <= 5 and got[-1][2] == 3 and all(1 <= n <= 3 and int(sums[0]) <= g8.SHORT for _, sums, n in got), 'what is joined: %s' % (got,))
+        first = [g8.Joined(k).parts(stock, lambda data: ([b'1'] * 9, id(data)))[0] for k in (3, 3, 4)]
+        expect(first[0] == first[1] != first[2], 'the same every time')
+
+        # clips: made, read by every judge alike, and with what they are there for
+        clip = g8.Clip('c', 'test', '16x16', '--good', 'sharp=1 !key=0')
+        made = {'why': None}
+        g8.encoded = lambda v_, wd_, codec: (None, made['why']) if made['why'] else (make([b'\x10a', b'', b'\x10b']), None)
+        had = {'x': {'sharp=1'}}
+        if nine:
+            other, port, ff = {'theirs': says}, {'x': [('read', says[k:k + 2]) for k in range(0, 8, 2)]}, {'x': list('abde')}
+            g.driven = lambda wd_, stream, poison=False: ((says, 'x' + error % other.get('stops', 0), good), None)
+            g.traced = lambda wd_, path: (other['theirs'], other.get('code', 0))
+            ref.outcomes, g.by_ffmpeg, g.elements = lambda *a: list(port['x']), lambda path: ff['x'], lambda stream, lines: had['x']
+            told('vpxenc', clip)
+            for where, x, says_ in ((other, {'theirs': says[:-1] + ['p 9 9 9']}, 'libvpx, line 8'), (other, {'code': 1}, 'libvpx, it does not decode'), (other, {'stops': 1}, 'error 1'),
+                                    (port, {'x': port['x'][:3] + [('read', ['F 3 1 1 0 8 8', 'p 7 7 7'])]}, 'drishti and the port, line 8'),
+                                    (port, {'x': port['x'][:3] + [('refused', 'why')]}, 'the port does not read frame 3'), (ff, {'x': []}, 'ffmpeg has 0 pictures'),
+                                    (ff, {'x': list('abdf')}, 'the first other one [3]'), (ff, {'x': list('abd')}, 'ffmpeg has 3 pictures')):
+                was = dict(where)
+                where.update(x)
+                told('vpxenc', clip, says_)
+                where.clear()
+                where.update(was)
+        else:
+            asked, port = [], {'x': ((['F 0 1 1 0 8 8', 'F 1 0 0 0 8 8'], [], 'x' + error % 0), None)}
+            g.ported = lambda wd_, frames, tables, asked_: (asked.append(frames), port['x'])[1]
+            g.header_elements = lambda path: had['x']
+            told('vpxenc', clip)
+            expect(asked == [[b'\x10a', b'\x10b']], 'a frame of no bytes is none')
+            clip.has += ' hidden=1'
+            told('vpxenc', clip)
+            port['x'] = (None, 'ffmpeg has 1 pictures')
+            told('vpxenc', clip, 'ffmpeg has 1 pictures')
+            port['x'] = ((['F 0 1 1 0 8 8'], [], 'x' + error % 1), None)
+            told('vpxenc', clip, 'error=1')
+            port['x'] = ((['F 0 1 1 0 8 8'], [], 'x' + error % 0), None)
+            told('vpxenc', clip, 'the stream has no hidden=1')
+            clip.has = 'sharp=1 !key=0'
+        for x, says_ in (({'key=1'}, 'the stream has no sharp=1'), ({'sharp=1', 'key=0'}, 'the stream has key=0')):
+            had['x'] = x
+            told('vpxenc', clip, says_)
+        made['why'] = 'cannot judge: no clip'
+        told('vpxenc', clip, 'no clip')
+        expect(len({c.name for c in g.clips()}) == g.CASES['vpxenc'] and all(c.source in g8.SOURCES for c in g.clips()), 'the clips by name')
+        there.clear()
+        expect(g.case(clip, 'vpxenc')[2:] == ('SKIPPED', 'no ffmpeg'), 'without ffmpeg')
+        os.remove(g8.ENCODER)
+        expect(g.case(clip, 'vpxenc')[2] == 'SKIPPED', 'without the encoder')
+    # the encoder that makes nothing, and what makes it a clip
+    g = load('conformance-vp8.py')
+    clip, ran = g.Clip('c', 'zoom', '34x18', '--good --cpu-used=1', '', 5, 'yuv444p'), []
+
+    def run(how, **k):
+        ran.append(how)
+        fails = len(ran) in fail
+        if how[0] != 'ffmpeg' and not fails:
+            with open(how[how.index('-o') + 1], 'wb') as f:
+                f.write(b'stream')
+        return types.SimpleNamespace(returncode=int(fails), stderr='')
+    g.subprocess, g.ENCODER = types.SimpleNamespace(run=run, DEVNULL=0), 'vpxenc'
+    for fail, want in (((), (b'stream', None)), ((1,), (None, 'cannot judge: ffmpeg makes no clip')), ((2,), (None, 'cannot judge: vpxenc makes no stream: '))):
+        ran.clear()
+        for f in os.listdir(at):
+            if f == 'clip.ivf':
+                os.remove(os.path.join(at, f))
+        expect(g.encoded(clip, at, 'vp9') == want, 'encoded: %s' % (want,))
+        expect('34x18' in ran[0][ran[0].index('-i') + 1] and ran[0][ran[0].index('-pix_fmt') + 1] == 'yuv444p' and '5' in ran[0], 'the clip as it is asked for')
+    ran.clear()
+    fail = ()
+    g.encoded(clip, at, 'vp9')
+    expect({'--codec=vp9', '--good', '--cpu-used=1', '--width=34', '--height=18', '--threads=1'} <= set(ran[1]), 'the encoder as it is asked: %s' % ran[1])
+
+
+@case
 def gate_vp8_command(at):
     """conformance-vp8.py from the command line: it judges nothing by a driver that did not build or a libvpx of another script, and a part of
     it is not all of it"""
@@ -1307,6 +1474,7 @@ def gate_vp8_command(at):
     with open(t.path('build/vpx-vectors/v.md5'), 'rb') as f:
         t.write('tests/vp8/vectors.tsv', '# name\nv\t%s\t%s\t1\n' % (hashlib.sha256(data).hexdigest(), hashlib.sha256(f.read()).hexdigest()))
     os.makedirs(t.path('tests/vp8/seeds'))
+    t.write('tests/vp8/invalid.tsv', '# name\n')
 
     def compiler(write=True, code=0):
         body = 'for a; do out=$a; done\n'
@@ -1355,7 +1523,7 @@ def gate_vp8_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in ('tables', 'decode', 'bools', 'random', 'variety', 'damaged', 'large'):
+    for sec in list(g.CASES) + ['variety']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
@@ -1586,7 +1754,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in ('tables', 'bools', 'random', 'variety', 'damaged', 'large'):
+    for sec in list(g.CASES) + ['variety']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

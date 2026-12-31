@@ -21,6 +21,11 @@ SECTIONS:
            frames are to be refused, and drishti refuses those and no other; what it decodes, put together again, is judged as in `random`.
   large    the same of 12 streams whose pictures are up to 16,383 samples wide or high, two a case; in some of them vectors add up until
            16 bits do not hold them, and the section is red without.
+  invalid  the streams libvpx is tested to refuse without harm (tests/vp8/invalid.tsv), judged as `damaged`'s are.
+  joined   12 files of three to five of the 62 one behind the other, all but the last cut off somewhere, of more than one size: one
+           decoder goes through each file, every picture has the MD5 published for it, and every line is libvpx's.
+  vpxenc   clips of ffmpeg's sources encoded here by libvpx's own encoder at each of its speeds and with each of its tools: the port reads
+           and makes them, and all is judged as in `random`. A clip whose stream has not what it is there for is none.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -30,7 +35,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
@@ -68,13 +73,16 @@ VDIR = os.path.join(ROOT, 'build', 'vpx-vectors')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp8-conformance')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 HURT = 60        # damaged streams a case
 THINGS = 637     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 PORT = 1         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
+SHORT = 30       # pictures: a stream of more is not joined to others
+JOINED = 12
 TIMEOUT = 300    # seconds a program may take over one stream
+ENCODER = os.path.join(vpx.PLAIN, 'vpxenc')
 
 
 class Vector:
@@ -106,9 +114,111 @@ class Whole:
         self.name = name
 
 
+class Invalid:
+    def __init__(self, line):
+        self.name, self.sha = line.rstrip('\n').split('\t')
+
+    def file(self):
+        return lib.fetch(VDIR, self.name, self.sha, URL + self.name)
+
+
+class Joined:
+    """three to five of the manifest's streams, by the number k; what a stream is like is for `kinds` to say"""
+    def __init__(self, k):
+        self.name, self.k = 'joined-%d' % k, k
+
+    def parts(self, vectors, kinds):
+        """([ stream, its MD5s, how many of its chunks ], None), or (None, why not): not all of one kind"""
+        r = random.Random('joined %d' % self.k)
+        vectors = [v for v in vectors if v.pictures <= SHORT]
+        while True:
+            out, kind = [], set()
+            for v in r.sample(vectors, r.randint(3, 5)):
+                files, why = v.files()
+                if files is None:
+                    return None, why
+                with open(files[0], 'rb') as f:
+                    data = f.read()
+                chunks, k = kinds(data)
+                kind.add(k)
+                out.append([chunks, files[1], r.randint(1, len(chunks))])
+            if len(kind) > 1:
+                out[-1][2] = len(out[-1][0])
+                return out, None
+
+
+# Clips of ffmpeg's sources, which are the same every time
+SOURCES = {'test': 'testsrc2=s={0}:r=25', 'zoom': 'mandelbrot=s={0}:r=25', 'life': 'life=s={0}:mold=10:r=25:ratio=0.3:seed=7:death_color=#C83232:life_color=#00ff00',
+           'fade': 'testsrc2=s={0}:r=25,fade=out:2:10', 'cuts': 'testsrc2=s={0}:r=25,hue=h=90*floor(n/5),rotate=2*floor(n/5)', 'flat': 'gradients=s={0}:r=25:seed=3:speed=0.02:c0=red:c1=blue'}
+
+
+class Clip:
+    def __init__(self, name, source, size, options, has='', frames=12, pix='yuv420p'):
+        self.name, self.source, self.size, self.options, self.has, self.frames, self.pix = name, source, size, options, has, frames, pix
+
+
+def encoded(v, wd, codec):
+    """(the stream that libvpx's encoder makes of the clip v, None), or (None, why not)"""
+    at, (w, h) = os.path.join(wd, 'i.yuv'), v.size.split('x')
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', SOURCES[v.source].format(v.size), '-frames:v', str(v.frames), '-pix_fmt', v.pix, '-f', 'rawvideo', at],
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    if r.returncode:
+        return None, 'cannot judge: ffmpeg makes no clip'
+    out = os.path.join(wd, 'clip.ivf')
+    r = subprocess.run([ENCODER, '--codec=' + codec, '--ivf', '-q', '-y', '--threads=1', '--width=' + w, '--height=' + h, *v.options.split(), '-o', out, at], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    if r.returncode or not os.path.exists(out):
+        return None, 'cannot judge: vpxenc makes no stream: ' + ' '.join(r.stderr.split())[-160:]
+    with open(out, 'rb') as f:
+        return f.read(), None
+
+
+def lacks(v, had):
+    """what the clip v is there for and its stream has not (NAME=VALUE), or has and is not to have (behind a !); None when all is well"""
+    for x in v.has.split():
+        if (x.lstrip('!') in had) == (x[0] == '!'):
+            return 'cannot judge: the stream has %s%s' % ('' if x[0] == '!' else 'no ', x.lstrip('!'))
+    return None
+
+
+def clips():
+    """What vpxenc makes: each speed at sizes of all kinds, then its tools one by one, with elements of a frame's header as ffmpeg names them, or hidden=1
+    for a picture that is not shown. A stream of no options has none of those; where no header says whether an option was followed there is none."""
+    out, sizes = [], '16x16 34x18 64x64 90x68 176x144 208x120 130x210 322x34 1x1 175x143'.split()
+    speeds = ['--best'] + ['--good --cpu-used=%d' % n for n in range(6)] + ['--rt --cpu-used=-%d' % n for n in (1, 3, 4, 5, 6, 8, 10, 12, 16)]   # (behind --rt one above 0 goes by the clock)
+    for k, speed in enumerate(speeds):
+        for n in range(4):
+            size = sizes[(k + 3 * n) % len(sizes)]
+            out.append(Clip('%s-%s' % (speed.replace('--', '').replace(' cpu-used=', '').replace('-', ''), size), 'life' if size == '1x1' else list(SOURCES)[(k + n) % 6], size,
+                            '%s --passes=%d --end-usage=cq --cq-level=%d --target-bitrate=%d' % (speed, 1 if speed[2] == 'r' else 1 + (k + n) % 2, (8, 20, 36, 56)[(k + n) % 4], (2000, 400, 100)[(k + 2 * n) % 3])))
+    live = '--rt --cpu-used=-6 --end-usage=cbr --lag-in-frames=0 '
+    for name, options, has in (
+            ('version1', '--profile=1', 'profile=1 loop_filter_type=1'), ('version2', '--profile=2', 'profile=2'), ('version3', '--profile=3', 'profile=3 loop_filter_type=1'),
+            ('parts2', '--token-parts=1', 'log2_token_partitions=1'), ('parts4', '--token-parts=2', 'log2_token_partitions=2'), ('parts8', '--token-parts=3', 'log2_token_partitions=3'),
+            ('sharp1', '--sharpness=1', 'loop_filter_sharpness=1'), ('sharp7', '--sharpness=7', 'loop_filter_sharpness=7'),
+            ('q0', '--min-q=0 --max-q=0', 'base_qindex=0 y2dc_delta_q=4'), ('q63', '--min-q=63 --max-q=63', 'base_qindex=127'),
+            ('keys', '--kf-max-dist=3', ''), ('all-key', '--kf-max-dist=0', '!frame_type=1'), ('no-key', '--disable-kf', ''),
+            ('resilient', '--error-resilient=1', 'refresh_entropy_probs=0'), ('partitions', '--error-resilient=2 --token-parts=2', 'refresh_entropy_probs=0'),
+            ('resilient-both', '--error-resilient=3 --lag-in-frames=0', 'refresh_entropy_probs=0'), ('ssim', '--tune=ssim', ''),
+            ('cbr', live + '--target-bitrate=100', 'segmentation_enable=1 update_segment_map=1'), ('screen', live + '--screen-content-mode=1', 'segmentation_enable=1'),
+            ('screen2', live + '--screen-content-mode=2', 'segmentation_enable=1'), ('denoise', live + '--noise-sensitivity=4', 'segmentation_enable=1'),
+            ('static', live + '--static-thresh=1000', ''), ('boost', live + '--gf-cbr-boost=100', 'segmentation_enable=1')):
+        out.append(Clip(name, 'cuts' if 'key' in name else 'test', '176x144', options, has))
+    out += [Clip('starved', 'cuts', '176x144', live + '--target-bitrate=30 --drop-frame=60 --buf-sz=200 --buf-initial-sz=100 --buf-optimal-sz=150', 'base_qindex=127', 30),   # (frames of no bytes, or none at all)
+            Clip('resized', 'zoom', '208x176', '--resize-allowed=1 --resize-width=104 --resize-height=88', '')]
+    for n, (source, size, options) in enumerate((('test', '176x144', '--lag-in-frames=16 --end-usage=vbr --target-bitrate=200'), ('life', '90x68', '--lag-in-frames=25 --good --cpu-used=1'),
+                                                 ('zoom', '90x68', '--lag-in-frames=12 --good --cpu-used=1 --arnr-maxframes=7 --arnr-strength=5 --arnr-type=3'))):
+        out.append(Clip('altref%d' % n, source, size, '--passes=2 --auto-alt-ref=1 ' + options, 'hidden=1 ref_frame_sign_bias_alternate=1 refresh_alternate_frame=1 refresh_last_frame=0', 30))
+    return out
+
+
 def manifest():
     with open(os.path.join(ROOT, 'tests', 'vp8', 'vectors.tsv')) as f:
         return [Vector(x) for x in f if not x.startswith('#')]
+
+
+def invalid(codec):
+    with open(os.path.join(ROOT, 'tests', codec, 'invalid.tsv')) as f:
+        return [Invalid(x) for x in f if not x.startswith('#')]
 
 
 def driven(prog, wd, stream, poison=False):
@@ -230,6 +340,45 @@ def judged(wd, stream, alone, said, asked):
     return None
 
 
+def ported(wd, frames, tables, asked):
+    """drishti over frames that all decode, held to the port, which reads and makes them, and to the two judges: what the driver said of
+    them, or (None, what differs)"""
+    clean, s, alone = ref.ivf(frames, 64, 64), ref.Stream(tables), set()
+    wrote, made = [], pic.Pictures(tables)
+    for f, b in zip(frames, ref.read(clean, s)):
+        wrote += b + [made.make(s, not f[0] & 1)]
+        alone |= ref.said(s, not f[0] & 1)
+    said, why = driven(PROG_BOOLS, wd, clean)
+    bad = why or first_difference([x for x in said[0] if x[0] in 'bp'], wrote)
+    if bad:
+        return None, 'drishti and the port, %s' % bad
+    bad = judged(wd, clean, alone, said, asked)
+    return (None, bad) if bad else (said, None)
+
+
+def hurt(wd, stream, tables, asked, did):
+    """a file of which some frames are to be refused: None when drishti refuses those that the port does and no other, and has of the rest what
+    it has without them; or what differs"""
+    got, why = driven(PROG_BOOLS, wd, stream)
+    if got is None:
+        return why
+    want = list(ref.outcomes(stream, tables))
+    said = [{'F': 'decoded', 'E': 'passed' if x.endswith(' 71') else 'refused'}[x[0]] for x in got[0] if x[0] in 'FE']
+    if said != want:
+        return 'its frames are %s and not %s' % (said, want)
+    for x in want:
+        did[x] += 1
+    good = [f for f, x in zip(ref.ivf_frames(stream), want) if x == 'decoded']
+    if not good:
+        return None
+    said, why = ported(wd, good, tables, asked)
+    if why:
+        return why
+    if [x for x in got[0] if x[0] in 'bp'] != [x for x in said[0] if x[0] in 'bp']:
+        return 'other frames than without those it refuses'
+    return None
+
+
 def damaged_case(v, wd):
     tables, asked, did = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, dict.fromkeys(('decoded', 'passed', 'refused'), 0)
     others = []
@@ -241,36 +390,82 @@ def damaged_case(v, wd):
         whole = f.read()
     for k in range(HURT):
         stream = ref.damaged(whole, others, random.Random('%s %d' % (v.name, k)))
-        got, why = driven(PROG_BOOLS, wd, stream)
-        if got is None:
-            return 'mutant %d: %s' % (k, why)
-        want = list(ref.outcomes(stream, tables))
-        said = [{'F': 'decoded', 'E': 'passed' if x.endswith(' 71') else 'refused'}[x[0]] for x in got[0] if x[0] in 'FE']
-        if said != want:
-            return 'mutant %d: its frames are %s and not %s' % (k, said, want)
-        for x in want:
-            did[x] += 1
-        good = [f for f, x in zip(ref.ivf_frames(stream), want) if x == 'decoded']
-        if not good:
-            continue
-        clean, s, alone = ref.ivf(good, 64, 64), ref.Stream(tables), set()
-        wrote, made = [], pic.Pictures(tables)
-        for f, b in zip(good, ref.read(clean, s)):
-            wrote += b + [made.make(s, not f[0] & 1)]
-            alone |= ref.said(s, not f[0] & 1)
-        said, why = driven(PROG_BOOLS, wd, clean)
-        bad = why or first_difference([x for x in said[0] if x[0] in 'bp'], wrote)
-        if bad:
-            return 'mutant %d: drishti and the port, %s' % (k, bad)
-        if [x for x in got[0] if x[0] in 'bp'] != [x for x in said[0] if x[0] in 'bp']:
-            return 'mutant %d: other frames than without those it refuses' % k
-        bad = judged(wd, clean, alone, said, asked)
+        bad = hurt(wd, stream, tables, asked, did)
         if bad:
             return 'mutant %d: %s' % (k, bad)
     if not all(did.values()) or not all(asked.values()):
         return 'not every kind of frame was there: %s, %s' % (did, asked)
     return True, '%d frames decoded, %d refused, %d passed over; of %d streams libvpx judged %d and ffmpeg %d' % (
         did['decoded'], did['refused'], did['passed'], HURT, asked['libvpx'], asked['ffmpeg'])
+
+
+def invalid_case(v, wd):
+    path, why = v.file()
+    if path is None:
+        return why
+    with open(path, 'rb') as f:
+        stream = f.read()
+    did = dict.fromkeys(('decoded', 'passed', 'refused'), 0)
+    bad = hurt(wd, stream, ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, did)
+    if bad:
+        return bad
+    if not did['refused']:
+        return 'nothing of it is refused'
+    return True, '%d frames refused, %d decoded, %d passed over' % (did['refused'], did['decoded'], did['passed'])
+
+
+def kinds(data):
+    """the frames of a file, and how large the first is"""
+    frames = list(ref.ivf_frames(data))
+    return frames, bytes(frames[0][6:10])
+
+
+def joined_case(v, wd):
+    parts, why = v.parts(manifest(), kinds)
+    if parts is None:
+        return why
+    frames, want = [], []
+    for chunks, sums, n in parts:
+        frames += chunks[:n]
+        want += sums[:sum(f[0] >> 4 & 1 for f in chunks[:n])]
+    stream = ref.ivf(frames, 64, 64)
+    got, why = driven(PROG_BOOLS, wd, stream)
+    if got is None:
+        return why
+    if not got[2].endswith(' passed=0 error=0'):
+        return got[2]
+    if got[1] != want:
+        return '%d pictures of %d, the first wrong one %s' % (len(got[1]), len(want), [i for i, (a, b) in enumerate(zip(got[1], want)) if a != b][:1])
+    theirs = traced(wd, os.path.join(wd, 'build', 'vp8-input.ivf'))
+    bad = 'libvpx does not decode it' if theirs is None else first_difference(got[0], theirs)
+    if bad:
+        return bad
+    return True, '%d streams, %d frames, %d pictures' % (len(parts), len(frames), len(want))
+
+
+def header_elements(path):
+    """what ffmpeg reads in the frames' headers: NAME=VALUE for each"""
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-v', 'verbose', '-i', path, '-c', 'copy', '-bsf:v', 'trace_headers', '-f', 'null', '-'], capture_output=True, text=True, errors='replace',
+                       stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    return {'%s=%s' % x for x in re.findall(r'^\[trace_headers @ [^\]]+\] +\d+ +(\S+) +[01]+ = (-?\d+)$', r.stderr, re.M)}
+
+
+def vpxenc_case(v, wd):
+    stream, why = encoded(v, wd, 'vp8')
+    if stream is None:
+        return why
+    frames, asked = [f for f in ref.ivf_frames(stream) if f], {'libvpx': 0, 'ffmpeg': 0}
+    said, why = ported(wd, frames, ref.Tables(), asked)
+    if why:
+        return why
+    if not said[2].endswith(' passed=0 error=0'):
+        return said[2]
+    says = [x.split() for x in said[0] if x[0] == 'F']
+    had = header_elements(os.path.join(wd, 'clip.ivf')) | {'hidden=1' for x in says if x[3] == '0'} | {'sizes=%d' % len({tuple(x[5:7]) for x in says})}
+    why = lacks(v, had)
+    if why:
+        return why
+    return True, '%d frames of %d pictures, %d bytes%s' % (len(frames), v.frames, len(stream), ''.join(', but %s' % k for k, n in asked.items() if not n))
 
 
 def random_case(v, wd):
@@ -334,15 +529,17 @@ def tables_case(v, wd):
     return True, '%d lines' % len(want.splitlines())
 
 
-RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case}
-NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': ()}
+RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case,
+       'vpxenc': vpxenc_case}
+NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': (),
+        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc')}
 
 
 def case(v, sec):
     os.makedirs(WORK, exist_ok=True)
-    lacks = {'libvpx': not os.path.exists(os.path.join(vpx.TRACED, 'vpxdec')) and 'no libvpx (scripts/refs/vpx_ref.py build)',
-             'ffmpeg': not shutil.which('ffmpeg') and 'no ffmpeg', 'rfc': not os.path.exists(ref.SPEC) and 'no text of RFC 6386 (scripts/refs/vp8_ref.py)'}
-    why = [lacks[x] for x in NEED[sec] if lacks[x]]
+    absent = {'libvpx': not os.path.exists(os.path.join(vpx.TRACED, 'vpxdec')) and 'no libvpx (scripts/refs/vpx_ref.py build)',
+             'encoder': not os.path.exists(ENCODER) and "no vpxenc of libvpx's (scripts/refs/vpx_ref.py build)", 'ffmpeg': not shutil.which('ffmpeg') and 'no ffmpeg', 'rfc': not os.path.exists(ref.SPEC) and 'no text of RFC 6386 (scripts/refs/vp8_ref.py)'}
+    why = [absent[x] for x in NEED[sec] if absent[x]]
     if why:
         return sec, v.name, 'SKIPPED', why[0]
     wd = tempfile.mkdtemp(prefix=sec + '-', dir=WORK)
@@ -378,7 +575,8 @@ def main():
     draws = [Seeds('random', k, SEEDS) for k in range(CASES['random'] - 1)]
     of = {'tables': [Whole('rfc6386')], 'decode': manifest(), 'bools': manifest(),
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
-          'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])]}
+          'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
+          'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips()}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
     for v in draws + of['large']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):

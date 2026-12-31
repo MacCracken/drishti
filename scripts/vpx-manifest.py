@@ -5,7 +5,10 @@ Usage: scripts/vpx-manifest.py      (needs ref/libvpx, scripts/refs/vpx_ref.py b
 
 WHICH: those libvpx's own suite decodes, test/test_vectors.cc of the pinned commit. Each is held to the sha1 in its
 test/test-data.sha1, and so is the .md5 beside it, one MD5 for each picture that is shown. A line of the table: name, sha256 of the
-stream, sha256 of its .md5, how many pictures. The gates (scripts/conformance-vp8.py, -vp9.py) fetch by the two sums alone."""
+stream, sha256 of its .md5, how many pictures. The gates (scripts/conformance-vp8.py, -vp9.py) fetch by the two sums alone.
+
+AND invalid.tsv beside them (0.11.4): the streams of the same list named invalid-*, which its suite holds libvpx to refuse without harm: name and
+sha256."""
 import hashlib
 import importlib.util
 import os
@@ -55,6 +58,16 @@ def main():
                 stream, md5 = got(n, sums[n]), got(n + '.md5', sums[n + '.md5'])
                 f.write('\t'.join((n, hashlib.sha256(stream).hexdigest(), hashlib.sha256(md5).hexdigest(), str(len(md5.splitlines())))) + '\n')
         print('%d streams of %s' % (len(names), codec.upper()))
+    bad = {'vp8': [], 'vp9': []}
+    for n in sorted(sums):
+        if re.fullmatch(r'invalid-.*\.(ivf|webm)', n):
+            data = got(n, sums[n])
+            bad['vp8' if data[:4] == b'DKIF' and data[8:12] == b'VP80' else 'vp9'].append((n, hashlib.sha256(data).hexdigest()))
+    for codec, names in bad.items():
+        with open(os.path.join(ROOT, 'tests', codec, 'invalid.tsv'), 'w') as f:
+            f.write('# streams of %s that libvpx is tested to refuse without harm, by scripts/vpx-manifest.py: name, sha256\n' % codec.upper())
+            f.write(''.join('%s\t%s\n' % x for x in names))
+        print('%d invalid ones of %s' % (len(names), codec.upper()))
 
 
 if __name__ == '__main__':
