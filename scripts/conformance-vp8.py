@@ -32,7 +32,8 @@ SECTIONS:
   enc      drishti's own encoder (src/vp8_enc.cyr, 0.11.5) over drawn clips of ffmpeg's sources, of every size and setting, twelve a case,
            key frames and pictures predicted from one, two or three others, and over a few large ones: libvpx (every bool, and every picture with those not shown), ffmpeg and drishti's decoder have the
            encoder's reconstruction, picture for picture; the small ones are judged choice by choice too (scripts/refs/vp8_enc_ref.py: whether it
-           chose what costs least, and found each vector that its search has to find); and its memory is bounded. Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
+           chose what costs least, and found each vector that its search has to find); each frame's header has what was asked for; and the
+           encoder's memory is bounded. Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -83,7 +84,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 48}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 52}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -441,11 +442,12 @@ class Own:
     """a clip for drishti's encoder: what ffmpeg makes it of, and the driver's settings (programs/vp8-enc.cyr)"""
     def __init__(self, source, w, h, frames, **sets):
         self.source, self.w, self.h, self.frames, self.sets = source, w, h, frames, sets
+        self.again = self.all = False   # whether it is there to be coded again, a partition being too long; to be judged however long it is
 
     def judged(self):
         """whether it is small enough to be judged choice by choice: the judge looks for every vector again"""
         d = self.sets.get('decide', 63)
-        return ((self.w + 15) // 16) * ((self.h + 15) // 16) * (1 + (self.frames - 1) * (self.sets.get('refs', 3) if d & 16 else 1)) <= JUDGED
+        return self.all or ((self.w + 15) // 16) * ((self.h + 15) // 16) * (1 + (self.frames - 1) * (self.sets.get('refs', 3) if d & 16 else 1)) <= JUDGED
 
     def __str__(self):
         return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, ' '.join('%s=%d' % x for x in self.sets.items()))
@@ -463,8 +465,8 @@ def own(seed):
     decide = r.choice((63, 63, 63, 63, 31, 15, r.randint(0, 63)))
     frames = r.choice((1, 3, 5)) if seed % 3 == 0 else r.choice((1, 3, 6, 10, 19))
     return Own(r.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, frames, refs=r.choice((1, 2, 3, 3)),
-               q=r.choice((0, 1, 5, 20, 40, 60, 90, 127, r.randint(0, 127))), qstep=r.choice((0, 0, 37)), decide=decide, level=r.choice((-1, -1, -1, 0, 63, r.randint(1, 62))),
-               sharp=r.choice((0, 0, r.randint(1, 7))), parts=r.choice((1, 1, 2, 4, 8)), version=r.choice((0, 0, 0, 1, 2, 3)), keyint=r.choice((0, 0, 0, 1, 3)), force=r.choice((0, 0, 0, 2)))
+               q=r.choice((0, 1, 5, 20, 40, 60, 90, 127, r.randint(0, 127))), qstep=r.choice((0, 0, 37)), made=r.choice((-1, -1, -1, 0, 127)), decide=decide, level=r.choice((-1, -1, -1, 0, 63, r.randint(1, 62))),
+               sharp=r.choice((0, 0, r.randint(1, 7))), parts=r.choice((1, 1, 2, 4, 8)), version=r.choice((0, 0, 0, 1, 2, 3)), keyint=r.choice((0, 0, 0, 1, 3, 7)), force=r.choice((0, 0, 0, 2)))
 
 
 class Owns:
@@ -476,8 +478,13 @@ def owns():
     out = [Owns('own-%d' % k, [own(s) for s in range(k * OWN, (k + 1) * OWN)]) for k in range(40)]
     for w, h, sets in ((640, 360, dict(q=20)), (1280, 720, dict(q=50, parts=8)), (1920, 1080, dict(q=90, parts=4)), (3840, 2160, dict(q=30, parts=2)), (16383, 16, dict(q=60)), (16, 16383, dict(q=60, parts=8))):
         out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 3, **sets)]))
-    # so many macroblocks of B_PRED that the first partition is longer than its size can say, until bits weigh more
-    out.append(Owns('own-too-long', [Own('nullsrc=s=6000x5600:r=30,noise=alls=100:allf=t', 6000, 5600, 1, q=100, decide=15, parts=8)]))
+    # so many macroblocks of B_PRED that the first partition is longer than its size can say, until its bits weigh more
+    out.append(Owns('own-too-long', [Own('nullsrc=s=5008x4500:r=30,noise=alls=100:allf=t', 5008, 4500, 1, q=4, decide=15)]))
+    out[-1].clips[0].again = True
+    # long enough for golden and altref to be other pictures than the last and each other, with a key frame on the way, and judged all the same
+    for k, source in enumerate((OWN_SOURCES[0], OWN_SOURCES[2], OWN_SOURCES[5], OWN_SOURCES[7])):
+        out.append(Owns('own-long-%d' % k, [Own(source.format(32, 32), 32, 32, 20 + k, q=30 + 20 * k, refs=2 + (k & 1), force=3 * (k > 1))]))
+        out[-1].clips[0].all = True
     return out
 
 
@@ -516,12 +523,17 @@ def enc_case(v, wd):
         why = judged(wd, stream, (), said, asked)
         if why:
             return '%s: %s' % (c, why)
-        if c.judged():
-            with open(files['.yuv'], 'rb') as f:
-                try:
-                    small += choices.judge(stream, f.read(), c.sets.get('decide', 63), c.sets.get('level', -1), recon, tables, c.sets.get('refs', 3))
-                except choices.Wrong as x:
-                    return '%s: %s' % (c, x)
+        prices = choices.priced(r.stdout)
+        if c.again and not prices:
+            return '%s: it fits, and was to be too long' % c
+        try:   # (each setting has done what it says; and the choices)
+            if choices.headers(stream, c.w, c.h, c.sets, tables) != c.frames:
+                return '%s: other frames in the stream' % c
+            if c.judged():
+                with open(files['.yuv'], 'rb') as f:
+                    small += choices.judge(stream, f.read(), c.sets, recon, tables, prices=prices)
+        except choices.Wrong as x:
+            return '%s: %s' % (c, x)
         for k, n in got.items():
             tot[k] = tot.get(k, 0) + n
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `everything`)

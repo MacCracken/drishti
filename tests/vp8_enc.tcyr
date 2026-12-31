@@ -170,10 +170,13 @@ fn seen(x, f): i64 {
     return x;
 }
 
-fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, refs, bytes, sum,
-    pics, kinds): i64 {
+fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, refs, made, first,
+    bytes, sum, pics, kinds): i64 {
     var err = 0;
-    var e = vp8_encoder_new(q, decide, &err);
+    if (made < 0) { made = q; }
+    var e = vp8_encoder_new(made, decide, &err);
+    if (made != q) { vp8_encoder_set_q(e, q); }
+    store64(load64(e + VP8E_WHOLE) + VP8F_FIRST, first);
     var set = vp8_encoder_set_loop_filter(e, level, sharp) + vp8_encoder_set_partitions(e, parts);
     set = set + vp8_encoder_set_version(e, version) + vp8_encoder_set_key_interval(e, keyint);
     assert_eq(set + vp8_encoder_set_refs(e, refs), DR_OK, "a clip's settings");
@@ -294,7 +297,9 @@ fn costs() {
 # at the head of src/vp8_me.cyr
 var Searched = 0;
 fn ve_search(i, x, y, w, h, hands, version, j, row, col): i64 {
-    var kind = load8("\x04\x05\x01\x04" + (i & 3));
+    var kind = load8("\x04\x05\x01\x08" + (i & 3));
+    var dx = (mix(i, 13, 77) % 97) - 48;
+    var dy = (mix(i, 14, 77) % 49) - 24;
     var err = 0;
     var src = dr_frame_new(64, 48, 1, 0, 0, 8, 0, &err);
     var old = dr_frame_new(64, 48, 1, 0, 0, 8, 0, &err);
@@ -303,6 +308,10 @@ fn ve_search(i, x, y, w, h, hands, version, j, row, col): i64 {
     while (k < (64 * 48)) {
         dr_frame_set(src, 0, k & 63, k >> 6, sample(100 + i, 0, kind, 0, k & 63, k >> 6, 64));
         dr_frame_set(old, 0, k & 63, k >> 6, sample(100 + i, 0, kind, 1 + (mix(i, 1, 77) & 3), k & 63, k >> 6, 64));
+        if (kind == 8) {
+            dr_frame_set(src, 0, k & 63, k >> 6, broad(100 + i, 0, (k & 63) + dx + 64, (k >> 6) + dy + 64));
+            dr_frame_set(old, 0, k & 63, k >> 6, broad(100 + i, 0, (k & 63) + 64, (k >> 6) + 64));
+        }
         k = k + 1;
     }
     var p[40];     # bytes: 38 probabilities
@@ -515,6 +524,8 @@ fn long_ones() {
     var src = dr_frame_new(96, 96, 3, 1, 1, 8, 0, &err);
     picture(src, 5, 4, 0);
     var lens[48];    # bytes: 6 i64
+    var whole = 0;
+    var pic = 0;
     var i = 0;
     while (i < 6) {
         var e = vp8_encoder_new(20, VP8ENC_DECIDE_ALL, &err);
@@ -540,8 +551,11 @@ fn long_ones() {
             vp8_decoder_reset(Dec);
             var f = vp8_decoder_decode(Dec, out, len, &err);
             if ((f == 0) || (seen(7, f) != seen(7, rec))) { Bad = Bad + 1; }
+            if (i == 0) { whole = len; pic = seen(7, rec); }
             if (i == 5) {
                 assert_eq(load64(load64(Dec + VP8D_STATE) + VP8S_PARTS), 1, "one token partition: two were too long");
+                assert_eq(len, whole, "...and nothing else is another for it: as many bytes as in one from the start");
+                assert_eq(seen(7, rec), pic, "...and the same picture");
             }
         }
         i = i + 1;

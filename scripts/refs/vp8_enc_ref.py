@@ -3,17 +3,22 @@
 src/vp8_enc.cyr, worked out again over the port of RFC 6386 (vp8_ref.py reads, vp8_pic_ref.py makes the pictures) and the transforms derived in
 vp8_fwd_ref.py. No decoder can judge this: a stream with the worse of two modes decodes as well.
 
-  vp8_enc_ref.py judge STREAM.ivf SOURCE.yuv [name=number ...]    q is the stream's; decide=63 level=-1 refs=3 as the driver has them (programs/vp8-enc.cyr)
+  vp8_enc_ref.py judge STREAM.ivf SOURCE.yuv [name=number ...]    settings as the driver has them (programs/vp8-enc.cyr): all that differ from its own
   vp8_enc_ref.py suite        tests/vp8/encoded.cyr: of clips made by a rule that tests/vp8_enc.tcyr has too, what build/drishti-vp8-enc makes,
                               once each stream has passed the judge and the port's pictures are the encoder's own
 
 At every macroblock each choice that `decide` allows is made over the picture as it stands there, its levels, its samples, its bits by the
 probabilities the frame began with, and the least J = D * 256 + lambda * R / 256 has to be what the stream has, the first of those that are
 as good: its modes, its vectors, which the search as src/vp8_me.cyr tells it has to find, and every level. Then the frame: each probability that is sent pays for itself and none is left out that would, the
-one that says a macroblock is skipped, and the filter's level is where the search from the last one ends."""
+one that says a macroblock is skipped, and the filter's level is where the search ends. And each setting has done what it says: `headers`
+holds every frame's header to what was asked for, by the port's reading of it, in streams of any size.
+
+A frame that had to be coded again, its first partition having been too long, is judged by the price the encoder says it was coded at (the
+driver's lines PRICE): what a bit of that partition weighs."""
 import importlib.util
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -184,7 +189,7 @@ class Search:
 class Judge(pic.Pictures):
     def __init__(self, tables, decide, refs=3):
         super().__init__(tables)
-        self.decide, self.many, self.weighed, self.level_from = decide, refs, 0, None
+        self.decide, self.many, self.weighed, self.level_from, self.dear = decide, refs, 0, None, 1
         self.said, self.hints, self.filtered_once, self.kinds, self.clamped, self.taken = (128, 32, 224, 128), {}, {}, [0] * 7, 0, 0
         self.sent = self.both = self.bare_subs = 0   # whether new probabilities of luma's modes (1) and chroma's (2) were sent; frames with golden and altref; B_PRED without tokens
 
@@ -300,7 +305,7 @@ class Judge(pic.Pictures):
             odds = self.t.kf_bmode[90 * (sub[i - 4] if i > 3 else up[i + 12]) + 9 * (sub[i - 1] if i & 3 else left[i + 3]):] if self.key else self.t.bmode
             for b in range(10):
                 pred = pic.subblock(b, A, L, P)
-                say, dc_ac = tree(ref.BMODE, odds, b), self.f[3]
+                say, dc_ac = tree(ref.BMODE, odds, b) * self.dear, self.f[3]
                 lev, _ = self.levels(src, pred, 3, 0)
                 d0, r0 = sse(pred, src), say + self.block(3, ctx, 0, [0] * 16)
                 one = (self.j(d0, r0), d0, r0, b, [0] * 16, pred)
@@ -312,7 +317,7 @@ class Judge(pic.Pictures):
                 if one[0] < best[0]:
                     best = one
             d, r = d + best[1], r + best[2]
-            says += tree(ref.BMODE, odds, best[3])
+            says += tree(ref.BMODE, odds, best[3]) * self.dear
             sub.append(best[3])
             out.append(best[4])
             a[i & 3] = v[i >> 2] = int(any(best[4]))
@@ -333,7 +338,7 @@ class Judge(pic.Pictures):
         srcs = [self.of(k, 8 * x, 8 * y, 8) for k in (1, 2)]
         for mode in range(4 if self.decide & UV else 1):
             preds = [pic.whole(mode, 8, *self.edges(k, 8, x, y), up, left) for k in (1, 2)]
-            c = self.planes_choice(2, preds, srcs, self.a9[4:8], self.l9[4:8], 0, tree(ref.UVMODE, self.t.kf_uvmode if self.key else self.uvp, mode))
+            c = self.planes_choice(2, preds, srcs, self.a9[4:8], self.l9[4:8], 0, tree(ref.UVMODE, self.t.kf_uvmode if self.key else self.uvp, mode) * self.dear)
             c.mode = mode
             if uv is None or c.j < uv.j:
                 uv = c
@@ -341,12 +346,12 @@ class Judge(pic.Pictures):
         src = self.of(0, 16 * x, 16 * y, 16)
         for mode in range(4 if self.decide & Y else 1):
             pred = pic.whole(mode, 16, *self.edges(0, 16, x, y), up, left)
-            c = self.planes_choice(0, [pred], [src], self.a9[:4], self.l9[:4], 1, tree(*trees, mode))
+            c = self.planes_choice(0, [pred], [src], self.a9[:4], self.l9[:4], 1, tree(*trees, mode) * self.dear)
             c.mode = mode
             if best is None or c.j < best.j:
                 best = c
         if self.decide & SUB:
-            best = self.subs_choice(m, x, y, tree(*trees, ref.B_PRED), best.j) or best
+            best = self.subs_choice(m, x, y, tree(*trees, ref.B_PRED) * self.dear, best.j) or best
         return best, uv
 
     # ---- from another picture
@@ -364,7 +369,7 @@ class Judge(pic.Pictures):
         return [r[x:x + w] for r in rows[y:y + h]]
 
     def skip_bits(self, b):
-        return bit(self.said[0], b)
+        return bit(self.said[0], b) * self.dear
 
     def together(self, luma, uv, say):
         """J of both, `say` the bools of the rest but the one that says skipped"""
@@ -431,7 +436,7 @@ class Judge(pic.Pictures):
                     uv[k][4 * (i >> 1) + r][4 * (i & 1):4 * (i & 1) + 4] = bytes(row)
         a = self.planes_choice(3 if split else 0, [luma], [self.of(0, 16 * x, 16 * y, 16)], self.a9[:4], self.l9[:4], int(not split), 0)
         b = self.planes_choice(2, uv, [self.of(k, 8 * x, 8 * y, 8) for k in (1, 2)], self.a9[4:8], self.l9[4:8], 0, 0)
-        say = self.say(m, around, cnt, best)
+        say = self.say(m, around, cnt, best) * self.dear
         j = self.together(a, b, say)
         if a.has() or b.has():
             bare = self.j(a.bare + b.bare, say + self.skip_bits(1))
@@ -519,7 +524,7 @@ class Judge(pic.Pictures):
             j, best, luma, chroma = self.inter_choice(x, y)
         if best is None or luma.has() or chroma.has():
             a, b = self.intra_choice(m, x, y)
-            if best is None or self.together(a, b, bit(self.said[1], 0)) < j:
+            if best is None or self.together(a, b, bit(self.said[1], 0) * self.dear) < j:
                 best, luma, chroma = None, a, b
         had = (m.y, m.uv, m.sub if m.y == ref.B_PRED else None, 0) if not m.ref else (m.y, m.mv, m.mvs, m.ref)
         want = (luma.mode, chroma.mode, luma.sub, 0) if best is None else (best.y, best.mv, best.mvs, best.ref)
@@ -599,16 +604,12 @@ class Judge(pic.Pictures):
     def odds(self, n0, n1):
         return min(max((n0 * 256 + (n0 + n1 >> 1)) // (n0 + n1), 1), 255) if n0 + n1 else 128
 
-    def frame(self, s, key, auto):
+    def frame(self, s, key, auto, price):
         """s has read the frame"""
+        self.dear = price
         self.f = s.factors(0)
         self.lam = self.f[0][1] ** 2 * LAMBDA >> 4
-        self.lamm = math.isqrt(self.lam << 8)
-        if key:
-            self.since = 0
-        elif (s.new_gf, s.new_arf, s.copy_gf, s.copy_arf, s.new_last) != ((1, 0, 0, 2 * (self.many > 2), 1) if self.many > 1 and self.since % GOLDEN == 0 else (0, 0, 0, 0, 1)):
-            raise Wrong('golden and altref are not as they should be')
-        self.since += 1
+        self.lamm = math.isqrt(self.lam * self.dear << 8)
         self.above = [[0] * 9 for _ in range(s.cols)]
         level = s.level
         s.level = 0   # (the filter's turn comes when it is known which level is best)
@@ -619,7 +620,7 @@ class Judge(pic.Pictures):
         for i, ((n0, n1), old, new, flag) in enumerate(zip(self.counts, self.coef, s.coef, s.t.coef_update)):
             x = self.odds(n0, n1) if n0 + n1 else old
             less = n0 * (COST[old] - COST[x]) + n1 * (COST[256 - old] - COST[256 - x])
-            want = x if less > 2048 + COST[256 - flag] - COST[flag] else old
+            want = x if less > (2048 + COST[256 - flag] - COST[flag]) * self.dear else old
             if new != want:
                 raise Wrong('probability %d of tokens is %d and was %d; %d is worth it' % (i, new, old, want))
         self.hints = self.mvs_now
@@ -643,12 +644,10 @@ class Judge(pic.Pictures):
                     raise Wrong('probability %d of vectors is %d and was %d; %d is best' % (i, new, old, x))
         planes = self.planes
         if auto and self.decide & LOOP:
-            got = self.search(s, key, s.q * 3 >> 3 if self.level_from is None else self.level_from)
+            got = self.search(s, key, s.q * 3 >> 3)
             if got != level:
                 raise Wrong('the filter has the level %d, and %d is where the search ends' % (level, got))
-            self.level_from = level
-        elif auto and level != s.q * 3 >> 3:
-            raise Wrong('the level %d is not three eighths of the index' % level)
+        self.level_from = level
         self.filtered(s, key, planes, level)
         for k in (1, 2, 3):   # (of a key frame; a picture is what was made, filtered)
             if self.refs.get(k) is planes:
@@ -670,6 +669,8 @@ class Judge(pic.Pictures):
             if level not in seen:
                 seen[level] = self.filtered(s, key, planes, level) if 0 <= level < 64 else MOST
             return seen[level]
+        if self.level_from is not None and of(self.level_from) < of(at):
+            at = self.level_from
         for step in (8, 4, 2, 1):
             best = at
             for one in (at - step, at + step):
@@ -694,20 +695,56 @@ def padded(yuv, w, h, n):
     return out
 
 
-def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3, told=None):
-    """how many macroblocks were weighed, each as the stream has it; or Wrong. recon: what the encoder says the pictures are"""
-    s = ref.Stream(tables or ref.Tables())
-    g, n = Judge(s.t, decide, refs), 0
+DEFAULTS = dict(q=30, qstep=0, decide=ALL, level=-1, sharp=0, parts=1, version=0, keyint=0, force=0, refs=3, made=-1, first=0)
+
+
+def headers(stream, w, h, sets, tables=None):
+    """how many frames there are, the header of each being what the settings ask for; or Wrong"""
+    k, s, since, n = dict(DEFAULTS, **sets), ref.Stream(tables or ref.Tables()), 0, 0
+    for n, f in enumerate(ref.ivf_frames(stream), 1):
+        tag = int.from_bytes(f[:3], 'little')
+        key, at = not tag & 1, 3 if tag & 1 else 10
+        s.version = tag >> 1 & 7
+        s.header(ref.Reader(f[at:at + (tag >> 5)], 0), key)
+        due = n == 1 or not k['decide'] & P or k['force'] and n == k['force'] + 1 or k['keyint'] and since >= k['keyint']
+        since = 0 if key else since
+        golden = not key and k['refs'] > 1 and since % GOLDEN == 0
+        since += 1
+        q = (k['q'] + (n - 1) * k['qstep']) % 128
+        want = dict(key=bool(due), shown=1, version=k['version'], q=q, sharp=k['sharp'], simple=k['version'] & 1, parts=k['parts'], keep=1, new_last=1, seg=0, adjust=0,
+                    new_gf=int(key or golden), new_arf=int(key), copy_gf=0, copy_arf=2 * (golden and k['refs'] > 2), q_delta=[0] * 5, can_skip=1, bias=[0] * 4)
+        have = dict({x: getattr(s, x) for x in want if hasattr(s, x) and x != 'key'}, key=key, shown=tag >> 4 & 1)
+        if key:
+            want['size'], have['size'] = (w, h), tuple(int.from_bytes(f[i:i + 2], 'little') for i in (6, 8))   # (and not to be scaled)
+        if k['level'] >= 0 or not k['decide'] & LOOP:
+            want['level'], have['level'] = k['level'] if k['level'] >= 0 else q * 3 >> 3, s.level
+        if k['first']:
+            want['fits'], have['fits'] = True, tag >> 5 <= k['first']
+        bad = ['%s is %s and not %s' % (x, have[x], want[x]) for x in want if have[x] != want[x]]
+        if bad:
+            raise Wrong('frame %d, its header: %s' % (n - 1, '; '.join(bad)))
+        if s.saved:
+            s.coef, s.mvp, s.ymode, s.uvmode = s.saved
+    return n
+
+
+def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
+    """how many macroblocks were weighed, each as the stream has it; or Wrong. sets: the driver's settings; recon: what the encoder says the pictures
+    are; prices: of each frame that was coded again"""
+    k, s = dict(DEFAULTS, **sets), ref.Stream(tables or ref.Tables())
+    g, n = Judge(s.t, k['decide'], k['refs']), 0
     for f in ref.ivf_frames(stream):
         tag = int.from_bytes(f[:3], 'little')
         key = not tag & 1
         w, h = (int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)) if key else (s.w, s.h)
+        if not n:
+            headers(stream, w, h, sets, s.t)
         g.begins(s, key, padded(yuv, w, h, n))
         one = ref.ivf([f], w, h)
         for _ in ref.read(one, s):
             pass
         try:
-            g.frame(s, key, level < 0)
+            g.frame(s, key, k['level'] < 0, (prices or {}).get(n, 1))
             if recon is not None:
                 size = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
                 if shown(g.planes, w, h) != recon[n * size:(n + 1) * size]:
@@ -720,6 +757,11 @@ def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3, to
     if told is not None:
         told += g.kinds + [g.clamped, g.taken, g.sent, g.both, g.bare_subs]
     return g.weighed
+
+
+def priced(said):
+    """the driver's lines PRICE: of each frame that was coded again, what it was weighed by"""
+    return {int(n): int(a) for n, a in re.findall(r'^PRICE (\d+) (\d+)$', said, re.M)}
 
 
 def shown(planes, w, h):
@@ -814,30 +856,36 @@ def clip(seed, w, h, kind, frames):
                  for y in range((h + 1) // 2 if p else h) for x in range((w + 1) // 2 if p else w))
 
 
-NAMES = 'q qstep decide level sharp parts version keyint force refs'.split()
+NAMES = 'q qstep decide level sharp parts version keyint force refs made first'.split()
 CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 and less)
-    (1, 48, 48, 0, 2, 30, 0, 15, -1, 0, 1, 0, 0, 0, 1), (2, 48, 48, 1, 1, 60, 0, 15, -1, 0, 1, 0, 0, 0, 1), (3, 64, 32, 2, 2, 20, 0, 15, -1, 0, 2, 0, 0, 0, 1),
-    (4, 33, 47, 3, 2, 45, 0, 15, -1, 3, 1, 0, 0, 0, 1), (5, 48, 48, 4, 2, 10, 90, 15, -1, 0, 8, 0, 0, 0, 1), (6, 1, 1, 1, 3, 0, 60, 15, -1, 0, 4, 0, 0, 0, 1),
-    (7, 17, 80, 0, 1, 0, 0, 15, -1, 0, 1, 0, 0, 0, 1), (8, 80, 17, 4, 1, 127, 0, 15, -1, 7, 1, 0, 0, 0, 1), (9, 48, 48, 0, 1, 40, 0, 0, -1, 0, 1, 0, 0, 0, 1),
-    (10, 48, 48, 0, 1, 40, 0, 1, -1, 0, 1, 0, 0, 0, 1), (11, 48, 48, 4, 1, 40, 0, 2, -1, 0, 1, 0, 0, 0, 1), (12, 48, 48, 0, 1, 40, 0, 4, 30, 5, 1, 0, 0, 0, 1),
-    (13, 48, 48, 4, 1, 80, 0, 8, -1, 0, 1, 0, 0, 0, 1), (14, 48, 32, 0, 2, 50, 0, 15, -1, 0, 1, 1, 0, 0, 1), (15, 48, 32, 4, 2, 50, 0, 15, -1, 0, 1, 2, 0, 0, 1),
-    (16, 48, 32, 0, 2, 50, 0, 15, 63, 0, 1, 3, 0, 0, 1), (17, 32, 32, 1, 1, 0, 0, 15, 0, 0, 1, 0, 0, 0, 1), (18, 64, 64, 4, 1, 25, 0, 15, -1, 1, 4, 0, 0, 0, 1),
-    (73, 48, 48, 0, 2, 127, 0, 15, -1, 0, 1, 0, 0, 0, 1),   # (its second picture is best with the highest level of the filter there is)
+    (1, 48, 48, 0, 2, 30, 0, 15, -1, 0, 1, 0, 0, 0, 1, -1, 0), (2, 48, 48, 1, 1, 60, 0, 15, -1, 0, 1, 0, 0, 0, 1, -1, 0), (3, 64, 32, 2, 2, 20, 0, 15, -1, 0, 2, 0, 0, 0, 1, -1, 0),
+    (4, 33, 47, 3, 2, 45, 0, 15, -1, 3, 1, 0, 0, 0, 1, -1, 0), (5, 48, 48, 4, 2, 10, 90, 15, -1, 0, 8, 0, 0, 0, 1, -1, 0), (6, 1, 1, 1, 3, 0, 60, 15, -1, 0, 4, 0, 0, 0, 1, -1, 0),
+    (7, 17, 80, 0, 1, 0, 0, 15, -1, 0, 1, 0, 0, 0, 1, -1, 0), (8, 80, 17, 4, 1, 127, 0, 15, -1, 7, 1, 0, 0, 0, 1, -1, 0), (9, 48, 48, 0, 1, 40, 0, 0, -1, 0, 1, 0, 0, 0, 1, -1, 0),
+    (10, 48, 48, 0, 1, 40, 0, 1, -1, 0, 1, 0, 0, 0, 1, -1, 0), (11, 48, 48, 4, 1, 40, 0, 2, -1, 0, 1, 0, 0, 0, 1, -1, 0), (12, 48, 48, 0, 1, 40, 0, 4, 30, 5, 1, 0, 0, 0, 1, -1, 0),
+    (13, 48, 48, 4, 1, 80, 0, 8, -1, 0, 1, 0, 0, 0, 1, -1, 0), (14, 48, 32, 0, 2, 50, 0, 15, -1, 0, 1, 1, 0, 0, 1, -1, 0), (15, 48, 32, 4, 2, 50, 0, 15, -1, 0, 1, 2, 0, 0, 1, -1, 0),
+    (16, 48, 32, 0, 2, 50, 0, 15, 63, 0, 1, 3, 0, 0, 1, -1, 0), (17, 32, 32, 1, 1, 0, 0, 15, 0, 0, 1, 0, 0, 0, 1, -1, 0), (18, 64, 64, 4, 1, 25, 0, 15, -1, 1, 4, 0, 0, 0, 1, -1, 0),
+    (73, 48, 48, 0, 2, 127, 0, 15, -1, 0, 1, 0, 0, 0, 1, -1, 0),   # (its second picture is best with the highest level of the filter there is)
     # and pictures predicted from others: textures that move, some of them in pieces (5), up to two golden pictures
-    (19, 64, 64, 5, 4, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (20, 64, 48, 5, 4, 12, 0, 63, -1, 0, 2, 0, 0, 0, 3), (21, 48, 64, 4, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 3),
-    (22, 48, 48, 5, 18, 70, 0, 63, -1, 0, 1, 0, 0, 0, 3), (23, 48, 48, 5, 11, 45, 0, 63, -1, 2, 1, 0, 0, 0, 2), (24, 64, 64, 5, 3, 20, 0, 31, -1, 0, 1, 0, 0, 0, 1),
-    (25, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 1, 0, 0, 3), (26, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 2, 0, 0, 3), (27, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 3, 0, 0, 3),
-    (28, 35, 21, 5, 6, 5, 31, 63, -1, 0, 1, 0, 3, 0, 3), (29, 21, 35, 0, 5, 60, 0, 63, -1, 0, 1, 0, 0, 2, 3), (30, 48, 48, 1, 3, 100, 0, 63, -1, 0, 1, 0, 0, 0, 3),
-    (31, 48, 32, 3, 4, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3), (32, 96, 32, 6, 4, 25, 0, 63, -1, 0, 1, 0, 0, 0, 3), (33, 32, 96, 6, 4, 25, 0, 48, 20, 0, 1, 0, 0, 0, 3),
-    (34, 1, 16, 5, 4, 0, 40, 63, -1, 0, 1, 0, 0, 0, 3), (35, 48, 48, 2, 4, 90, 0, 63, -1, 0, 1, 0, 0, 0, 3), (36, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3),
-    (37, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 2), (39, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1), (40, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1),
-    (41, 64, 80, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1), (43, 64, 64, 8, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 1),
+    (19, 64, 64, 5, 4, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (20, 64, 48, 5, 4, 12, 0, 63, -1, 0, 2, 0, 0, 0, 3, -1, 0), (21, 48, 64, 4, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
+    (22, 48, 48, 5, 18, 70, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (23, 48, 48, 5, 11, 45, 0, 63, -1, 2, 1, 0, 0, 0, 2, -1, 0), (24, 64, 64, 5, 3, 20, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0),
+    (25, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 1, 0, 0, 3, -1, 0), (26, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 2, 0, 0, 3, -1, 0), (27, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 3, 0, 0, 3, -1, 0),
+    (28, 35, 21, 5, 6, 5, 31, 63, -1, 0, 1, 0, 3, 0, 3, -1, 0), (29, 21, 35, 0, 5, 60, 0, 63, -1, 0, 1, 0, 0, 2, 3, -1, 0), (30, 48, 48, 1, 3, 100, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
+    (31, 48, 32, 3, 4, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (32, 96, 32, 6, 4, 25, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (33, 32, 96, 6, 4, 25, 0, 48, 20, 0, 1, 0, 0, 0, 3, -1, 0),
+    (34, 1, 16, 5, 4, 0, 40, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (35, 48, 48, 2, 4, 90, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (36, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
+    (37, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 2, -1, 0), (39, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0), (40, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0),
+    (41, 64, 80, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0), (43, 64, 64, 8, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0),
     # two rows, or two columns: a neighbour's vector that leads further out than this macroblock's may, and is clamped (16.3); and chosen (9)
-    (44, 64, 32, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (45, 32, 64, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (47, 80, 32, 8, 6, 60, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    (44, 64, 32, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (45, 32, 64, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (47, 80, 32, 8, 6, 60, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0),
     # modes that pay for their probabilities, B_PRED without a token, no filter, one reference where golden would be new, golden beside altref
-    (53, 96, 80, 9, 4, 70, 0, 21, -1, 0, 1, 0, 0, 0, 1), (54, 64, 64, 9, 5, 90, 0, 22, -1, 0, 1, 0, 0, 0, 1), (55, 48, 48, 4, 3, 80, 0, 63, 0, 0, 1, 0, 0, 0, 1),
-    (56, 32, 32, 4, 10, 60, 0, 63, -1, 0, 1, 0, 0, 0, 1), (57, 32, 32, 10, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3),
-    (51, 80, 48, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1), (52, 48, 80, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    (53, 96, 80, 9, 4, 70, 0, 21, -1, 0, 1, 0, 0, 0, 1, -1, 0), (54, 64, 64, 9, 5, 90, 0, 22, -1, 0, 1, 0, 0, 0, 1, -1, 0), (55, 48, 48, 4, 3, 80, 0, 63, 0, 0, 1, 0, 0, 0, 1, -1, 0),
+    (56, 32, 32, 4, 10, 60, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (57, 32, 32, 10, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
+    # another index than the encoder was made with, and one that jumps: the filter's level is this one's. A first partition that is too long: its bits
+    # weigh more, up to the last weight but two. A key frame on the way: golden counts from it. A level and a sharpness that are asked for, key frames every seven
+    (58, 48, 48, 4, 4, 4, 0, 63, -1, 0, 1, 0, 0, 0, 1, 127, 0), (59, 48, 48, 5, 4, 120, 12, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0), (60, 96, 96, 4, 1, 20, 0, 15, -1, 0, 1, 0, 0, 0, 1, -1, 25),
+    (61, 80, 64, 8, 4, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 30), (62, 64, 64, 5, 2, 20, 0, 63, -1, 0, 2, 0, 0, 0, 1, -1, 16), (63, 32, 32, 7, 13, 50, 0, 63, -1, 0, 1, 0, 0, 3, 3, -1, 0),
+    (75, 96, 64, 5, 3, 20, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 60),
+    (64, 48, 32, 5, 3, 60, 0, 63, 30, 5, 1, 0, 0, 0, 3, -1, 0), (65, 32, 16, 5, 9, 50, 0, 63, -1, 0, 1, 0, 7, 0, 1, -1, 0),
+    (51, 80, 48, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0), (52, 48, 80, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1, -1, 0),
 ]
 
 
@@ -847,13 +895,17 @@ def searches(T):
     out, n = [], 0
     for i in range(80):
         r = [mix(i, k, 77) for k in range(24)]
-        kind = (4, 5, 1, 4)[i & 3]
+        kind = (4, 5, 1, 8)[i & 3]
         cols, rows = 4, 3
         g = Judge.__new__(Judge)
         g.taps, g.filtered_once, g.parts_cost = [[f[6 * k:6 * k + 6] for k in range(8)] for f in (T.sixtap, T.bilinear)], {}, {}
         g.s = type('S', (), dict(version=(0, 0, 1, 3)[r[0] & 3]))
         g.src = [[[sample(100 + i, 0, kind, 0, x, y, 64) for x in range(64)] for y in range(48)]]
         old = [[bytes(sample(100 + i, 0, kind, 1 + (r[1] & 3), x, y, 64) for x in range(64)) for y in range(48)]]
+        if kind == 8:   # slopes that lead a long way: this picture is the other one from up to 48 samples away
+            dx, dy = (r[13] % 97) - 48, (r[14] % 49) - 24
+            g.src = [[[broad(100 + i, 0, x + dx + 64, y + dy + 64) for x in range(64)] for y in range(48)]]
+            old = [[bytes(broad(100 + i, 0, x + 64, y + 64) for x in range(64)) for y in range(48)]]
         g.mvp = [v if i % 5 else mix(k, i, 5) | 1 for k, v in enumerate(T.mv)]
         g.lamm = (r[2] * r[3] >> 2) + 1
         mx, my, size = r[4] % cols, r[5] % rows, (16, 16, 8, 4)[r[6] & 3]
@@ -894,7 +946,10 @@ def pinned(c):
             stream, recon = f.read(), g.read()
     try:
         told = []
-        judge(stream, yuv, c[7], c[8], recon, refs=c[14], told=told)
+        prices = priced(r.stdout)
+        judge(stream, yuv, dict(zip(NAMES, c[5:])), recon, told=told, prices=prices)
+        if c[16] and not prices:
+            return None, '%s: it was not coded again' % (c,)
         if c[0] in (44, 45, 47) and not told[7]:
             return None, '%s: no vector was clamped in it' % (c,)
         if c[0] == 53 and told[9] != 3 or c[0] == 57 and not told[10] or c[0] == 54 and not told[11]:
@@ -930,14 +985,15 @@ def ref_s64(v):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if a == ['suite']:
+        got = suite()   # (before the file is opened: what does not pass leaves the old one)
         with open(os.path.join(ROOT, 'tests', 'vp8', 'encoded.cyr'), 'w') as f:
-            f.write(suite())
+            f.write(got)
         raise SystemExit(0)
     if len(a) < 3 or a[0] != 'judge':
         raise SystemExit(__doc__)
     with open(a[1], 'rb') as f, open(a[2], 'rb') as g:
         k = dict(x.split('=') for x in a[3:])
         try:
-            print('%d macroblocks are as they should be' % judge(f.read(), g.read(), int(k.get('decide', ALL)), int(k.get('level', -1)), refs=int(k.get('refs', 3))))
+            print('%d macroblocks are as they should be' % judge(f.read(), g.read(), {x: int(v) for x, v in k.items()}))
         except Wrong as x:
             raise SystemExit('wrong: %s' % x)

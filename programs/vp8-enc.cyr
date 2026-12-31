@@ -5,14 +5,17 @@
 #   IN   build/vp8-enc.cfg        settings, name=number each, between blanks: w h frames; q (vp8_encoder_new; 30),
 #                                 decide (all); level sharp (vp8_encoder_set_loop_filter; -1 0), parts, version, keyint,
 #                                 refs; force: the number of a picture that vp8_encoder_force_key makes a key frame, 0
-#                                 none; qstep: picture k is coded at ( q + k * qstep ) % 128
+#                                 none; qstep: picture k is coded at ( q + k * qstep ) % 128; made: the index that the
+#                                 encoder is made with, before it is told q (q); first: the most bytes that the first
+#                                 partition may have (VP8F_FIRST; 0, what its size can say)
 #   IN   build/vp8-enc.yuv        the pictures: planes Y U V, one byte a sample
 #   OUT  build/vp8-enc.ivf        the stream
 #   OUT  build/vp8-enc-recon.yuv  the reconstructions, as the pictures
-#   stdout: a SUMMARY line, last: "SUMMARY frames=N bytes=N whole=N sub=N bare=N inter=N split=N golden=N altref=N
-#   keys=N sse_y=N sse_u=N sse_v=N largest=N taken=N" (the macroblocks of each kind, vp8_encoder_mbs; the squared
-#   error of each plane over every picture; the bytes of the largest frame, and those the encoder took from the global
-#   allocator)
+#   stdout: "PRICE k a" for each picture k that was coded again, its first partition having been too long: what a bit of
+#   that partition weighed; and a SUMMARY line, last: "SUMMARY frames=N bytes=N
+#   whole=N sub=N bare=N inter=N split=N golden=N altref=N keys=N sse_y=N sse_u=N sse_v=N largest=N taken=N" (the
+#   macroblocks of each kind, vp8_encoder_mbs; the squared error of each plane over every picture; the bytes of the
+#   largest frame, and those the encoder took from the global allocator)
 #
 # Build: cyrius build programs/vp8-enc.cyr build/drishti-vp8-enc
 
@@ -104,8 +107,12 @@ fn main(): i64 {
     var step = ep_cfg("qstep", 0);
     var before = dr_alloc_global_bytes();
     var taken = 0;
-    var e = vp8_encoder_new(q, ep_cfg("decide", VP8ENC_DECIDE_ALL), &err);
+    var made = ep_cfg("made", 0 - 1);
+    if (made < 0) { made = q; }
+    var e = vp8_encoder_new(made, ep_cfg("decide", VP8ENC_DECIDE_ALL), &err);
     if (e == 0) { return ep_stop("encoder ", err); }
+    if (made != q) { vp8_encoder_set_q(e, q); }
+    store64(load64(e + VP8E_WHOLE) + VP8F_FIRST, ep_cfg("first", 0));
     err = vp8_encoder_set_loop_filter(e, ep_cfg("level", 0 - 1), ep_cfg("sharp", 0));
     if (err == DR_OK) { err = vp8_encoder_set_partitions(e, ep_cfg("parts", 1)); }
     if (err == DR_OK) { err = vp8_encoder_set_version(e, ep_cfg("version", 0)); }
@@ -136,6 +143,11 @@ fn main(): i64 {
         taken = taken + dr_alloc_global_bytes() - before;
         if (out == 0) { ep_field("picture ", k); return ep_stop(" encode ", err); }
         if (len > largest) { largest = len; }
+        if (load64(e + VP8E_DEAR) != 1) {
+            ep_field("PRICE ", k);
+            ep_field(" ", load64(e + VP8E_DEAR));
+            ep_puts("\n");
+        }
         dr_ivf_write_frame(ivf, out, len, k);
         bytes = bytes + len;
         at = 0;

@@ -637,7 +637,7 @@ distortion, bits of:
 | bit | decision |
 |---|---|
 | `VP8ENC_DECIDE_Y` 1, `_SUB` 2, `_UV` 4 | the luma mode of an intra macroblock; B_PRED, each 4x4 block with a mode of its own; the chroma mode |
-| `VP8ENC_DECIDE_LOOP` 8 | the loop filter's level, by trying: the one that leaves the least error |
+| `VP8ENC_DECIDE_LOOP` 8 | the loop filter's level, by trying levels from three eighths of the index, or from the last frame's, towards less error |
 | `VP8ENC_DECIDE_P` 16 | inter frames between the key frames: a motion search to quarter samples in up to three pictures. Without it every frame is a key frame |
 | `VP8ENC_DECIDE_SPLIT` 32 | a macroblock in two, four or sixteen pieces, each with a vector of its own (needs 16) |
 
@@ -662,7 +662,8 @@ not write to it, for later ones are predicted from it.
 (a new scene is an inter frame of intra macroblocks until `vp8_encoder_force_key`), threads. The colour space and how a player is to scale
 the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take; a failure while a picture is coded is sticky. A frame whose first partition would be longer than its size can say (2^19 - 1
-bytes: tens of megapixels at a low index) is coded with fewer bits until it is not.
+bytes: tens of megapixels at a low index) is coded again with plainer modes until it is not, and one with a token partition too long
+(2^24 - 1 bytes) in one token partition; its coefficients stay as fine as the index says.
 
 ## Decoding VP9 (`src/vp9_dec.cyr`)
 

@@ -1368,33 +1368,47 @@ def gate_vp8_enc(at):
     g.driven = lambda prog, wd, stream: ((['F'], now['decoded'], ''), None) if stream == b'stream' else (None, 'another stream')
     g.judged = lambda wd, stream, alone, said, asked: now['judges'] if not alone else 'nobody is to be left out'
 
-    def judge(stream, yuv, decide, level, recon, tables, refs):
-        now['asked'] = decide, level, recon, refs
+    def judge(stream, yuv, sets, recon, tables, prices):
+        now['asked'] = sets, recon, prices
         if now['choice']:
             raise g.choices.Wrong(now['choice'])
         return 40
-    g.choices.judge = judge
+
+    def headers(stream, w, h, sets, tables):
+        now['held'] = stream, w, h, sets
+        if now['header']:
+            raise g.choices.Wrong(now['header'])
+        return now['frames']
+    g.choices.judge, g.choices.headers = judge, headers
     v = g.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=25, refs=2)] * 3)
 
     def told(v=v, **k):
         now.clear()
-        now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, judges=None, choice=None, asked=None,
+        now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, judges=None, choice=None, asked=None, header=None, frames=2,
                         says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 inter=40 split=40 golden=40 altref=40 keys=40 sse_y=1 sse_u=1 sse_v=1 largest=100 taken=530920\n'), **k)
         return g.case(v, 'enc')[2:]
     expect(told() == ('MATCHED', '6 frames of 3 clips, 120 macroblocks judged'), 'the sound one: %s' % (told(),))
-    expect(now['asked'] == (25, -1, b''.join(pics), 2) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 refs=2\n', 'as it was asked: %s' % now)
+    expect(now['asked'] == (dict(q=7, decide=25, refs=2), b''.join(pics), {}) and now['held'] == (b'stream', 3, 1, dict(q=7, decide=25, refs=2)) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 refs=2\n', 'as it was asked: %s' % now)
     expect(g.everything([v])[2] == 'MATCHED', 'and enough of each kind: %s' % (g.everything([v]),))
     for what, k, why in (('no clip', dict(ffmpeg=1), 'cannot judge'), ('half a clip', dict(source=7), 'cannot judge'), ('an encoder that fails', dict(code=1), 'exit 1'),
                          ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 taken=0\n'), 'exit 0'),
                          ('one that takes a byte too many', dict(says='SUMMARY frames=2 largest=100 taken=530921\n'), 'it took 530921 bytes'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
                          ('a picture less', dict(decoded=sums[:1]), 'has 1 pictures'), ('a reconstruction less', dict(recon=pics[0]), 'the encoder 1'),
-                         ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1')):
+                         ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1'),
+                         ('a setting without effect', dict(header='sharp is 0'), 'sharp is 0'), ('a frame too many', dict(frames=3), 'other frames')):
         got = told(**k)
         expect(got[0] == 'REGRESSED' and why in got[1], '%s: %s' % (what, got))
-    expect(told(v=g.Owns('own-1', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)]))[0] == 'MATCHED' and now['asked'][0] == 63 and now['asked'][3] == 3, 'all that it can decide is what it decides')
+    expect(told(v=g.Owns('own-1', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)]))[0] == 'MATCHED' and now['asked'][0] == dict(q=7), 'all that it can decide is what it decides')
+    again = g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)
+    again.again = True
+    expect(told(v=g.Owns('own-3', [again])) == ('REGRESSED', '%s: it fits, and was to be too long' % again), 'one that is there to be coded again, and is not')
+    expect(told(v=g.Owns('own-3', [again]), says='PRICE 1 16\nSUMMARY frames=2 largest=100 taken=0\n')[0] == 'MATCHED' and now['asked'][2] == {1: 16}, 'and is: at its price')
     long = dict(v=g.Owns('own-2', [g.Own('testsrc2=s=16x16', 3, 1, 60, q=7)]), source=420, recon=b''.join(pics) * 30, decoded=sums * 30, choice='it was asked',
                 says='SUMMARY frames=60 largest=100 taken=0\n')
+    long['frames'] = 60
     expect(told(**long) == ('MATCHED', '60 frames of 1 clips, 0 macroblocks judged') and now['asked'] is None, 'a long one is not judged so: %s' % (told(**long),))
+    long['v'].clips[0].all = True
+    expect(told(**long)[0] == 'REGRESSED' and now['asked'], 'but where it is to be')
     with open(os.path.join(at, 'had-own-0'), 'w') as f:
         f.write('{"whole": 900, "sub": 900, "bare": 900, "inter": 900, "split": 900, "golden": 900, "altref": 99, "keys": 900, "judged": 900}')
     expect(g.everything([v])[2:] == ('REGRESSED', 'fewer than 100 of: altref'), 'a kind that is missing: %s' % (g.everything([v]),))
@@ -1403,6 +1417,58 @@ def gate_vp8_enc(at):
     expect(len(g.owns()) == g.CASES['enc'] - 1 and len({str(c) for o in g.owns() for c in o.clips}) > 450, 'as many as there are to be, and not one of them twice')
     there.clear()
     expect(told()[0] == 'SKIPPED', 'without ffmpeg')
+
+
+@case
+def gate_vp8_headers(at):
+    """vp8_enc_ref.py's `headers`: a stream whose every frame says what was asked for passes, and one with any field otherwise does not"""
+    g = load('refs/vp8_enc_ref.py')
+    said = []
+
+    class Stream:   # (what the frames say is `said`; the port reads them otherwise)
+        saved = None
+
+        def __init__(self, tables):
+            pass
+
+        def header(self, reader, key):
+            vars(self).update(said[reader])
+    g.ref.Stream, g.ref.Reader, g.ref.Tables, g.ref.ivf_frames = Stream, lambda data, at: data[0], lambda: None, lambda stream: stream
+    sets = dict(q=120, qstep=3, sharp=5, level=9, parts=4, version=1, force=4, keyint=9, refs=3)
+
+    def right(n, **k):
+        """n frames as the settings want them: the fourth picture is forced to be a key frame, and golden is renewed eight behind that"""
+        said.clear()
+        stream = []
+        for i in range(n):
+            key = i in (0, 4, 13)
+            said.append(dict(q=(120 + 3 * i) % 128, sharp=5, level=9, simple=1, parts=4, keep=1, new_last=1, seg=0, adjust=0, new_gf=int(key or i == 12), new_arf=int(key), copy_gf=0,
+                             copy_arf=2 * (i == 12), q_delta=[0] * 5, can_skip=1, bias=[0] * 4))
+            tag = (0 if key else 1) | 1 << 1 | 1 << 4 | 40 << 5
+            stream.append(tag.to_bytes(3, 'little') + (b'\x9d\x01\x2a' + (33).to_bytes(2, 'little') + (17).to_bytes(2, 'little') if key else b'') + bytes([i]) * 40)
+        return stream
+
+    def told(stream, **k):
+        try:
+            return g.headers(stream, 33, 17, dict(sets, **k), 'tables')
+        except g.Wrong as x:
+            return str(x)
+    expect(told(right(16)) == 16, 'the sound one: %s' % told(right(16)))
+    for i in (0, 4, 12, 15):
+        for x in ('q', 'sharp', 'level', 'simple', 'parts', 'keep', 'new_last', 'seg', 'adjust', 'new_gf', 'new_arf', 'copy_gf', 'copy_arf', 'can_skip', 'q_delta', 'bias'):
+            stream = right(16)
+            was = said[i][x]
+            said[i][x] = [1] + was[1:] if isinstance(was, list) else was ^ 1
+            got = str(told(stream))
+            expect(got.startswith('frame %d, its header: %s is %s and not %s' % (i, x, said[i][x], was)), '%s of frame %d: %s' % (x, i, got))
+    for x, v in (('q', 121), ('qstep', 4), ('sharp', 0), ('level', 0), ('parts', 1), ('version', 3), ('force', 0), ('force', 5), ('keyint', 0), ('keyint', 8), ('refs', 1), ('refs', 2), ('decide', 15), ('first', 39)):
+        expect('its header' in str(told(right(16), **{x: v})), 'another %s' % x)
+    expect(told(right(16), level=-1) == 16, "a level that is the encoder's")
+    expect('level is 9 and not 45' in str(told(right(16), level=-1, decide=55)), 'and one that is three eighths of the index')
+    for what, at, bit in (('hidden', 0, 1 << 4), ('of another version', 0, 1 << 2), ('of another width', 6, 1), ('scaled', 7, 64), ('of another height', 8, 1)):
+        stream = right(16)
+        stream[4] = stream[4][:at] + bytes([stream[4][at] ^ bit]) + stream[4][at + 1:]
+        expect(str(told(stream)).startswith('frame 4, its header'), 'one that is %s: %s' % (what, told(stream)))
 
 
 @case
