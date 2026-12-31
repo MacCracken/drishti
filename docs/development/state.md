@@ -2616,7 +2616,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   is to be refused, and libvpx with it but where it is known to be laxer (`damaged`); the tables against the text (`tables`).
   Since 0.11.4 also 28 streams that libvpx is tested to refuse without harm (`tests/vp9/invalid.tsv`; `invalid`), 20 files of
   several streams of other sizes, depths and formats one behind the other (`joined`), and 133 clips that libvpx's encoder
-  makes there, in every profile and with each of its tools (`vpxenc`). Six minutes.
+  makes there, in every profile and with each of its tools (`vpxenc`). Since 0.11.6 the 306 streams of 8 bits and 643 drawn ones
+  read and written again (`rewrite`), and 488 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
+  decoder, each header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Nine minutes.
 - `make bench-vpx` (0.11.4) — VP8's and VP9's decoders over all of libvpx's streams against libvpx without SIMD, and ffmpeg; red
   when either takes more than 1.5 times libvpx's CPU time over its streams together (`scripts/vpx-bench.py`).
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
@@ -2885,11 +2887,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-### Picking up at 0.11.6 (handoff of 0.11.5)
+### Picking up at 0.11.7 (handoff of 0.11.6)
 
-**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use; VP8 encodes since 0.11.5, at a fixed
-quantizer. Nothing is half done. **The next release is 0.11.6: VP9 key frames that others decode**, to drishti's own reconstruction. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md)
-(§ 0.11.x).
+**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use; VP8 encodes since 0.11.5, VP9 key
+frames since 0.11.6, both at a fixed quantizer. Nothing is half done. **The next release is 0.11.7: VP9 inter pictures that others decode**, to
+drishti's own reconstruction. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
 
 **What the user has decided for this arc (2026-12-29), and it stands:**
 - Decode all of both formats; encode VP8, and VP9's profile 0. The count of releases is eleven, the last the P(-1) pass.
@@ -2899,16 +2901,23 @@ quantizer. Nothing is half done. **The next release is 0.11.6: VP9 key frames th
   be is set with the user at 0.11.8.
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
 
-**Bite 1 of 0.11.6 is done** (2026-12-31, branch `vpx-0.11.6`): `src/vp9_write.cyr` writes all that the decoder reads, inter frames too, 8 bits a
-sample. It is held by other people's streams: read to records and written again (`programs/vp9-rewrite.cyr`, `tests/vp9/again.cyr`), libvpx makes the same
-pictures of the 306 and of 643 drawn ones (the gate's `rewrite`).
+**What there is for VP9's inter pictures.** The writers (`src/vp9_write.cyr`) write all of them already, 8 bits a sample, held by other people's
+streams; the forward transforms and the quantizer (`src/vp9_ftx.cyr`) are the same; the key frame's encoder (`src/vp9_enc.cyr`) has the
+recursion over squares, the stack of levels, the choice of probabilities and of the filter's level. To be done: the motion search over
+13 block sizes (VP8's, `src/vp8_me.cyr`, is the model; vectors in eighths, four filters, 8.5.2), one and two references, small blocks with
+several vectors, hidden altref pictures with the index of a superframe (Annex B; there is a reader, `vp9_superframe`, and no writer yet), and in the second
+encoder (`scripts/refs/vp9_enc_ref.py`) the same. What to know:
+- `vp9_enc_header` sets only what a key frame has that is not 0: an inter frame needs the rest again (the frame's type and the last one's,
+  `VP9S_RESET`, `VP9S_REFRESH`, `VP9S_INDEX`, `VP9S_BIAS`, `VP9S_FILTER`, `VP9S_HP`, `VP9S_REF_MODE` ...), and `VP9F_OLD` a state of its own: it is the encoder's now.
+- Behind each frame the encoder's state is a decoder's, all of it but the pictures' addresses: `tests/vp9_enc.tcyr` compares them (`state`). Keep that.
+- The filter's level is looked for from this frame's index alone, sixteen up and down first: as good as trying all 64 over the five clips.
+- **Measured and left aside** (BD-rate over five clips, instructions): three modes weighed in full and not four, 0.4% more bits for 17% less work;
+  no two halves beside one another where one above the other was no gain, 0.7% for 26%; dividing in two only where dividing in four was near, 0.3% for 13%.
+- **What costs most** (a detailed picture at index 100): `vp9_quant` 14%, what tokens cost 12%, the inverse transforms 22%, the forward ones 15%. `vp9_quant` looks at
+  every place from the last on; with inverse scans it could skip pairs of zeros. The last transform of a block need not be made to know
+  its error. Coefficients are not yet chosen by what they cost (a trellis), which other encoders gain some percent with.
 
-**Bite 2 is done** (2026-12-31): `src/vp9_ftx.cyr`, the forward transforms (cosines of 4 to 32, sines of 4 to 16, the lossless one) and the quantizer,
-held to `scripts/refs/vp9_fwd_ref.py` bit for bit. The standard has 16 bits for every number inside a transform and leaves it to the encoder that they are
-enough (8.6.2); a coarse step on a picture as far from its prediction as can be passes them. `vp9_fits` says it after `vp9_itx_add`: a
-transform it refuses is no candidate, and 4x4 always fits (`--check`). `vp9_quant` looks at every place from the last on: with inverse scans it could
-skip pairs of zeros, which a profile of the whole encoder should decide. Next: key frames, with
-a search for partitions, transform sizes and modes. What an encoder needs to know that writes with it:
+What an encoder needs to know that writes with it:
 - A frame's records are the decoder's (`Vp9Tile`'s grid, `Vp9Mi`); its levels stand one behind the other as they are coded, in the order of the scan.
 - `vp9_count_frame` counts as the decoder does and says what the tiles cost; then the probabilities are chosen, the frame written, and
   `vp9_refresh_probs` called on the encoder's own state: whoever reads the stream has those contexts, and no others.
@@ -2917,17 +2926,13 @@ a search for partitions, transform sizes and modes. What an encoder needs to kno
 - A block that is to be skipped has the transform size that is not said for it; else it has to say "no coefficients" for each transform
   (`vp9_write_mode_info`). The mode of a small block's last part counts for the loop filter.
 
-**For VP9's encoder there are:** VP8's as the model, module for module, and what proved right in it:
-- **The writers first**, each the other half of a function of the decoder (`src/vp8_write.cyr`): one walk through the syntax that writes, weighs or counts,
-  by where a probability stands. Other people's streams read to records and written again are the best judge there is of them (the gate's `rewrite`), before
-  there is an encoder. VP9's counts are the decoder's own already (`VP9C_*`, 8.4), and its compressed header sends differences (6.3).
-- **The encoder over a decoder's records**, so that prediction, transforms, residue and filter are the decoder's (`src/vp8_enc.cyr`, `vp8_dec_predict`).
-- **The second encoder in Python** over the port (`scripts/refs/vp8_enc_ref.py` over `vp8_pic_ref.py`; for VP9 `vp9_pic_ref.py`): written from the stated rules, it finds
-  what no decoder can. It is slow: keep its clips small and judge them side by side.
-- The bool encoder (`vbool_enc_*`), whose bytes are held to the RFC's with carries in them; **what VP9 wants at a partition's end is still to do**: the marker bool in
-  front, and the padding (9.2.3) that keeps a frame's last byte from looking like a superframe's index.
-- `src/metric.cyr` (SAD, SATD, squared error), `dr_frame_spread` (a source in whole blocks: VP9 wants 8), and the forward 4x4 transform's way of doing four columns in
-  a word (`src/vp8_ftx.cyr`). VP9 needs forward cosine transforms of 4 to 32, sine ones of 4 to 16 and the lossless one, derived from 8.7's inverses.
+**What proved right in both encoders:**
+- **The writers first**, each the other half of a function of the decoder: one walk through the syntax that writes, weighs or counts, by where a
+  probability stands. Other people's streams read to records and written again are the best judge there is of them, before there is an encoder.
+- **The encoder over a decoder's records**, so that prediction, transforms, residue and filter are the decoder's.
+- **The second encoder in Python** over the port: written from the stated rules, it finds what no decoder can. It is slow (64x64 of a key frame in seven
+  seconds): keep its clips small and judge them side by side.
+- **A choice that needs many counts to matter** (which probabilities are sent) is tested by itself, with drawn counts, against the same function in Python.
 - The rate controller that AV1 and H.264 share (`src/rc.cyr`, ADR 0004) is for 0.11.8, VP8's too.
 The judges are libvpx and ffmpeg. `docs/sources.md` says where decoders read VP9 otherwise than the standard; an encoder keeps clear of all of it.
 
@@ -2939,9 +2944,9 @@ and VP8 cuts a segment's quantizer index before the deltas are added, as libvpx 
 step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` with `vpxenc` (made by `scripts/refs/vpx_ref.py
 build`), `build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each
 tool is**: all streams to their MD5s in seconds, every line of VP9's against libvpx, planted faults, a profile beside libvpx's, the
-cut. The reviewers' instrumented decoders are in `build/review-0110` to `-0115` (`w/HOW.txt`). For the encoder: `enc8.py` (one clip), `enc8all.py` (drawn clips
+cut. The reviewers' instrumented decoders and encoders are in `build/review-0110` to `-0116` (`w/HOW.txt`). For the encoder: `enc8.py` (one clip), `enc8all.py` (drawn clips
 against both judges), `judge8.py` (against the Python encoder), `bd8.py` (bits at equal quality, against vpxenc or another build), `variant.sh` (a build with
-other constants), `plant.sh` (one fault). A new worktree needs `ref`,
+other constants), `plant.sh` (one fault); for VP9's `enc9k.py`, `enc9all.py`, `bd9.py` (which keeps what it measured), `variant9.sh`, `seek9.py` (a clip that shows a fault). A new worktree needs `ref`,
 `build/vpx-vectors`, `build/vpx-spec` and `build/vpx-tools` linked from the main checkout.
 
 **What went wrong before, so that it need not again.**
@@ -2962,6 +2967,7 @@ other constants), `plant.sh` (one fault). A new worktree needs `ref`,
 - A constant that theory gives is a place to begin: measure it (lambda, 0.11.5). A search's own limits need cases of their own, or a fault in them shows nowhere.
 - A sweep over failing allocations reaches only the buffers that its input makes grow (0.11.5). A setting is not tested until something
   reads it out of the stream. And a suite that is red already calls every planted fault noticed: see it green first.
+- Small clips never have enough of anything for a rare choice to pay (0.11.6): seek a clip for a fault that lives (`seek9.py`), or test the choice by itself.
 - `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
 
 ### What the closed arcs left that still holds
