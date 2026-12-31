@@ -2480,7 +2480,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (117 `[lib]` modules, in `[lib]` dependency order)
+## Source (119 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2600,9 +2600,11 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 | `src/vp9_write.cyr` | `vp9_` (`Vp9Put`, `Vp9Whole`) | what the decoder reads, written (0.11.6): both headers, tiles, partitions, blocks and tokens of a frame; the same walk weighs them and counts them as the decoder does |
 | `src/vp9_ftx.cyr` | `vp9_` (`Vp9Quant`) | the forward transforms, derived from the standard's inverse ones (`scripts/refs/vp9_fwd_ref.py`), the quantizer, and whether a decoder has room for what comes of it (`vp9_fits`; 0.11.6) |
-| `src/vp9_enc.cyr` | `vp9_` (`vp9_encoder_*`) | the encoder (0.11.6): a picture in, a key frame out; how a superblock is divided, transform sizes and modes, what tokens cost, the probabilities worth sending, the filter's level |
+| `src/vp9_me.cyr` | `vp9_` (`Vp9Me`, `Vp9MvCost`) | motion estimation (0.11.7): the vector of a luma block into another picture, whole samples by plain differences, parts by transformed ones, and what a vector costs |
+| `src/vp9_enc.cyr` | `vp9_` (`vp9_encoder_*`) | the encoder (0.11.6): a picture in, a frame out; how a superblock is divided, transform sizes and modes, what tokens cost, the probabilities worth sending, the filter's level |
+| `src/vp9_enc_p.cyr` | `vp9_` (`vp9_encoder_*`'s inter frames) | the blocks of an inter frame (0.11.7): which picture and which vector, the filter, the residue or none, or an intra block; which pictures are kept to refer to |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 117 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 119 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates

@@ -1,4 +1,4 @@
-# tests/vp9_enc.tcyr — VP9: the encoder (src/vp9_enc.cyr, 0.11.6).
+# tests/vp9_enc.tcyr — VP9: the encoder (src/vp9_enc.cyr, src/vp9_enc_p.cyr, src/vp9_me.cyr; 0.11.6, 0.11.7).
 #
 # That its streams are VP9 and decode to its reconstruction is judged by libvpx and ffmpeg in `make conformance-vp9`
 # (section enc). What no decoder can judge is whether it chose well: a stream coded with the worse of two modes decodes
@@ -23,6 +23,7 @@ fn mix(x, y, s): i64 {
 fn least(a, b): i64 { if (a < b) { return a; } return b; }
 fn sample(seed, p, kind, k, x, y, w): i64 {
     var s = seed + (1000 * p);
+    if (kind == 10) { s = s + (50 * load8("\x00\x01\x00\x02\x03\x00" + (k % 6))); kind = 4; }
     var a = 1 + (seed % 7);
     var b = 1 + (seed % 5);
     var half = p > 0;
@@ -39,6 +40,7 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
         return 60 + (120 * ((((x * (a - 4)) + (y * (b - 2)) + 4096) >> 3) & 1)) + (mix(x, y, s + (7 * k)) & 7);
     }
     if (kind == 8) { return 40 + (60 * (((x >> (5 - half)) + seed) & 3)) + (mix(x, y, s + (7 * k)) & 3); }
+    if (kind == 9) { return least(40 + (x * a) + (y * b), 200) + ((k > 0) && (mix(x, y, s + (7 * k)) == 9)); }
     var u = (4 * x) + (k * (((seed % 23) - 11) >>> half)) + 4096;
     var t = (4 * y) + (k * (((seed % 17) - 8) >>> half)) + 4096;
     var i = u >> 5;
@@ -98,24 +100,27 @@ fn state(e): i64 {
 var States = 0;
 var Frames = 0;
 
-fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows, made, bytes, sum, pics, kinds): i64 {
+fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows, made, refs, keyint, force, bytes, sum,
+  pics, kinds): i64 {
     var err = 0;
     if (made < 0) { made = q; }
     var e = vp9_encoder_new(made, decide, &err);
     if (made != q) { vp9_encoder_set_q(e, q); }
     var set = vp9_encoder_set_loop_filter(e, level, sharp) + vp9_encoder_set_tiles(e, tiles, rows);
+    set = set + vp9_encoder_set_refs(e, refs) + vp9_encoder_set_key_interval(e, keyint);
     assert_eq(set, DR_OK, "a clip's settings");
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
     var x = 7;
     var y = 7;
     var n = 0;
     var k = 0;
-    var many[144];   # bytes: 18 i64
-    dr_fill(&many, 0, 144);
+    var many[168];   # bytes: 21 i64
+    dr_fill(&many, 0, 168);
     vp9_decoder_reset(Dec);
     while (k < frames) {
         picture(src, seed, kind, k);
         if (qstep != 0) { vp9_encoder_set_q(e, (q + (k * qstep)) % 256); }
+        if ((k > 0) && (k == force)) { vp9_encoder_force_key(e); }
         var len = 0;
         var rec = 0;
         var out = vp9_encoder_encode(e, src, &len, &rec, &err);
@@ -125,7 +130,7 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows
         n = n + len;
         y = seen(y, rec);
         i = 0;
-        while (i < 18) {
+        while (i < 21) {
             store64(&many + (i * 8), load64(&many + (i * 8)) + vp9_encoder_blocks(e, i));
             i = i + 1;
         }
@@ -141,7 +146,7 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, tiles, rows
     assert_eq(vp9_encoder_count(e), frames, "...and that it says so");
     x = 7;
     k = 0;
-    while (k < 18) { x = fold(x, load64(&many + (k * 8))); k = k + 1; }
+    while (k < 21) { x = fold(x, load64(&many + (k * 8))); k = k + 1; }
     assert_eq(x, kinds, "...and of what sizes its blocks are");
     Clips = Clips + 1;
     Frames = Frames + frames;
@@ -287,6 +292,90 @@ fn costs() {
     return 0;
 }
 
+# What a vector costs by the search's table is what the bools cost that say it, for differences of every class, with
+# eighths and without
+fn vectors() {
+    test_group("what a vector costs, and where one may point");
+    var s = alloc(VP9S_SIZE);
+    var t = alloc(VP9TL_BYTES);
+    var c = alloc(VP9MC_SIZE);
+    var m = alloc(VP9ME_SIZE);
+    dr_fill(s, 0, VP9S_SIZE);
+    dr_fill(t, 0, VP9TL_BYTES);
+    dr_fill(m, 0, VP9ME_SIZE);
+    store64(t + VP9TL_STATE, s);
+    store64(m + VP9ME_COST, c);
+    store64(s + VP9S_ROWS, 40);
+    store64(s + VP9S_COLS, 1000);
+    var w[32];        # bytes: VP9W_SIZE
+    dr_fill(&w, 0, 32);
+    var probs = s + VP9S_PROBS + VP9P_MV_JOINT;
+    var bad = 0;
+    var fine = 0;
+    var long = 0;
+    var n = 0;
+    while (n < 6000) {
+        var i = 0;
+        if ((n % 1000) == 0) {
+            while (i < (VP9P_MV - VP9P_MV_JOINT + (2 * VP9PV_SIZE))) {
+                store8(probs + i, 1 + (mix(i, n, 9) % 255));
+                i = i + 1;
+            }
+            vp9_me_costs(c, probs);
+        }
+        store64(s + VP9S_HP, n & 1);
+        # by one of any length, a difference of any class or none
+        var row = ((mix(n, 1, 9) - 128) * (1 + ((n % 3) * 20))) & (0 - 2);
+        var col = ((mix(n, 2, 9) - 128) * (1 + ((n % 5) * 20))) & (0 - 2);
+        if ((n & 2) != 0) { row = (mix(n, 1, 9) >> 1) - 64; col = (mix(n, 2, 9) >> 1) - 64; }
+        var best = vp9_mv_of(row, col);
+        vp9_me_window(m, t, best);
+        var some = load64(m + VP9ME_FINE);
+        bad = bad + (some != ((n & 1) * vp9_mv_small(best)));   # (eighths are for short vectors)
+        fine = fine + some;
+        i = 0;
+        while (i < 2) {
+            var size = mix(n, 3 + i, 9) % 13;
+            var d = 0;
+            if (size > 0) { d = (1 << size) + (((mix(n, 5 + i, 9) << 8) | mix(n, 7 + i, 9)) & ((1 << size) - 1)); }
+            if (some == 0) { d = d & (0 - 2); }
+            if ((mix(n, 9 + i, 9) & 1) != 0) { d = 0 - d; }
+            if (i == 0) { row = row + d; } else { col = col + d; }
+            long = long + (size > 11);
+            i = i + 1;
+        }
+        store64(&w + VP9W_COST, 0);
+        vp9_write_mv(&w, t, vp9_mv_of(row, col), best);
+        bad = bad + (load64(&w + VP9W_COST) != vp9_me_say(m, row, col));
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "by the table and by its bools");
+    assert_gt(fine, 300, "(with eighths in some)");
+    assert_gt(long, 500, "...of any length");
+    # where a new one may point: to the block's own size outside the frame, and no further than can be said
+    store64(t + VP9TL_ROW, 8);
+    store64(t + VP9TL_COL, 500);
+    store64(t + VP9TL_SIZE, 11);              # (64 wide, 32 high)
+    vp9_me_window(m, t, 0);
+    var ends = (load64(m + VP9ME_LOR) == (0 - 768)) + (load64(m + VP9ME_HIR) == 2048);
+    assert_eq(ends, 2, "a block's height past either edge");
+    ends = (load64(m + VP9ME_LOC) == (0 - 16376)) + (load64(m + VP9ME_HIC) == 16376);
+    assert_eq(ends, 2, "2047 samples across");
+    vp9_me_window(m, t, vp9_mv_of(100, 0 - 5));
+    ends = (load64(m + VP9ME_LOC) == (0 - 16376)) + (load64(m + VP9ME_HIC) == 16368);
+    assert_eq(ends, 2, "...and from the one it is coded by");
+    vp9_me_window(m, t, vp9_mv_of(100, 5));
+    ends = (load64(m + VP9ME_LOC) == (0 - 16368)) + (load64(m + VP9ME_HIC) == 16376);
+    assert_eq(ends, 2, "...on either side");
+    store64(t + VP9TL_COL, 990);
+    vp9_me_window(m, t, 0);
+    ends = (load64(m + VP9ME_HIC) == 640) + vp9_me_inside(m, 2048, 640) + vp9_me_inside(m, 0 - 768, 0 - 16376);
+    assert_eq(ends, 3, "to there");
+    var out = vp9_me_inside(m, 2056, 0) + vp9_me_inside(m, 0 - 776, 0) + vp9_me_inside(m, 0, 648);
+    assert_eq(out + vp9_me_inside(m, 0, 0 - 16384), 0, "...and no further");
+    return 0;
+}
+
 # The order of the modes: by 256 times what is guessed and the root of lambda times what they cost over 64; of two that
 # are alike the first is first
 fn ranks() {
@@ -383,8 +472,9 @@ fn refusals() {
     var err = 0;
     assert_eq(vp9_encoder_new(0 - 1, 0, &err) + vp9_encoder_new(256, 0, &err), 0, "an index outside 0 to 255");
     assert_eq(err, DR_ERR_BOUNDS, "...is out of bounds");
-    assert_eq(vp9_encoder_new(0, 0 - 1, &err) + vp9_encoder_new(0, 128, &err), 0, "a bit too many");
-    var e = vp9_encoder_new(255, 127, &err);
+    assert_eq(vp9_encoder_new(0, 0 - 1, &err) + vp9_encoder_new(0, 128, &err), 0, "a bit that none has");
+    assert_eq(vp9_encoder_new(0, 512, &err), 0, "...or one too many");
+    var e = vp9_encoder_new(255, 383, &err);
     assert_eq(err, DR_OK, "the last index is one, and every bit");
     var no = (vp9_encoder_set_q(e, 0 - 1) == DR_ERR_BOUNDS) + (vp9_encoder_set_q(e, 256) == DR_ERR_BOUNDS);
     no = no + (vp9_encoder_set_tiles(e, 0 - 1, 0) == DR_ERR_BOUNDS) + (vp9_encoder_set_tiles(e, 7, 0) == DR_ERR_BOUNDS);
@@ -400,7 +490,14 @@ fn refusals() {
     no = (vp9_encoder_set_q(0, 1) == DR_ERR_BOUNDS) + (vp9_encoder_set_tiles(0, 0, 0) == DR_ERR_BOUNDS);
     no = no + (vp9_encoder_set_loop_filter(0, 1, 1) == DR_ERR_BOUNDS) + (vp9_encoder_err(0) == DR_ERR_BOUNDS);
     no = no + (vp9_encoder_count(0) == 0) + (vp9_encoder_blocks(0, 0) == 0);
-    assert_eq(no, 6, "no encoder");
+    no = no + (vp9_encoder_set_refs(0, 1) == DR_ERR_BOUNDS) + (vp9_encoder_set_key_interval(0, 1) == DR_ERR_BOUNDS);
+    no = no + (vp9_encoder_force_key(0) == DR_ERR_BOUNDS) + (vp9_encoder_last_key(0) == 0);
+    assert_eq(no, 10, "no encoder");
+    no = (vp9_encoder_set_refs(e, 0) == DR_ERR_BOUNDS) + (vp9_encoder_set_refs(e, 4) == DR_ERR_BOUNDS);
+    no = no + (vp9_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS);
+    assert_eq(no, 3, "no reference, four of them, a key frame every -1 frames");
+    yes = vp9_encoder_set_refs(e, 1) + vp9_encoder_set_refs(e, 3) + vp9_encoder_set_key_interval(e, 1);
+    assert_eq(yes + vp9_encoder_set_key_interval(e, 0), DR_OK, "one to three, every frame or none");
     assert_eq(vp9_encoder_blocks(e, 12), 0, "and no blocks before a picture");
     # pictures it does not take: the encoder goes on
     var len = 5;
@@ -450,7 +547,7 @@ fn refusals() {
     i = 13;
     while (i < 17) { no = no - vp9_encoder_blocks(e, i); i = i + 1; }
     assert_eq(no, 0, "each with its transforms' size");
-    assert_eq(vp9_encoder_blocks(e, 0 - 1) + vp9_encoder_blocks(e, 18), 0, "...and nothing else");
+    assert_eq(vp9_encoder_blocks(e, 0 - 1) + vp9_encoder_blocks(e, 21), 0, "...and nothing else");
     return 0;
 }
 fn e_new(q): i64 {
@@ -540,11 +637,21 @@ fn defaults() {
     vp9_encoder_set_tiles(one, 0, 0);
     vp9_encoder_set_loop_filter(one, 0 - 1, 0);
     vp9_encoder_set_q(one, 80);
-    a = vp9_encoder_encode(one, src, &len, 0, &err);
-    n = len;
-    b = vp9_encoder_encode(two, src, &len, 0, &err);
-    assert_eq(n, len, "as if nothing had been asked for");
-    assert_eq(memeq(a, b, n), 1, "...to the byte");
+    # (a key frame refers to nothing before it, nor does what follows it, whatever the encoders have coded)
+    assert_eq(vp9_encoder_last_key(one) + vp9_encoder_last_key(two), 0, "the last frames are not key frames");
+    vp9_encoder_force_key(one);
+    vp9_encoder_force_key(two);
+    k = 0;
+    same = 0;
+    while (k < 6) {
+        picture(src, 36, 10, k);
+        a = vp9_encoder_encode(one, src, &len, 0, &err);
+        n = len;
+        b = vp9_encoder_encode(two, src, &len, 0, &err);
+        same = (same * 10) + ((n == len) && memeq(a, b, n)) + vp9_encoder_last_key(one);
+        k = k + 1;
+    }
+    assert_eq(same, 211111, "behind a key frame, as if nothing had been asked for, to the byte");
     var wide = dr_frame_new(1024, 8, 3, 1, 1, 8, 0, &err);
     dr_frame_fill(wide, 0, 90);
     var three = vp9_encoder_new(80, 0, &err);
@@ -769,6 +876,7 @@ fn main() {
     dr_alloc_set_guard(0);
     assert_eq(Clips, n, "as many as there are");
     assert_eq(States, Frames, "and behind each frame the encoder has what a decoder has");
+    vectors();
     ranks();
     odds();
     ve_choices();

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -P
-"""scripts/refs/vp9_enc_ref.py: whether drishti's VP9 encoder chose as it says it does (0.11.6): the rules stated in src/vp9_enc.cyr, worked out
-again over the port of the standard (vp9_ref.py reads, vp9_pic_ref.py makes the pictures) and the transforms derived in vp9_fwd_ref.py. No decoder
+"""scripts/refs/vp9_enc_ref.py: whether drishti's VP9 encoder chose as it says it does: the rules stated in src/vp9_enc.cyr, src/vp9_enc_p.cyr and
+src/vp9_me.cyr, worked out again over the port of the standard (vp9_ref.py reads, vp9_pic_ref.py makes the pictures) and the transforms derived in vp9_fwd_ref.py. No decoder
 can judge this: a stream with the worse of two modes decodes as well.
 
   vp9_enc_ref.py judge STREAM.ivf SOURCE.yuv [name=number ...]    settings as the driver has them (programs/vp9-enc.cyr): all that differ from its own
@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
@@ -34,9 +35,11 @@ def load(name):
 
 ref, pic, fwd = load('vp9_ref'), load('vp9_pic_ref'), load('vp9_fwd_ref')
 COST = [2048] + [math.floor(256 * math.log2(256 / n) + 0.5) for n in range(1, 257)]   # of a value whose odds are n in 256, 1/256 of a bit
-PART, SUB, TX, YMODE, UVMODE, LOOP, FULL = 1, 2, 4, 8, 16, 32, 64
-ALL = 63
+PART, SUB, TX, YMODE, UVMODE, LOOP, INTER, FULL = 1, 2, 4, 8, 16, 32, 64, 256
+ALL = 127
 YMODES, SUBMODES, UVMODES, ROUND, LAMBDA = 4, 5, 3, 48, 80
+VECTORS, GOLDEN, PARTS, OWN, FINE = 2, 4, 12, 10, 200
+HEX, AROUND, LONG = 16, 2, 16376   # the search's
 MOST = 1 << 62
 WHOLE, HALVES, BESIDE, FOUR = range(4)
 
@@ -69,7 +72,7 @@ class Memo(dict):
         return got
 
 
-TREES = dict(mode=ref.INTRA_MODE, partition=ref.PARTITION, token=ref.TOKEN, tx8=ref.TX8, tx16=ref.TX16, tx32=ref.TX32)
+TREES = dict(binary=ref.BINARY, inter=ref.INTER_MODE, filter=ref.INTERP_FILTER, joint=ref.MV_JOINT, cls=ref.MV_CLASS, fr=ref.MV_FR, mode=ref.INTRA_MODE, partition=ref.PARTITION, token=ref.TOKEN, tx8=ref.TX8, tx16=ref.TX16, tx32=ref.TX32)
 WAYS = Memo()
 
 
@@ -100,7 +103,8 @@ class Block:
 
     def __init__(self, row, col, size):
         self.row, self.col, self.size = row, col, size
-        self.tx = self.skip = self.uv = self.mode = 0
+        self.tx = self.skip = self.uv = self.mode = self.filter = 0
+        self.mvs = [[(0, 0)] * 4, [(0, 0)] * 4]
         self.sub = [0] * 4
         self.levels = self.how = ([], [])   # of luma and of chroma: of each transform (its levels in the order of the scan, its coefficients by place),
         # and (its size, its scan, its context)
@@ -114,22 +118,58 @@ class Tried:
         self.sse, self.rate, self.say, self.any, self.levels, self.how, self.near = 0, say, say, 0, [], [], near
 
 
+class Blind:
+    def add(self, _):
+        pass
+
+
+class Grid(dict):
+    """the blocks by the 8x8 they cover: grid[ row, column ], and grid[ row ][ column ] as the port asks"""
+    def __missing__(self, row):
+        return Row(self, row)
+
+
+class Row:
+    def __init__(self, grid, row):
+        self.grid, self.row = grid, row
+
+    def __getitem__(self, col):
+        return self.grid.get((self.row, col))
+
+
+class View(ref.Stream):
+    """the port over a picture that is being decided: contexts and vectors of a block by those beside it. s: the port that has read the
+    frame; had: what that one had before it"""
+    def __init__(self, s, had, grid):
+        for name in ('t', 'rows', 'cols', 'tile_cols', 'hp', 'use_prev', 'bias', 'index'):
+            setattr(self, name, getattr(s, name))
+        self.prev, self.slots, self.grid, self.saw = had['prev'], had['slots'], grid, Blind()
+
+
+class Before:
+    """what an inter frame is decided with: the port's state before it, how many pictures may be referred to, and the vectors found last"""
+    def __init__(self, s, refs, hints):
+        self.s, self.had, self.refs, self.hints = s, s.had, refs, hints
+
+
 class Encoder:
-    def __init__(self, t, src, w, h, q, decide, tiles, rows):
+    def __init__(self, t, src, w, h, q, decide, tiles, rows, before=None):
         self.t, self.src, self.q, self.decide = t, src, q, decide
         self.w, self.h, self.cols, self.rows = w, h, w + 7 >> 3, h + 7 >> 3
         self.lossless = q == 0
         self.dc, self.ac = t.dc_q[8][q], t.ac_q[8][q]
         self.lam = self.ac * self.ac * LAMBDA >> 4
         self.root = math.isqrt(self.lam)
-        self.p = ref.copied(t.default)
+        self.before, self.p = before, ref.copied(before.had['saved'] if before else t.default)
+        self.cells, self.sums, self.apart = {}, {}, {}
         self.tx_mode = 0 if self.lossless else 4 if decide & TX else 3
         self.rec = [[[0] * len(r) for r in p] for p in src]
         wide = self.cols + 7 & ~7
         self.above = [[0] * (2 * wide + 16), [0] * (wide + 8), [0] * (wide + 8)]
         self.above_part = [0] * (wide + 8)
-        self.grid, self.blocks, self.costs, self.refused = {}, [], {}, 0   # refused: transforms worth their bits that a decoder may have no room for
+        self.grid, self.blocks, self.costs, self.refused = Grid(), [], {}, 0   # refused: transforms worth their bits that a decoder may have no room for
         sb = self.cols + 7 >> 3
+        self.view = View(before.s, before.had, self.grid) if before else None
         least, most = 0, 1
         while 64 << least < sb:
             least += 1
@@ -142,6 +182,8 @@ class Encoder:
         for i in range(1 << self.tile_rows):
             for k in range(1 << self.tile_cols):
                 self.col0 = at(k, self.cols, self.tile_cols)
+                if before:
+                    self.view.col0, self.view.col1 = self.col0, at(k + 1, self.cols, self.tile_cols)
                 for r in range(at(i, self.rows, self.tile_rows), at(i + 1, self.rows, self.tile_rows), 8):
                     self.left, self.left_part = [[0] * 16, [0] * 8, [0] * 8], [0] * 8
                     for c in range(self.col0, at(k + 1, self.cols, self.tile_cols), 8):
@@ -177,7 +219,7 @@ class Encoder:
         """what one of them costs"""
         key = probs, band, ctx, check, a
         if key not in self.costs:
-            p = self.p['coef'][probs[0]][probs[1]][0][band][ctx]
+            p = self.p['coef'][probs[0]][probs[1]][probs[2]][band][ctx]
             if a is None:
                 v = bit(p[0], 0)
             else:
@@ -190,8 +232,8 @@ class Encoder:
             self.costs[key] = v
         return self.costs[key]
 
-    def weigh(self, tx, plane, kind, ctx, levels):
-        probs = tx, int(plane > 0)
+    def weigh(self, tx, plane, kind, ctx, levels, inter=0):
+        probs = tx, int(plane > 0), inter
         return sum(self.token(probs, *v) for v in self.tokens(tx, plane, kind, ctx, levels))
 
     def inside(self, plane, x, y, n):
@@ -211,24 +253,29 @@ class Encoder:
     def step(self, got, plane, m, x, y, x0, y0, tx, mode, right):
         """the transform at x, y (samples of the plane) of the block that begins at x0, y0"""
         n, near = 4 << tx, got.near[max(0, plane - 1)]
-        pred = self.predicted(plane, x, y, tx, mode, self.up is not None or y > y0, self.beside is not None or x > x0, right)
-        src = [r[x:x + n] for r in self.src[plane][y:y + n]]
         w, h = self.inside(plane, x, y, n)
+        inter = int(m.ref[0] > ref.INTRA)
+        if inter:   # it is there already; outside the frame's 8x8 its last samples again
+            pred = [r[x:x + w] + r[x + w - 1:x + w] * (n - w) for r in self.rec[plane][y:y + h]]
+            pred += pred[-1:] * (n - h)
+        else:
+            pred = self.predicted(plane, x, y, tx, mode, self.up is not None or y > y0, self.beside is not None or x > x0, right)
+        src = [r[x:x + n] for r in self.src[plane][y:y + n]]
 
         def error(rows):
             return sse([r[:w] for r in rows[:h]], [r[:w] for r in src[:h]])
-        kind = fwd.WHT if self.lossless else 0 if plane or tx == 3 else ref.TXFM[mode]
-        order = 'default' if plane or tx == 3 or self.lossless else ref.KIND[mode]
+        kind = fwd.WHT if self.lossless else 0 if plane or tx == 3 or inter else ref.TXFM[mode]
+        order = 'default' if plane or tx == 3 or self.lossless or inter else ref.KIND[mode]
         coefs = fwd.transform([[a - b for a, b in zip(r, t)] for r, t in zip(src, pred)], tx + 2, kind)
         lev, c = fwd.quantized(coefs, tx + 2, kind, self.dc, self.ac, ROUND, self.t.scans[tx, order])
         i, j, step = x - x0 >> 2, y - y0 >> 2, 1 << tx
         ctx = any(near[0][i:i + step]) + any(near[1][j:j + step])
-        d, rate = error(pred), self.weigh(tx, plane, order, ctx, [])
+        d, rate = error(pred), self.weigh(tx, plane, order, ctx, [], inter)
         out = pred
         if lev:
             add, _ = pic.inverse(tx + 2, c, kind & 3, self.lossless, 8)
             made = [[min(255, max(0, a + b)) for a, b in zip(r, t)] for r, t in zip(pred, add)]
-            dd, rr = error(made), self.weigh(tx, plane, order, ctx, lev)
+            dd, rr = error(made), self.weigh(tx, plane, order, ctx, lev, inter)
             worth, fits = self.lossless or self.cost(dd, rr) < self.cost(d, rate), fwd.fits(c, tx + 2, kind)
             self.refused += worth and not fits
             if worth and fits:
@@ -283,6 +330,9 @@ class Encoder:
             return [0]
         if self.decide & FULL:
             return list(range(10))
+        return self.ranked(self.guesses(m, planes, tx), costs)[:some]
+
+    def guesses(self, m, planes, tx):
         guess = [0] * 10
         for plane in planes:
             s, n = plane > 0, 4 << tx
@@ -294,12 +344,14 @@ class Encoder:
                     for x in range(x0, x0 + min(w, xs), n):
                         guess[mode] += self.guess(plane, x, y, x0, y0, tx, mode, x + n < x0 + w)
                         self.as_source(plane, x, y, n)
-        return self.ranked(guess, costs)[:some]
+        return guess
 
     def ranked(self, guess, costs):
         return sorted(range(10), key=lambda k: ((guess[k] << 8) + (self.root * costs[k] >> 6), k))
 
     def mode_costs(self, m, i):
+        if self.before:
+            return [tree('mode', self.p['y_mode'][self.t.group[m.size]], k) for k in range(10)]
         above = m.sub[i - 2] if i > 1 else self.up.sub[2 + i] if self.up else 0
         left = m.sub[i - 1] if i & 1 else self.beside.sub[i + 1] if self.beside else 0
         return [tree('mode', self.t.kf_y_mode[above][left], k) for k in range(10)]
@@ -384,7 +436,8 @@ class Encoder:
     def chroma(self, m, limit):
         w = min(max(8, v) for v in ref.SIDES[m.size]) >> 1
         tx = min(m.tx, {4: 0, 8: 1, 16: 2, 32: 3}[w])
-        costs, best, kept = [tree('mode', self.t.kf_uv_mode[m.mode], k) for k in range(10)], None, None
+        odds = self.p['uv_mode'] if self.before else self.t.kf_uv_mode
+        costs, best, kept = [tree('mode', odds[m.mode], k) for k in range(10)], None, None
         for mode in self.order(m, (1, 2), tx, costs, UVMODE, UVMODES):
             m.uv = mode
             got = Tried(costs[mode], self.near(m, True))
@@ -399,25 +452,269 @@ class Encoder:
         m.uv = best[1]
         return best[0]
 
-    def block(self, r, c, size, limit):
-        """J, D and R of the block, which is in place; or None"""
-        m = Block(r, c, size)
-        self.up = self.grid.get((r - 1, c))
-        self.beside = self.grid.get((r, c - 1)) if c > self.col0 else None
-        y, j = (self.subs if size < ref.B8 else self.luma)(m, limit)
+    def own(self, m, limit, here):
+        """the block predicted from its own picture: (luma, chroma, J, D, R), or None; here: what it costs to say that it is one"""
+        y, j = (self.subs if m.size < ref.B8 else self.luma)(m, limit)
         if y is None:
             return None
         uv = self.chroma(m, limit - j)
         if uv is None:
             return None
-        p = self.p['skip'][(self.up.skip if self.up else 0) + (self.beside.skip if self.beside else 0)]
+        p = self.p['skip'][self.skip_ctx()]
         m.skip = int(not y.any + uv.any)
         d = y.sse + uv.sse
-        rate = y.say + uv.say + bit(p, 1) if m.skip else y.rate + uv.rate + bit(p, 0)
-        m.levels, m.how = (y.levels, uv.levels), (y.how, uv.how)
+        rate = here + (y.say + uv.say + bit(p, 1) if m.skip else y.rate + uv.rate + bit(p, 0))
         j = self.cost(d, rate)
+        return (y, uv, j, d, rate) if j < limit else None
+
+    def skip_ctx(self):
+        return (self.up.skip if self.up else 0) + (self.beside.skip if self.beside else 0)
+
+    # -------------------------------- a block of an inter frame
+
+    def moved_cell(self, f, plane, x, y, py, px, kind):
+        """the 4x4 samples at x, y of a plane from the picture f by a vector in sixteenths of its samples"""
+        key = f, plane, (y << 4) + py, (x << 4) + px, kind
+        if key not in self.cells:
+            slot, s = self.view.slots[self.view.index[f - 1]], plane > 0
+            self.cells[key] = pic.interpolated(slot.picture.planes[plane], (slot.w + s >> s) - 1, (slot.h + s >> s) - 1, key[3], key[2], 16, 16, 4, 4, self.t.filters[kind], 8)
+        return self.cells[key]
+
+    def kept(self, m, plane, v):
+        w, h = (max(8, x) >> 3 for x in ref.SIDES[m.size])
+        return pic.kept(v[0], m.row, h, self.rows, int(plane > 0)), pic.kept(v[1], m.col, w, self.cols, int(plane > 0))
+
+    def places(self, m, plane):
+        """the 4x4 of the block that are inside the frame's 8x8"""
+        s = plane > 0
+        x0, y0 = m.col * 8 >> s, m.row * 8 >> s
+        w, h = (max(8, v) >> s for v in ref.SIDES[m.size])
+        xs, ys = self.inside(plane, x0, y0, 64)
+        return [(x, y) for y in range(y0, y0 + min(h, ys), 4) for x in range(x0, x0 + min(w, xs), 4)]
+
+    def look(self, m, f, v, kind):
+        """how far luma lies from what the vector v into the picture f predicts, by transformed differences"""
+        py, px = self.kept(m, 0, v)
+        total = 0
+        for x, y in self.places(m, 0):
+            key = f, x, y, py, px, kind
+            if key not in self.sums:
+                cell = self.moved_cell(f, 0, x, y, py, px, kind)
+                self.sums[key] = satd4([[a - b for a, b in zip(self.src[0][y + i][x:x + 4], cell[i])] for i in range(4)])
+            total += self.sums[key]
+        return total
+
+    def differs(self, m, f, v):
+        """...by a vector of whole samples, plain differences"""
+        slot, total = self.view.slots[self.view.index[f - 1]], 0
+        for x, y in self.places(m, 0):
+            key = f, x, y, v
+            if key not in self.apart:
+                at = [min(max(x + (v[1] >> 3) + i, 0), slot.w - 1) for i in range(4)]
+                rows = [slot.picture.planes[0][min(max(y + (v[0] >> 3) + i, 0), slot.h - 1)] for i in range(4)]
+                self.apart[key] = sum(abs(a - r[k]) for r, o in zip(rows, self.src[0][y:y + 4]) for a, k in zip(o[x:x + 4], at))
+            total += self.apart[key]
+        return total
+
+    def vector_cost(self, v, best):
+        """what NEWMV says of v (6.4.19, 6.4.20)"""
+        p, fine = self.p, self.view.hp and self.view.small(best)
+        diff = v[0] - best[0], v[1] - best[1]
+        sum_ = tree('joint', p['mv_joint'], (diff[0] != 0) * 2 + (diff[1] != 0))
+        for i, d in enumerate(diff):
+            if d:
+                sum_ += bit(p['mv_sign'][i], d < 0)
+                d = abs(d) - 1
+                cls = max(0, (d >> 3).bit_length() - 1)
+                sum_ += tree('cls', p['mv_class'][i], cls)
+                whole = (d >> 3) - (1 << cls if cls else 0)
+                if cls:
+                    sum_ += sum(bit(p['mv_bits'][i][k], whole >> k & 1) for k in range(cls)) + tree('fr', p['mv_fr'][i], d >> 1 & 3)
+                else:
+                    sum_ += bit(p['mv_class0_bit'][i], whole) + tree('fr', p['mv_class0_fr'][i][whole], d >> 1 & 3)
+                if fine:
+                    sum_ += bit(p['mv_hp' if cls else 'mv_class0_hp'][i], d & 1)
+        return sum_
+
+    def seems(self, total, rate):
+        return (total << 8) + (self.root * rate >> 6)
+
+    def search(self, m, f, hands, best, whole):
+        """the vector that is found in the picture f: (it, the least cost of a whole one so far)"""
+        def reach(at, size, n, by):
+            return max(-(at + size << 6), -LONG, by - LONG + 7 & -8), min(n - at << 6, LONG, by + LONG & -8)
+        w, h = (max(8, x) >> 3 for x in ref.SIDES[m.size])
+        (lor, hir), (loc, hic) = reach(m.row, h, self.rows, best[0]), reach(m.col, w, self.cols, best[1])
+        at = [None, MOST]
+
+        def attempt(v, far):
+            if not (lor <= v[0] <= hir and loc <= v[1] <= hic):
+                return False
+            j = self.seems(0, self.vector_cost(v, best))
+            if j < at[1]:
+                j += far(v) << 8
+            if j < at[1]:
+                at[:] = v, j
+                return True
+            return False
+
+        def plain(v):
+            return self.differs(m, f, v)
+
+        def fine(v):
+            return self.look(m, f, v, 0)
+        for v in hands:
+            attempt((min(max(v[0] + 4 & -8, lor), hir), min(max(v[1] + 4 & -8, loc), hic)), plain)
+        for _ in range(HEX):
+            row, col = at[0]
+            if not sum([attempt((row + 8 * y, col + 8 * x), plain) for x, y in ((-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2))]):
+                break
+        row, col = at[0]
+        for y in (-8, 0, 8):
+            for x in (-8, 0, 8):
+                if x or y:
+                    attempt((row + y, col + x), plain)
+        whole = min(whole, at[1])
+        if self.decide & FULL or at[1] * 8 <= whole * PARTS:
+            at[1] = MOST
+            attempt(at[0], fine)
+            for step in (4, 2, 1) if self.view.hp and self.view.small(best) else (4, 2):
+                for _ in range(AROUND):
+                    row, col = at[0]
+                    across, down = ([step * x for x in (-1, 1) if attempt((row + step * x * dy, col + step * x * dx), fine)] for dy, dx in ((0, 1), (1, 0)))
+                    for y in down[-1:] or (-step, step) if across or down else ():
+                        for x in across[-1:] or (-step, step):
+                            attempt((row + y, col + x), fine)
+                    if not across and not down:
+                        break
+        return at[0], whole
+
+    def say(self, m, best):
+        """what an inter block says of where it comes from"""
+        v, p, f = self.view, self.p, m.ref[0]
+        odds = p['single_ref'][v.ctx_single(ref.LAST)][0]
+        total = bit(odds, f > ref.LAST)
+        if f > ref.LAST:
+            total += bit(p['single_ref'][v.ctx_golden()][1], f == ref.ALTREF)
+        total += tree('inter', p['inter_mode'][v.mode_context], m.mode - ref.NEARESTMV)
+        left = self.beside.filter if self.beside and self.beside.ref[0] > ref.INTRA else 3
+        above = self.up.filter if self.up and self.up.ref[0] > ref.INTRA else 3
+        total += tree('filter', p['interp_filter'][left if left == above or above == 3 else above if left == 3 else 3], m.filter)
+        return total + (self.vector_cost(m.mvs[0][0], best) if m.mode == ref.NEWMV else 0)
+
+    def moved(self, m, f, mode, v, best, limit):
+        """the block by one vector, weighed in full: as own( )"""
+        m.ref, m.mode, m.mvs = [f, 0], mode, [[v] * 4, [(0, 0)] * 4]
+        least = None
+        for kind in range(3):
+            m.filter = kind
+            j = self.seems(self.look(m, f, v, kind) if (v[0] | v[1]) & 7 else 0, self.say(m, best))
+            if least is None or j < least[0]:
+                least = j, kind
+        m.filter = least[1]
+        say = self.say(m, best) + bit(self.p['is_inter'][self.view.ctx_is_inter()], 1)
+        d, planes = 0, (0, 1, 2)
+        for plane in planes:
+            py, px = self.kept(m, plane, v)
+            for x, y in self.places(m, plane):
+                cell = self.moved_cell(f, plane, x, y, py, px, m.filter)
+                self.put(plane, x, y, cell)
+                d += sse(cell, [r[x:x + 4] for r in self.src[plane][y:y + 4]])
+        pred, odds = self.saved(m, planes), self.p['skip'][self.skip_ctx()]
+        rate = say + bit(odds, 1)
+        j = MOST if self.lossless and d else self.cost(d, rate)
+        most = min(limit, j)
+        # its residue: the transform size by luma, then chroma
+        m.skip, best, kept, room = 0, None, None, most
+        large = min(self.largest(m.size), self.tx_mode, 3)
+        for tx in range(large, -1 if self.decide & TX else large - 1, -1):
+            for x in pred:
+                self.put(*x)
+            got = Tried(say + bit(odds, 0) + self.tx_cost(m, tx), self.near(m, False))
+            cost = self.plane(got, 0, m, tx, room)
+            if cost is not None:
+                room, best, kept = cost, (got, tx), self.saved(m, (0,))
+            elif best and not self.decide & FULL:
+                break
+        if best:
+            y, m.tx = best
+            for x in kept + pred[1:]:
+                self.put(*x)
+            uv, tx = Tried(0, self.near(m, True)), min(m.tx, {4: 0, 8: 1, 16: 2, 32: 3}[min(ref.SIDES[m.size]) >> 1])
+            if self.plane(uv, 1, m, tx, most - room) is not None and self.plane(uv, 2, m, tx, most - room) is not None and y.any + uv.any:
+                dd, rr = y.sse + uv.sse, y.rate + uv.rate
+                if self.cost(dd, rr) < most:
+                    return y, uv, self.cost(dd, rr), dd, rr
         if j >= limit:
             return None
+        for x in pred:
+            self.put(*x)
+        m.skip, m.tx = 1, large
+        y, uv = Tried(0, self.near(m, False)), Tried(0, self.near(m, True))
+        for side in y.near + uv.near:
+            for x in side:
+                x[:] = [0] * len(x)
+        return y, uv, j, d, rate
+
+    def either(self, m, limit):
+        """a block of 8x8 or more of an inter frame: as own( )"""
+        view, here = self.view, self.p['is_inter'][self.view.ctx_is_inter()]
+        guesses, whole = [], MOST
+        for f in range(1, self.before.refs + 1):
+            found = [view.best_ref(m, x) for x in view.find_mv_refs(m, f, -1, True)]
+            v, whole = self.search(m, f, found + [(0, 0), self.before.hints[f]], found[0], whole)
+            self.before.hints[f] = v
+            m.ref, m.filter = [f, 0], 0
+            for m.mode, x in zip((ref.NEARESTMV, ref.NEARMV, ref.ZEROMV, ref.NEWMV), found + [(0, 0), v]):
+                m.mvs = [[x] * 4, [(0, 0)] * 4]
+                guesses.append((self.seems(self.look(m, f, x, 0), self.say(m, found[0])), len(guesses), f, m.mode, x, found[0]))
+        best = None
+        for _, _, f, mode, v, by in sorted(guesses)[:VECTORS]:
+            got = self.moved(m, f, mode, v, by, limit)
+            if got:
+                limit = got[2]
+                best = got, (m.ref, m.mode, m.mvs, m.filter, m.skip, m.tx), self.saved(m, (0, 1, 2))
+        m.ref, m.mode, m.mvs, m.filter, m.skip, m.tx = [ref.INTRA, 0], 0, [[(0, 0)] * 4, [(0, 0)] * 4], 0, 0, 0
+        if not best or not best[1][4] and self.near_enough(m, min(guesses)[0]):
+            got = self.own(m, limit, bit(here, 0))
+            if got:
+                return got
+        if not best:
+            return None
+        got, (m.ref, m.mode, m.mvs, m.filter, m.skip, m.tx), kept = best
+        m.sub, m.uv = [0] * 4, 0
+        for x in kept:
+            self.put(*x)
+        return got
+
+    def near_enough(self, m, seems):
+        """whether an intra block is worth weighing beside a vector that was guessed at `seems`"""
+        if self.decide & FULL:
+            return True
+        guess = self.guesses(m, (0,), min(self.largest(m.size), self.tx_mode, 3))
+        return min(guess) * 2048 <= seems * OWN
+
+    def settled(self, log, d):
+        """whether a square that is one block without residue, its error next to nothing, need not be divided"""
+        m = self.blocks[-1]
+        return m.ref[0] > ref.INTRA and m.skip and not self.decide & FULL and d * 8192 <= self.ac * self.ac * (96 << 2 * log)
+
+    def block(self, r, c, size, limit):
+        """J, D and R of the block, which is in place; or None"""
+        m = Block(r, c, size)
+        self.up = self.grid.get((r - 1, c))
+        self.beside = self.grid.get((r, c - 1)) if c > self.col0 else None
+        if self.before:
+            self.view.up, self.view.left = self.up, self.beside
+            self.view.beside()
+        if self.before and size >= ref.B8:
+            got = self.either(m, limit)
+        else:
+            got = self.own(m, limit, bit(self.p['is_inter'][self.view.ctx_is_inter()], 0) if self.before else 0)
+        if not got:
+            return None
+        y, uv, j, d, rate = got
+        m.levels, m.how = (y.levels, uv.levels), (y.how, uv.how)
         w, h = (max(8, v) >> 2 for v in ref.SIDES[size])
         for k, got, n in ((0, y.near[0], 1), (1, uv.near[0], 0), (2, uv.near[1], 0)):
             self.above[k][c << n:(c << n) + (w >> 1 - n)] = got[0]
@@ -455,7 +752,7 @@ class Encoder:
         half = n >> 1
         rows, cols = r + half < self.rows, c + half < self.cols
         ctx = log * 4 + (self.left_part[r & 7] >> 3 - log & 1) * 2 + (self.above_part[c] >> 3 - log & 1)
-        p = self.t.kf_partition[ctx]
+        p = (self.p['partition'] if self.before else self.t.kf_partition)[ctx]
         ways = [how for how, there in ((WHOLE, rows and cols), (FOUR, True), (HALVES, cols), (BESIDE, rows)) if there]
         if log == 0 and not self.decide & SUB:
             ways = [WHOLE]
@@ -476,6 +773,8 @@ class Encoder:
             if got:
                 limit = got[0]
                 best = got, self.state(r, c, n, True)
+                if how == WHOLE and self.settled(log, got[1]):
+                    break
         if not best:
             self.restore(r, c, before)
             return None
@@ -545,10 +844,11 @@ class Reading(ref.Stream):
 
     def __init__(self, tables, pictures=None):
         super().__init__(tables, pictures)
-        self.seen = []
+        self.seen, self.had = [], {}
 
     def see_frame(self):
         self.read_by, self.seen = ref.copied(self.p), []
+        self.had = dict(saved=ref.copied(self.saved[self.context]), prev=self.prev, slots=list(self.slots))
 
     def block(self, r, c, size):
         self.coded = []
@@ -580,8 +880,30 @@ def probabilities(e, s):
                 for band, x, _, a in e.tokens(tx, chroma, kind, ctx, lev):
                     if a and a > 1:
                         token = 2 + (a > 2) + (a > 3) + (a > 4) + (a > 6) + (a > 10) + (a > 18) + (a > 34) + (a > 66)
-                        large.setdefault((tx, chroma, band, x), [0] * 11)[token] += 1
-    return chosen(e.t, e.p, e.tx_mode, s.counted, large)
+                        large.setdefault((tx, chroma, int(m.ref[0] > ref.INTRA), band, x), [0] * 11)[token] += 1
+    p = chosen(e.t, e.p, e.tx_mode, s.counted, large)
+    if e.before:
+        for name, t in (('inter_mode', 'inter'), ('interp_filter', 'filter'), ('is_inter', 'binary'), ('single_ref', 'binary'), ('y_mode', 'mode'), ('partition', 'partition')):
+            by_tree(TREES[t], p[name], s.counted[name], t == 'binary')
+    return p
+
+
+def by_tree(t, p, count, single):
+    """the probabilities p, lists of any depth, for how often each leaf of the tree was read; single: each is a tree of its own"""
+    if isinstance(p[0], list):
+        for v, c in zip(p, count):
+            by_tree(t, v, c, single)
+        return
+    if single:
+        for i, c in enumerate(count):
+            p[i], _ = better(p[i], *c)
+        return
+
+    def node(i):
+        n = [count[-v] if v <= 0 else node(v) for v in t[i:i + 2]]
+        p[i >> 1], _ = better(p[i >> 1], *n)
+        return sum(n)
+    node(0)
 
 
 def chosen(t, before, tx_mode, count, large):
@@ -596,17 +918,18 @@ def chosen(t, before, tx_mode, count, large):
     for tx in range(min(tx_mode, 3) + 1):
         new, saved = ref.copy(p['coef'][tx]), 0
         for chroma in range(2):
-            for band in range(6):
-                for x in range(3 if band == 0 else 6):
-                    v, (zero, one, two), (none, some) = new[chroma][0][band][x], count['token'][tx][chroma][0][band][x], count['more'][tx][chroma][0][band][x]
+            for inter in range(2):
+                for band in range(6):
+                    for x in range(3 if band == 0 else 6):
+                        v, (zero, one, two), (none, some) = new[chroma][inter][band][x], count['token'][tx][chroma][inter][band][x], count['more'][tx][chroma][inter][band][x]
 
-                    def behind(q, c=large.get((tx, chroma, band, x), [])):
-                        r = ref.Stream.pareto(HEAD, [0, 0, q])
-                        return sum(k * sum(bit(r[i], b) for i, b in WAYS['token', token][2:]) for token, k in enumerate(c) if k)
-                    v[0], a = better(v[0], none, some)
-                    v[1], b = better(v[1], zero, one + two)
-                    v[2], d = better(v[2], one, two, behind)
-                    saved += a + b + d
+                        def behind(q, c=large.get((tx, chroma, inter, band, x), [])):
+                            r = ref.Stream.pareto(HEAD, [0, 0, q])
+                            return sum(k * sum(bit(r[i], b) for i, b in WAYS['token', token][2:]) for token, k in enumerate(c) if k)
+                        v[0], a = better(v[0], none, some)
+                        v[1], b = better(v[1], zero, one + two)
+                        v[2], d = better(v[2], one, two, behind)
+                        saved += a + b + d
         if saved > 396 * bit(252, 0):
             p['coef'][tx] = new
     return p
@@ -660,7 +983,28 @@ def padded(yuv, w, h, n):
     return out
 
 
-DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, made=-1)
+DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, made=-1, refs=3, keyint=0, force=0)
+
+
+class Order:
+    """which frames are key frames, and which slots an inter frame refers to and goes into"""
+    def __init__(self, k):
+        self.k, self.n, self.since, self.gold = k, 0, 0, 1
+
+    def frame(self):
+        """(whether it is a key frame, the slots of its three references, the slots it goes into)"""
+        k = self.k
+        key = not self.n or self.n == k['force'] or not k['decide'] & INTER or bool(k['keyint'] and self.since >= k['keyint'])
+        self.n += 1
+        if key:
+            self.since, self.gold = 1, 1
+            return True, [0, 0, 0], 255
+        gold, other = self.gold, 3 - self.gold
+        new = self.since % GOLDEN == 0
+        self.since += 1
+        if new:
+            self.gold = other
+        return False, [0, gold, other], 1 | new << other
 
 
 def frames(stream):
@@ -670,15 +1014,22 @@ def frames(stream):
 def headers(stream, w, h, sets, tables=None):
     """how many frames there are, the header of each being what the settings ask for; or Wrong"""
     k, s, n = dict(DEFAULTS, **sets), ref.Stream(tables or ref.Tables()), 0
+    order = Order(k)
     for n, f in enumerate(frames(stream), 1):
         s.uncompressed_header(ref.Bits(f))
+        key, index, refresh = order.frame()
+        for i in range(8):
+            if refresh >> i & 1:
+                s.slots[i] = ref.Slot(s.w, s.h, 1, 1, 8)
         q = (k['q'] + (n - 1) * k['qstep']) % 256
         sb = s.cols + 7 >> 3
-        want = dict(frame_type=ref.KEY, show=1, profile=0, w=w, h=h, render=(w, h), resilient=0, color_space=0, color_range=0, depth=8, ssx=1, ssy=1, refresh=255,
+        want = dict(frame_type=ref.KEY if key else 1 - ref.KEY, show=1, profile=0, w=w, h=h, render=(w, h), resilient=0, color_space=0, color_range=0, depth=8, ssx=1, ssy=1, refresh=refresh,
                     refresh_context=1, parallel=0, context=0, sharp=k['sharp'], delta=0, q=q, q_delta=[0] * 3, segments=0, tile_rows=k['rows'],
                     tile_cols=max(min(k['tiles'], max(0, sb.bit_length() - 3)), next(i for i in range(7) if 64 << i >= sb)))
         if k['level'] >= 0 or not k['decide'] & LOOP or not q:
             want['level'] = 0 if not q else k['level'] if k['level'] >= 0 else q * 3 >> 4
+        if not key:
+            want.update(intra_only=0, reset=0, index=index, bias=[0] * 4, hp=int(q < FINE), filter=ref.SWITCHABLE)
         have = {x: getattr(s, x) for x in want}
         have['render'] = tuple(have['render'])
         bad = ['%s is %s and not %s' % (x, have[x], want[x]) for x in want if have[x] != want[x]]
@@ -690,7 +1041,7 @@ def headers(stream, w, h, sets, tables=None):
 def judge(stream, yuv, sets, recon=None, tables=None, told=None):
     """how many blocks were decided, each as the stream has it; or Wrong. sets: the driver's settings; recon: what the encoder says the pictures are"""
     k, s = dict(DEFAULTS, **sets), Reading(tables or ref.Tables(), pic)
-    n, blocks = 0, 0
+    n, blocks, order = 0, 0, Order(k)
     for f in frames(stream):
         for _ in [ref.one_frame(s, f, n)]:
             pass
@@ -699,7 +1050,9 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None):
             headers(stream, w, h, sets, s.t)
         try:
             q = (k['q'] + n * k['qstep']) % 256
-            e = Encoder(s.t, padded(yuv, w, h, n), w, h, q, k['decide'], k['tiles'], k['rows'])
+            key = order.frame()[0]
+            hints = [(0, 0)] * 4 if key else hints
+            e = Encoder(s.t, padded(yuv, w, h, n), w, h, q, k['decide'], k['tiles'], k['rows'], None if key else Before(s, k['refs'], hints))
             blocks += same(e, s)
             for name, v in probabilities(e, s).items():
                 if v != s.read_by[name]:
@@ -729,7 +1082,7 @@ def same(e, s):
     """how many blocks there are, decided and read alike"""
     for a, b in zip(e.blocks, s.seen):
         here = 'the block at row %d, column %d' % (b.row, b.col)
-        for name in ('row', 'col', 'size', 'tx', 'sub', 'uv', 'skip'):
+        for name in ('row', 'col', 'size', 'ref', 'tx', 'skip') + (('sub', 'uv') if a.ref[0] == ref.INTRA else ('mode', 'filter', 'mvs')):
             if getattr(a, name) != getattr(b, name):
                 raise Wrong('%s has %s %s and not %s' % (here, name, getattr(b, name), getattr(a, name)))
         want = [] if a.skip else [c for part in a.levels for _, c in part]
@@ -770,6 +1123,10 @@ def sample(seed, p, kind, k, x, y, w):
         return 60 + 120 * (x * (a - 4) + y * (b - 2) + 4096 >> 3 & 1) + (mix(x, y, s + 7 * k) & 7)
     if kind == 8:     # columns of 32 samples of luma, each of its own brightness, with a little noise: blocks twice as high as wide
         return 40 + 60 * ((x >> 5 - (p > 0)) + seed & 3) + (mix(x, y, s + 7 * k) & 3)
+    if kind == 9:     # a ramp where from the second picture on a sample here and there is one more
+        return min(40 + x * a + y * b, 200) + (k > 0 and mix(x, y, s + 7 * k) == 9)
+    if kind == 10:    # the texture below, of one of four scenes, two of which come back
+        s, kind = s + 50 * (0, 1, 0, 2, 3, 0)[k % 6], 4
     # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples
     u, v = 4 * x + k * (seed % 23 - 11 >> (p > 0)) + 4096, 4 * y + k * (seed % 17 - 8 >> (p > 0)) + 4096
     i, j, f, g = u >> 5, v >> 5, u & 31, v & 31
@@ -783,35 +1140,51 @@ def clip(seed, w, h, kind, n):
                  for y in range((h + 1) // 2 if p else h) for x in range((w + 1) // 2 if p else w))
 
 
-NAMES = 'q qstep decide level sharp tiles rows made'.split()
+NAMES = 'q qstep decide level sharp tiles rows made refs keyint force'.split()
 CLIPS = [   # seed, w, h, kind, frames, then NAMES
-    (1, 64, 64, 6, 1, 60, 0, 63, -1, 0, 0, 0, -1), (2, 64, 64, 6, 1, 160, 0, 63, -1, 0, 0, 0, -1), (3, 72, 40, 0, 2, 100, 0, 63, -1, 0, 0, 0, -1), (4, 40, 72, 4, 1, 30, 0, 63, -1, 0, 0, 0, -1),
-    (5, 48, 48, 1, 1, 120, 0, 63, -1, 0, 0, 0, -1), (6, 48, 48, 2, 2, 80, 40, 63, -1, 0, 0, 0, -1), (7, 48, 48, 3, 1, 140, 0, 63, -1, 0, 0, 0, -1), (8, 64, 64, 7, 1, 110, 0, 63, -1, 0, 0, 0, -1),
-    (9, 48, 32, 7, 1, 20, 0, 63, -1, 3, 0, 0, -1), (10, 32, 48, 7, 1, 200, 0, 63, -1, 0, 0, 0, -1), (11, 56, 56, 4, 1, 220, 0, 63, -1, 0, 0, 0, -1), (12, 64, 64, 2, 1, 255, 0, 63, -1, 0, 0, 0, -1),
+    (1, 64, 64, 6, 1, 60, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (2, 64, 64, 6, 1, 160, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (3, 72, 40, 0, 2, 100, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (4, 40, 72, 4, 1, 30, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
+    (5, 48, 48, 1, 1, 120, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (6, 48, 48, 2, 2, 80, 40, 63, -1, 0, 0, 0, -1, 3, 0, 0), (7, 48, 48, 3, 1, 140, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (8, 64, 64, 7, 1, 110, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
+    (9, 48, 32, 7, 1, 20, 0, 63, -1, 3, 0, 0, -1, 3, 0, 0), (10, 32, 48, 7, 1, 200, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (11, 56, 56, 4, 1, 220, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (12, 64, 64, 2, 1, 255, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
     # as far from any prediction as can be, by coarse steps: transforms that a decoder may have no room for
-    (13, 64, 64, 5, 1, 255, 0, 63, -1, 0, 0, 0, -1), (14, 32, 32, 5, 1, 235, 0, 127, -1, 0, 0, 0, -1), (15, 64, 64, 5, 1, 255, 0, 0, -1, 0, 0, 0, -1),
+    (13, 64, 64, 5, 1, 255, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (14, 32, 32, 5, 1, 235, 0, 319, -1, 0, 0, 0, -1, 3, 0, 0), (15, 64, 64, 5, 1, 255, 0, 0, -1, 0, 0, 0, -1, 3, 0, 0),
     # nothing lost, and the finest step there is
-    (16, 35, 21, 0, 2, 0, 1, 63, -1, 0, 0, 0, -1), (17, 24, 24, 1, 1, 0, 0, 127, 40, 0, 0, 0, -1), (18, 32, 32, 5, 1, 1, 0, 63, -1, 0, 0, 0, -1), (19, 16, 16, 1, 1, 0, 0, 0, -1, 0, 0, 0, -1),
+    (16, 35, 21, 0, 2, 0, 1, 63, -1, 0, 0, 0, -1, 3, 0, 0), (17, 24, 24, 1, 1, 0, 0, 319, 40, 0, 0, 0, -1, 3, 0, 0), (18, 32, 32, 5, 1, 1, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (19, 16, 16, 1, 1, 0, 0, 0, -1, 0, 0, 0, -1, 3, 0, 0),
     # each decision by itself, and all but one
-    (20, 64, 64, 6, 1, 90, 0, 0, -1, 0, 0, 0, -1), (21, 64, 64, 6, 1, 90, 0, 1, -1, 0, 0, 0, -1), (22, 40, 40, 6, 1, 90, 0, 2, -1, 0, 0, 0, -1), (23, 64, 64, 6, 1, 90, 0, 4, -1, 0, 0, 0, -1),
-    (24, 64, 64, 6, 1, 90, 0, 8, -1, 0, 0, 0, -1), (25, 64, 64, 6, 1, 90, 0, 16, -1, 0, 0, 0, -1), (26, 64, 64, 6, 1, 90, 0, 32, -1, 0, 0, 0, -1), (27, 48, 48, 4, 1, 90, 0, 3, 20, 5, 0, 0, -1),
-    (28, 48, 48, 4, 1, 90, 0, 62, -1, 0, 0, 0, -1), (29, 48, 48, 4, 1, 90, 0, 61, -1, 0, 0, 0, -1), (30, 48, 48, 4, 1, 90, 0, 59, -1, 0, 0, 0, -1), (31, 48, 48, 4, 1, 90, 0, 55, 0, 0, 0, 0, -1),
-    (32, 48, 48, 4, 1, 90, 0, 47, -1, 0, 0, 0, -1), (33, 48, 48, 4, 1, 90, 0, 31, -1, 0, 0, 0, -1), (34, 40, 40, 6, 1, 90, 0, 127, -1, 0, 0, 0, -1), (35, 32, 32, 4, 1, 90, 0, 107, -1, 0, 0, 0, -1),
+    (20, 64, 64, 6, 1, 90, 0, 0, -1, 0, 0, 0, -1, 3, 0, 0), (21, 64, 64, 6, 1, 90, 0, 1, -1, 0, 0, 0, -1, 3, 0, 0), (22, 40, 40, 6, 1, 90, 0, 2, -1, 0, 0, 0, -1, 3, 0, 0), (23, 64, 64, 6, 1, 90, 0, 4, -1, 0, 0, 0, -1, 3, 0, 0),
+    (24, 64, 64, 6, 1, 90, 0, 8, -1, 0, 0, 0, -1, 3, 0, 0), (25, 64, 64, 6, 1, 90, 0, 16, -1, 0, 0, 0, -1, 3, 0, 0), (26, 64, 64, 6, 1, 90, 0, 32, -1, 0, 0, 0, -1, 3, 0, 0), (27, 48, 48, 4, 1, 90, 0, 3, 20, 5, 0, 0, -1, 3, 0, 0),
+    (28, 48, 48, 4, 1, 90, 0, 62, -1, 0, 0, 0, -1, 3, 0, 0), (29, 48, 48, 4, 1, 90, 0, 61, -1, 0, 0, 0, -1, 3, 0, 0), (30, 48, 48, 4, 1, 90, 0, 59, -1, 0, 0, 0, -1, 3, 0, 0), (31, 48, 48, 4, 1, 90, 0, 55, 0, 0, 0, 0, -1, 3, 0, 0),
+    (32, 48, 48, 4, 1, 90, 0, 47, -1, 0, 0, 0, -1, 3, 0, 0), (33, 48, 48, 4, 1, 90, 0, 31, -1, 0, 0, 0, -1, 3, 0, 0), (34, 40, 40, 6, 1, 90, 0, 319, -1, 0, 0, 0, -1, 3, 0, 0), (35, 32, 32, 4, 1, 90, 0, 299, -1, 0, 0, 0, -1, 3, 0, 0),
     # sides of every kind: one sample, one more than a block or a superblock, and less
-    (36, 1, 1, 1, 3, 100, 0, 63, -1, 0, 0, 0, -1), (37, 65, 9, 0, 1, 70, 0, 63, -1, 0, 0, 0, -1), (38, 9, 65, 0, 1, 70, 0, 63, -1, 0, 0, 0, -1), (39, 39, 47, 1, 1, 150, 0, 63, -1, 0, 0, 0, -1),
-    (40, 73, 25, 4, 1, 60, 0, 63, -1, 7, 0, 0, -1), (41, 25, 89, 7, 1, 60, 0, 63, -1, 0, 0, 2, -1), (42, 17, 130, 4, 1, 120, 0, 63, -1, 0, 0, 1, -1), (43, 57, 63, 6, 1, 45, 0, 0, -1, 0, 0, 0, -1),
-    (51, 128, 64, 8, 2, 120, 0, 63, -1, 0, 0, 0, -1), (52, 64, 64, 8, 2, 60, 0, 31, -1, 0, 0, 0, -1),
+    (36, 1, 1, 1, 3, 100, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (37, 65, 9, 0, 1, 70, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (38, 9, 65, 0, 1, 70, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (39, 39, 47, 1, 1, 150, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
+    (40, 73, 25, 4, 1, 60, 0, 63, -1, 7, 0, 0, -1, 3, 0, 0), (41, 25, 89, 7, 1, 60, 0, 63, -1, 0, 0, 2, -1, 3, 0, 0), (42, 17, 130, 4, 1, 120, 0, 63, -1, 0, 0, 1, -1, 3, 0, 0), (43, 57, 63, 6, 1, 45, 0, 0, -1, 0, 0, 0, -1, 3, 0, 0),
+    (51, 128, 64, 8, 2, 120, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (52, 64, 64, 8, 2, 60, 0, 31, -1, 0, 0, 0, -1, 3, 0, 0),
     # where a small mistake shows: in what dividing a square costs, in what lies beside it, and over the frame's edges
-    (105, 69, 26, 0, 2, 120, 0, 63, -1, 0, 0, 0, -1), (131, 104, 72, 2, 2, 60, 0, 63, -1, 0, 0, 0, -1), (158, 104, 56, 0, 2, 240, 0, 63, -1, 0, 0, 0, -1), (161, 40, 72, 4, 1, 120, 0, 63, -1, 0, 0, 0, -1),
-    (184, 112, 56, 6, 1, 120, 0, 63, -1, 0, 0, 0, -1), (196, 88, 56, 6, 1, 210, 0, 63, -1, 0, 0, 0, -1), (391, 72, 56, 0, 2, 180, 0, 63, -1, 0, 0, 0, -1),
+    (105, 69, 26, 0, 2, 120, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (131, 104, 72, 2, 2, 60, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (158, 104, 56, 0, 2, 240, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (161, 40, 72, 4, 1, 120, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
+    (184, 112, 56, 6, 1, 120, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (196, 88, 56, 6, 1, 210, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0), (391, 72, 56, 0, 2, 180, 0, 63, -1, 0, 0, 0, -1, 3, 0, 0),
     # squares that are divided because the frame ends, down to small blocks; all sizes and modes weighed; chroma that a decoder may have no room for
-    (116, 72, 72, 5, 2, 90, 0, 62, -1, 0, 0, 0, -1), (123, 24, 64, 0, 1, 60, 0, 127, -1, 0, 0, 0, -1), (302, 128, 64, 5, 1, 255, 0, 4, -1, 0, 0, 0, -1),
-    (215, 88, 40, 4, 1, 150, 0, 1, -1, 0, 0, 0, -1),   # (its last byte would look like the end of a superframe's index)
+    (116, 72, 72, 5, 2, 90, 0, 62, -1, 0, 0, 0, -1, 3, 0, 0), (123, 24, 64, 0, 1, 60, 0, 319, -1, 0, 0, 0, -1, 3, 0, 0), (302, 128, 64, 5, 1, 255, 0, 4, -1, 0, 0, 0, -1, 3, 0, 0),
+    (215, 88, 40, 4, 1, 150, 0, 1, -1, 0, 0, 0, -1, 3, 0, 0),   # (its last byte would look like the end of a superframe's index)
     # tiles beside one another, as many as there may be, and rows of them, some with nothing in them
-    (44, 456, 8, 4, 1, 100, 0, 63, -1, 0, 6, 0, -1), (45, 520, 16, 0, 1, 130, 0, 1, -1, 0, 1, 1, -1), (46, 24, 24, 0, 1, 90, 0, 63, -1, 0, 3, 2, -1),
-    (53, 448, 8, 0, 1, 140, 0, 1, -1, 0, 6, 0, -1),   # (one superblock less than two tiles want)
+    (44, 456, 8, 4, 1, 100, 0, 63, -1, 0, 6, 0, -1, 3, 0, 0), (45, 520, 16, 0, 1, 130, 0, 1, -1, 0, 1, 1, -1, 3, 0, 0), (46, 24, 24, 0, 1, 90, 0, 63, -1, 0, 3, 2, -1, 3, 0, 0),
+    (53, 448, 8, 0, 1, 140, 0, 1, -1, 0, 6, 0, -1, 3, 0, 0),   # (one superblock less than two tiles want)
     # another index than the encoder was made with, and one that jumps
-    (47, 32, 32, 4, 3, 40, 0, 63, -1, 0, 0, 0, 200), (48, 32, 32, 4, 4, 230, 70, 63, -1, 0, 0, 0, -1), (49, 40, 24, 0, 4, 250, 253, 63, -1, 0, 0, 0, -1), (50, 48, 48, 4, 2, 180, 0, 63, 63, 0, 0, 0, -1),
+    (47, 32, 32, 4, 3, 40, 0, 63, -1, 0, 0, 0, 200, 3, 0, 0), (48, 32, 32, 4, 4, 230, 70, 63, -1, 0, 0, 0, -1, 3, 0, 0), (49, 40, 24, 0, 4, 250, 253, 63, -1, 0, 0, 0, -1, 3, 0, 0), (50, 48, 48, 4, 2, 180, 0, 63, 63, 0, 0, 0, -1, 3, 0, 0),
+    # inter frames: vectors in quarters and eighths, all three references, other sizes of blocks
+    (60, 64, 64, 6, 2, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (61, 48, 48, 4, 3, 60, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (62, 40, 56, 4, 4, 20, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0),
+    (63, 48, 32, 10, 7, 50, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (66, 48, 48, 7, 3, 150, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (67, 56, 24, 8, 3, 210, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0),
+    (68, 24, 24, 10, 13, 80, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (69, 24, 24, 10, 10, 80, 0, 127, -1, 0, 0, 0, -1, 1, 0, 0), (70, 24, 24, 10, 10, 80, 0, 127, -1, 0, 0, 0, -1, 2, 0, 0),
+    (90, 64, 64, 4, 3, 190, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (91, 64, 64, 2, 3, 120, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (92, 32, 64, 0, 3, 230, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0),
+    # nothing lost, though a block without residue would cost less
+    (64, 32, 32, 9, 4, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (65, 32, 32, 1, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0),
+    # key frames between them, asked for and by their count
+    (71, 16, 16, 4, 10, 120, 0, 127, -1, 0, 0, 0, -1, 3, 4, 0), (72, 16, 16, 10, 9, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 3),
+    # with one decision less, or none but where a block comes from, and with all there is to weigh
+    (73, 72, 72, 4, 2, 127, 0, 64, -1, 0, 0, 0, -1, 3, 0, 0), (74, 56, 56, 4, 2, 90, 0, 65, -1, 0, 0, 0, -1, 3, 0, 0), (75, 64, 64, 7, 2, 90, 0, 68, -1, 0, 0, 0, -1, 3, 0, 0),
+    (76, 32, 32, 4, 3, 90, 0, 383, -1, 0, 0, 0, -1, 3, 0, 0), (77, 40, 40, 6, 2, 60, 0, 123, -1, 0, 0, 0, -1, 3, 0, 0), (78, 24, 40, 10, 5, 140, 0, 95, -1, 0, 0, 0, -1, 3, 0, 0),
+    # sides of every kind, tiles, an index that jumps, coarse steps far from any prediction
+    (79, 1, 1, 1, 3, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (80, 39, 47, 4, 3, 90, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0), (81, 17, 130, 4, 2, 120, 0, 127, -1, 0, 0, 1, -1, 3, 0, 0),
+    (82, 456, 8, 4, 2, 100, 0, 127, -1, 0, 6, 0, -1, 3, 0, 0), (83, 40, 24, 4, 5, 250, 253, 127, -1, 0, 0, 0, -1, 3, 0, 0), (84, 48, 40, 5, 2, 255, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0),
+    (85, 32, 32, 4, 3, 40, 0, 127, -1, 0, 0, 0, 200, 3, 0, 0), (86, 73, 25, 10, 4, 170, 0, 127, 20, 4, 0, 0, -1, 3, 0, 0),
 ]
 
 
@@ -826,13 +1199,15 @@ def ref_s64(v):
 
 
 def kinds(told):
-    """what vp9_encoder_blocks says of the frames: blocks of each size, transforms' sizes, blocks to skip"""
-    n = [0] * 18
+    """what vp9_encoder_blocks says of the frames: blocks of each size, transforms' sizes, blocks to skip, blocks from each reference"""
+    n = [0] * 21
     for e, _ in told:
         for m in e.blocks:
             n[m.size] += 1
             n[13 + m.tx] += 1
             n[17] += m.skip
+            if m.ref[0] > ref.INTRA:
+                n[17 + m.ref[0]] += 1
     return n
 
 
@@ -856,7 +1231,7 @@ def choices():
                         c = [0, 0] + [n(at, k) >> 4 for k in range(2, 11)]
                         count['token'][tx][chroma][0][band][x] = [zero, one, sum(c)]
                         count['more'][tx][chroma][0][band][x] = [n(at, 12), n(at, 13)]
-                        large[tx, chroma, band, x] = c
+                        large[tx, chroma, 0, band, x] = c
         p = chosen(t, t.default, mode, count, large)
         flat = [v for tx in range(4) for chroma in range(2) for inter in range(2) for band in range(6) for x in range(3 if band == 0 else 6) for v in p['coef'][tx][chroma][inter][band][x]]
         flat += list(ref.flat([p['tx8'], p['tx16'], p['tx32'], p['skip']]))
@@ -878,7 +1253,7 @@ def pinned(c):
             return None, '%s: the driver says %s' % (c, r.stdout), None
         with open(d + '/build/vp9-enc.ivf', 'rb') as f, open(d + '/build/vp9-enc-recon.yuv', 'rb') as g:
             stream, recon = f.read(), g.read()
-    told = []
+    told, start = [], time.time()
     try:
         judge(stream, yuv, dict(zip(NAMES, c[5:])), recon, told=told)
     except Wrong as x:
@@ -887,7 +1262,7 @@ def pinned(c):
     n = kinds(told)
     line = '    ve_clip(%s, %d, %d,\n      %d, %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), len(data), ref_s64(fold(7, data)), ref_s64(fold(7, recon)), ref_s64(fold(7, n)))
     return line.replace(', -', ', 0 - ').replace('      -', '      0 - '), None, (n, sum(e.refused for e, _ in told), {v for _, v in told}, {m.uv for e, _ in told for m in e.blocks},
-                                                                                {v for e, _ in told for m in e.blocks for v in m.sub})
+                                                                                {v for e, _ in told for m in e.blocks for v in m.sub}, time.time() - start)
 
 
 def suite():
@@ -895,14 +1270,18 @@ def suite():
            '# every choice in the streams. Not to be edited. ve_clip( seed, width, height, kind, frames,',
            '# %s, the bytes of its frames, x over them,' % ', '.join(NAMES), '# x over its pictures, x over what vp9_encoder_blocks says of them )', 'fn ve_clips(): i64 {']
     with ProcessPoolExecutor(min(len(CLIPS), max((os.cpu_count() or 2) - 2, 1))) as ex:
-        got = list(ex.map(pinned, CLIPS))
+        # (the longest first)
+        order = sorted(range(len(CLIPS)), key=lambda i: -CLIPS[i][1] * CLIPS[i][2] * CLIPS[i][4] * (1 + 7 * ((CLIPS[i][7] & INTER) > 0) * (CLIPS[i][4] > 1)))
+        done = dict(zip(order, ex.map(pinned, [CLIPS[i] for i in order])))
+        got = [done[i] for i in range(len(CLIPS))]
+    print('%d s for the longest: %s' % max((had[-1], c[0]) for c, (_, _, had) in zip(CLIPS, got) if had))
     if any(why for _, why, _ in got):
         raise SystemExit('\n'.join(why for _, why, _ in got if why))
     # between them they have all that there is to choose
     n = [sum(v) for v in zip(*(had[0] for _, _, had in got))]
     refused, levels, uv, luma = sum(had[1] for _, _, had in got), *(set().union(*(had[k] for _, _, had in got)) for k in (2, 3, 4))
     print('blocks %s, %d transforms refused, filter levels %s' % (n, refused, sorted(levels)))
-    if min(n) < 3 or not refused or len(uv) < 10 or len(luma) < 10 or not {0, 63} <= levels:
+    if min(n) < 10 or not refused or len(uv) < 10 or len(luma) < 10 or not {0, 63} <= levels:
         raise SystemExit('the clips have not all that they are there for: chroma modes %s, luma modes %s' % (sorted(uv), sorted(luma)))
     return '\n'.join(out + [line for line, _, _ in got] + ['    return %d;' % len(CLIPS), '}', '# ve_choice( seed, tx_mode, x over the probabilities that are sent )',
                                                           'fn ve_choices(): i64 {'] + choices() + ['    return 0;', '}', ''])

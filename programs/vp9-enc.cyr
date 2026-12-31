@@ -5,11 +5,13 @@
 #   IN   build/vp9-enc.cfg        settings, name=number each, between blanks: w h frames; q (vp9_encoder_new; 60),
 #                                 decide (all); level sharp (vp9_encoder_set_loop_filter; -1 0), tiles rows
 #                                 (vp9_encoder_set_tiles; 0 0); qstep: picture k is coded at ( q + k * qstep ) % 256;
-#                                 made: the index that the encoder is made with, before it is told q (q)
+#                                 made: the index that the encoder is made with, before it is told q (q); refs
+#                                 (vp9_encoder_set_refs; 3), keyint (vp9_encoder_set_key_interval; 0); force: the number
+#                                 of a picture that vp9_encoder_force_key is called before (0: none)
 #   IN   build/vp9-enc.yuv        the pictures: planes Y U V, one byte a sample
 #   OUT  build/vp9-enc.ivf        the stream
 #   OUT  build/vp9-enc-recon.yuv  the reconstructions, as the pictures
-#   stdout: a SUMMARY line, last: "SUMMARY frames=N bytes=N blocks=N,... (18: vp9_encoder_blocks) sse_y=N sse_u=N
+#   stdout: a SUMMARY line, last: "SUMMARY frames=N bytes=N blocks=N,... (21: vp9_encoder_blocks) sse_y=N sse_u=N
 #   sse_v=N largest=N taken=N" (the squared error of each plane over every picture; the bytes of the largest frame, and
 #   those the encoder took from the global allocator)
 #
@@ -110,6 +112,8 @@ fn main(): i64 {
     if (made != q) { vp9_encoder_set_q(e, q); }
     err = vp9_encoder_set_loop_filter(e, ep_cfg("level", 0 - 1), ep_cfg("sharp", 0));
     if (err == DR_OK) { err = vp9_encoder_set_tiles(e, ep_cfg("tiles", 0), ep_cfg("rows", 0)); }
+    if (err == DR_OK) { err = vp9_encoder_set_refs(e, ep_cfg("refs", 3)); }
+    if (err == DR_OK) { err = vp9_encoder_set_key_interval(e, ep_cfg("keyint", 0)); }
     if (err != DR_OK) { return ep_stop("a setting ", err); }
     taken = taken + dr_alloc_global_bytes() - before;
     var src = dr_frame_new_within(DR_FRAME_WIDE_DIM, w, h, w, h, 3, 1, 1, 8, 0, &err);
@@ -118,8 +122,8 @@ fn main(): i64 {
     var rout = file_open("build/vp9-enc-recon.yuv", 577, 420);   # write, create, truncate; 0644
     if ((src == 0) || (ivf == 0) || (rout < 0)) { return ep_stop("output ", err); }
     var row = alloc(size);
-    var tot[168];   # bytes: 18 kinds, three planes' squared error
-    dr_fill(&tot, 0, 168);
+    var tot[192];   # bytes: 21 kinds, three planes' squared error
+    dr_fill(&tot, 0, 192);
     var bytes = 0;
     var largest = 0;
     var k = 0;
@@ -127,6 +131,7 @@ fn main(): i64 {
         var at = 0;
         var p = 0;
         while (p < 3) { at = at + ep_plane(src, p, yuv + (k * size) + at, 0); p = p + 1; }
+        if ((k > 0) && (k == ep_cfg("force", 0))) { vp9_encoder_force_key(e); }
         if (step != 0) { vp9_encoder_set_q(e, (q + (k * step)) % 256); }
         var len = 0;
         var rec = 0;
@@ -141,12 +146,12 @@ fn main(): i64 {
         p = 0;
         while (p < 3) {
             var n = ep_plane(rec, p, row + at, 1);
-            store64(&tot + 144 + (p * 8), load64(&tot + 144 + (p * 8)) + ep_sse(yuv + (k * size) + at, row + at, n));
+            store64(&tot + 168 + (p * 8), load64(&tot + 168 + (p * 8)) + ep_sse(yuv + (k * size) + at, row + at, n));
             at = at + n;
             p = p + 1;
         }
         p = 0;
-        while (p < 18) { store64(&tot + (p * 8), load64(&tot + (p * 8)) + vp9_encoder_blocks(e, p)); p = p + 1; }
+        while (p < 21) { store64(&tot + (p * 8), load64(&tot + (p * 8)) + vp9_encoder_blocks(e, p)); p = p + 1; }
         if (file_write(rout, row, size) != size) { return ep_stop("write ", k); }
         k = k + 1;
     }
@@ -158,10 +163,10 @@ fn main(): i64 {
     ep_field(" bytes=", bytes);
     ep_field(" blocks=", load64(&tot));
     k = 1;
-    while (k < 18) { ep_field(",", load64(&tot + (k * 8))); k = k + 1; }
-    ep_field(" sse_y=", load64(&tot + 144));
-    ep_field(" sse_u=", load64(&tot + 152));
-    ep_field(" sse_v=", load64(&tot + 160));
+    while (k < 21) { ep_field(",", load64(&tot + (k * 8))); k = k + 1; }
+    ep_field(" sse_y=", load64(&tot + 168));
+    ep_field(" sse_u=", load64(&tot + 176));
+    ep_field(" sse_v=", load64(&tot + 184));
     ep_field(" largest=", largest);
     ep_field(" taken=", taken);
     ep_puts("\n");

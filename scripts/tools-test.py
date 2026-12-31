@@ -1999,14 +1999,14 @@ def gate_vp9_enc(at):
     def told(v=v, **k):
         now.clear()
         now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, lines=['F', 'p'], libvpx=['F', 'p'], exit=0, shown=sums, choice=None, asked=None, header=None, frames=2,
-                        says=says % (','.join(['40'] * 18), most)), **k)
+                        says=says % (','.join(['40'] * 21), most)), **k)
         return g.case(v, 'enc')[2:]
     expect(told() == ('MATCHED', '3 clips, 120 blocks judged'), 'the sound one: %s' % (told(),))
     expect(now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 tiles=2\n' and now['asked'] == (dict(q=7, decide=25, tiles=2), b''.join(pics)) and now['held'][1:3] == (3, 1), 'what is asked: %s' % now)
     expect(g.everything([v])[2] == 'REGRESSED', 'fewer blocks judged than there are to be')
     with open(os.path.join(at, 'had-own-0')) as f:
         had = json.load(f)
-    expect(had == dict({str(k): 120 for k in range(18)}, judged=120), 'what it had: %s' % had)
+    expect(had == dict({str(k): 120 for k in range(21)}, judged=120), 'what it had: %s' % had)
     for k in [None] + list(had):
         with open(os.path.join(at, 'had-own-0'), 'w') as f:
             json.dump(dict({x: 100 for x in had}, judged=2000) if k is None else dict({x: 100 for x in had}, judged=2000, **{k: 99}) if k != 'judged' else dict({x: 100 for x in had}, judged=1999), f)
@@ -2021,7 +2021,9 @@ def gate_vp9_enc(at):
         expect(told(**k)[0] == 'REGRESSED', '%s: %s' % (what, told(**k)))
     large = g.gate8.Owns('own-1', [g.Own('testsrc2=s=80x66', 80, 66, 1, q=7)])
     now.clear()
-    expect(not large.clips[0].judged() and g.Own('x', 80, 65, 1).judged() and not g.Own('x', 80, 65, 1, decide=127).judged(), 'which are judged')
+    expect(not large.clips[0].judged() and g.Own('x', 80, 65, 1).judged() and not g.Own('x', 80, 65, 1, decide=383).judged(), 'which are judged')
+    expect(g.Own('x', 80, 10, 2).judged() and not g.Own('x', 80, 11, 2).judged() and g.Own('x', 80, 32, 2, keyint=1).judged() and g.Own('x', 80, 32, 2, decide=63).judged(),
+           '...of inter frames fewer')
     there.clear()
     expect(told()[0] == 'SKIPPED', 'without ffmpeg')
 
@@ -2034,12 +2036,12 @@ def gate_vp9_headers(at):
 
     class Stream:   # (what the frames say is `said`; the port reads them otherwise)
         def __init__(self, tables):
-            pass
+            self.slots = [None] * 8
 
         def uncompressed_header(self, bits):
             vars(self).update(said[bits])
     g.ref.Stream, g.ref.Bits, g.ref.Tables, g.frames = Stream, lambda data: data, lambda: None, lambda stream: stream
-    sets = dict(q=250, qstep=3, sharp=5, level=9, tiles=6, rows=1)
+    sets = dict(q=250, qstep=3, sharp=5, level=9, tiles=6, rows=1, decide=63)
     whole = dict(frame_type=0, show=1, profile=0, w=1000, h=17, render=[1000, 17], resilient=0, color_space=0, color_range=0, depth=8, ssx=1, ssy=1, refresh=255, refresh_context=1, parallel=0,
                  context=0, sharp=5, delta=0, q_delta=[0] * 3, segments=0, tile_rows=1, tile_cols=2, cols=125)   # (16 superblocks: four tiles)
 
@@ -2073,6 +2075,32 @@ def gate_vp9_headers(at):
         for f in said:
             f.update(cols=cols, tile_cols=n)
         expect(told() == 3, '%d columns of 8x8 in 2^%d tiles: %s' % (cols, n, told()))
+    # inter frames: the slots that they refer to, golden and altref by turns, a new one every four frames; and key frames, by the count and asked for
+    def inter(keys=(0,), n=11, refresh=((4, 5), (8, 3))):
+        said[:] = [dict(whole, q=100, level=9, frame_type=int(i not in keys), refresh=255 if i in keys else dict(refresh).get(i, 1), intra_only=0, reset=0, bias=[0] * 4, hp=1, filter=4,
+                        index=[0, 2, 1] if 4 < i < 9 else [0, 1, 2]) for i in range(n)]
+
+    def of(q=100, **k):
+        return told(q=q, qstep=0, decide=127, **k)
+    inter()
+    expect(of() == 11, 'eleven frames, ten of them inter ones: %s' % of())
+    expect('frame 1, its header: frame_type is 1 ' in str(told(q=100, qstep=0)), 'where none was asked for')
+    for i in (1, 4, 6, 10):
+        for x, v in (('frame_type', 0), ('refresh', 7), ('intra_only', 1), ('reset', 1), ('bias', [0, 0, 0, 1]), ('hp', 0), ('filter', 0), ('index', [0, 0, 0])):
+            inter()
+            said[i][x] = v
+            expect(str(of()).startswith('frame %d, its header: %s is ' % (i, x)), '%s of frame %d: %s' % (x, i, of()))
+    inter()
+    for f in said:
+        f.update(q=200, hp=0)
+    expect(of(q=200) == 11, 'no eighths from 200 on')
+    inter((0, 3, 6, 9), refresh=())
+    for f in said:
+        f['index'] = [0, 1, 2]
+    expect(of(keyint=3) == 11 and 'frame_type' in str(of()) and 'frame_type' in str(of(keyint=4)), 'a key frame every three: %s' % of(keyint=3))
+    inter((0, 9), refresh=((4, 5), (8, 3)))
+    said[10]['index'] = [0, 1, 2]
+    expect(of(force=9) == 11 and 'frame_type' in str(of(force=8)), 'one that was asked for: %s' % of(force=9))
     right()
     for f in said:
         f.update(cols=8192, tile_cols=4)

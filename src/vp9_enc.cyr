@@ -50,9 +50,11 @@ enum Vp9EncConst {
     VP9ENC_DECIDE_Y    = 8;
     VP9ENC_DECIDE_UV   = 16;
     VP9ENC_DECIDE_LOOP = 32;
-    VP9ENC_DECIDE_ALL  = 63;
-    VP9ENC_DECIDE_FULL = 64;
-    VP9ENC_DECIDE_MOST = 127;
+    VP9ENC_DECIDE_P    = 64;
+    VP9ENC_DECIDE_ALL  = 127;
+    VP9ENC_DECIDE_FULL = 256;
+    VP9ENC_DECIDE_MOST = 383;
+    VP9ENC_FINE   = 200;                      # vectors have eighths of a sample below this quantizer index
     VP9ENC_YMODES   = 4;                      # how many modes are weighed: of a block's luma,
     VP9ENC_SUBMODES = 5;                      # of one of its 4x4, 4x8 or 8x4,
     VP9ENC_UVMODES  = 3;                      # and of its chroma
@@ -90,23 +92,37 @@ enum Vp9Enc {
     VP9E_NEXT   = 168;    # where the next levels go
     VP9E_SSE    = 176;    # the squared error of the block or square decided last, and its rate
     VP9E_RATE   = 184;
-    VP9E_SIZE   = 192;
+    VP9E_REFS   = 192;    # how many pictures a block may be predicted from, 1 to 3
+    VP9E_KEYINT = 200;    # a key frame every so many at least, 0: none after the first
+    VP9E_FORCE  = 208;    # 1: the next frame is one
+    VP9E_SINCE  = 216;    # frames since the last key frame
+    VP9E_ISKEY  = 224;    # 1 when the last frame was one
+    VP9E_GOLD   = 232;    # the slot of the golden picture, 1 or 2; the other one is altref's
+    VP9E_HINTS  = 240;    # the vector that was found last in each picture [ 4 ], 32 bits each, by ref_frame
+    VP9E_MVC    = 256;    # Vp9MvCost
+    VP9E_MODES  = 264;    # vp9_enc_p_modes'
+    VP9E_SIZE   = 272;
 }
 # The scratch of the search
 enum Vp9EncScr {
     VP9ES_JOB  = 0;       # Vp9Job
-    VP9ES_ONE  = 128;     # Vp9Choice: luma's best, the one that is tried,
-    VP9ES_TWO  = 232;
-    VP9ES_UV   = 336;     # and chroma's
-    VP9ES_UV2  = 440;
-    VP9ES_W    = 544;     # a Vp9Put that adds up (VP9W_SIZE)
-    VP9ES_Q    = 576;     # the quantizers [ chroma ][ transform size ], VP9Q_SIZE each
-    VP9ES_T    = 1152;    # what vp9_fwd gives,
-    VP9ES_FTX  = 5248;    # and works in
-    VP9ES_PRED = 13952;   # a transform's prediction, while its residue is on it
-    VP9ES_BEST = 16000;   # the best luma's or chroma's samples: 64 x 64
-    VP9ES_KEPT = 24192;   # of each size of square the best so far [ 4 ], VP9ENC_KEEP each
-    VP9ES_SIZE = 89728;
+    VP9ES_ONE  = 136;     # Vp9Choice: luma's best, the one that is tried,
+    VP9ES_TWO  = 240;
+    VP9ES_UV   = 344;     # and chroma's
+    VP9ES_UV2  = 448;
+    VP9ES_W    = 552;     # a Vp9Put that adds up (VP9W_SIZE)
+    VP9ES_Q    = 584;     # the quantizers [ chroma ][ transform size ], VP9Q_SIZE each
+    VP9ES_T    = 1160;    # what vp9_fwd gives,
+    VP9ES_FTX  = 5256;    # and works in
+    VP9ES_PRED = 13960;   # a transform's prediction, while its residue is on it
+    VP9ES_BEST = 16008;   # the best luma's or chroma's samples: 64 x 64
+    VP9ES_KEPT = 24200;   # of each size of square the best so far [ 4 ], VP9ENC_KEEP each
+    # of an inter frame (src/vp9_enc_p.cyr): the search; an inter block's prediction, all planes of it; and the best
+    # block so far while another is tried: its samples, its record and its two choices
+    VP9ES_ME   = 89736;
+    VP9ES_FROM = 89952;
+    VP9ES_SIDE = 102240;
+    VP9ES_SIZE = 114784;
 }
 # A plane of the block at work, and the transforms it is tried with
 enum Vp9Job {
@@ -126,7 +142,8 @@ enum Vp9Job {
     VP9J_Q    = 104;      # its quantizer
     VP9J_BY_MODE = 112;   # 1 where the mode says the transform's type
     VP9J_TYPE = 120;      # the type where it does not
-    VP9J_SIZE = 128;
+    VP9J_INTER = 128;     # 1 for an inter block, whose prediction is there already
+    VP9J_SIZE = 136;
 }
 # A choice for a block's luma, or for its chroma (VP9CH_SIZE bytes)
 enum Vp9Choice {
@@ -339,11 +356,26 @@ fn vp9_enc_job(e, plane, tx): i64 {
     store64(j + VP9J_UP, load64(t + VP9TL_UP) != 0);
     store64(j + VP9J_LEFT, load64(t + VP9TL_LEFT) != 0);
     store64(j + VP9J_TX, tx);
-    store64(j + VP9J_COST, load64(e + VP9E_COSTS) + (((tx * 4) + (ss * 2)) * 2304));
+    var inter = load8(load64(t + VP9TL_MI) + VP9MI_REF) != 0;
+    store64(j + VP9J_INTER, inter);
+    store64(j + VP9J_COST, load64(e + VP9E_COSTS) + (((tx * 4) + (ss * 2) + inter) * 2304));
     store64(j + VP9J_Q, load64(e + VP9E_SCR) + VP9ES_Q + (((ss * 4) + tx) * VP9Q_SIZE));
     var lossless = load64(s + VP9S_LOSSLESS);
-    store64(j + VP9J_BY_MODE, (plane == 0) && (tx < 3) && (lossless == 0));
+    store64(j + VP9J_BY_MODE, (plane == 0) && (tx < 3) && (lossless == 0) && (inter == 0));
     return store64(j + VP9J_TYPE, lossless * VP9X_WHT);
+}
+# The n x n samples at p of a prediction of which only w x h were made, as many as are inside the frame's 8x8: the rest
+# repeats the last ones, as the source's does
+fn vp9_enc_over(p, ps, w, h, n): i64 {
+    var y = 0;
+    while (y < h) {
+        var last = load16(p + (y * ps) + ((w - 1) * 2));
+        var x = w;
+        while (x < n) { store16(p + (y * ps) + (x * 2), last); x = x + 1; }
+        y = y + 1;
+    }
+    while (y < n) { dr_copy(p + (y * ps), p + ((h - 1) * ps), n * 2); y = y + 1; }
+    return 0;
 }
 # The transform at x, y of the block's plane (vp9_enc_job), in fours of samples, by `mode`: predicted, its residue to
 # levels, and these with what they cost to the choice ch; the reconstruction is behind it what it will be. near: where
@@ -360,12 +392,15 @@ fn vp9_enc_step(e, ch, near, x, y, mode, right): i64 {
     var f = load64(j + VP9J_F) + (y * 4 * fs) + (x * 8);
     var above = ch + VP9CH_NEAR + near + x;
     var left = ch + VP9CH_NEAR + 16 + near + y;
-    vp9_intra(p, ps, mode, n, load64(j + VP9J_UP) || (y > 0), load64(j + VP9J_LEFT) || (x > 0), right,
-      (load64(j + VP9J_IN_W) - x) * 4, (load64(j + VP9J_IN_H) - y) * 4, 8);
+    if (load64(j + VP9J_INTER) == 0) {
+        vp9_intra(p, ps, mode, n, load64(j + VP9J_UP) || (y > 0), load64(j + VP9J_LEFT) || (x > 0), right,
+          (load64(j + VP9J_IN_W) - x) * 4, (load64(j + VP9J_IN_H) - y) * 4, 8);
+    }
     var w = (load64(j + VP9J_XS) - x) * 4;   # (what of it is inside the frame)
     var h = (load64(j + VP9J_YS) - y) * 4;
     if (w > n) { w = n; }
     if (h > n) { h = n; }
+    if ((load64(j + VP9J_INTER) != 0) && ((w < n) || (h < n))) { vp9_enc_over(p, ps, w, h, n); }
     var sse = dr_sse(p, ps, f, fs, w, h);
     var type = load64(j + VP9J_TYPE);
     var scan = vp9_scan(tx, 0);
@@ -585,6 +620,9 @@ fn vp9_enc_take(one, two, lev): i64 {
 # What it costs to say the mode of the 4x4 at x, y of the block at work, by the mode: 16 bits each
 fn vp9_enc_mode_costs(e, x, y): i64 {
     var t = load64(e + VP9E_TILE);
+    if (load64(load64(e + VP9E_STATE) + VP9S_INTRA) == 0) {
+        return load64(e + VP9E_MODES) + (vp9_most_tx(load64(t + VP9TL_SIZE)) * 20);
+    }
     var by = vp9_kf_odds(t, load64(t + VP9TL_MI), x, y) - (VP9_T + VP9T_KF_YMODE);
     return VP9_MODE_COST + ((by / 9) * 20);
 }
@@ -736,6 +774,9 @@ fn vp9_enc_chroma(e, one, lev, limit): i64 {
     var m = load64(t + VP9TL_MI);
     var two = scr + VP9ES_UV2;
     var costs = VP9_MODE_COST + VP9EB_UV + (load8(m + VP9MI_MODE) * 20);
+    if (load64(load64(e + VP9E_STATE) + VP9S_INTRA) == 0) {
+        costs = load64(e + VP9E_MODES) + 80 + (load8(m + VP9MI_MODE) * 20);
+    }
     var tx = vp9_uv_tx(load64(t + VP9TL_SIZE), load8(m + VP9MI_TX), 1, 1);
     var next = lev;
     var there = 0;
@@ -784,6 +825,45 @@ fn vp9_enc_chroma(e, one, lev, limit): i64 {
     store8(m + VP9MI_UVMODE, load64(one + VP9CH_MODE));
     return load64(one + VP9CH_J);
 }
+# The error of the reconstruction, of what of the plane that the job is lies inside the frame
+fn vp9_enc_error(e): i64 {
+    var j = load64(e + VP9E_SCR) + VP9ES_JOB;
+    return dr_sse(load64(j + VP9J_P), load64(j + VP9J_PS), load64(j + VP9J_F), load64(j + VP9J_FS),
+      load64(j + VP9J_XS) * 4, load64(j + VP9J_YS) * 4);
+}
+# Where the probability is by which the block says whether it is to be skipped (read_skip( ), 6.4.8)
+fn vp9_enc_skip_odds(e): i64 {
+    var t = load64(e + VP9E_TILE);
+    var ctx = 0;
+    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
+    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    return load64(e + VP9E_STATE) + VP9S_PROBS + VP9P_SKIP + ctx;
+}
+# The block at work predicted from its own picture: its record, its samples, and the choices y and uv, whose levels are
+# from lev to VP9CH_END of uv. J, with VP9E_SSE and VP9E_RATE, of which `here` is what says that it is such a one; or
+# VP9ENC_MOST where that is not below limit
+fn vp9_enc_intra(e, y, uv, lev, here, limit): i64 {
+    var m = load64(load64(e + VP9E_TILE) + VP9TL_MI);
+    var cost = 0;
+    if (load8(m + VP9MI_SIZE) < 3) { cost = vp9_enc_subs(e, y, lev, limit); }
+    else { cost = vp9_enc_luma(e, y, lev, limit); }
+    if (cost == VP9ENC_MOST) { return VP9ENC_MOST; }
+    if (vp9_enc_chroma(e, uv, load64(y + VP9CH_END), limit - cost) == VP9ENC_MOST) { return VP9ENC_MOST; }
+    var p = vp9_enc_skip_odds(e);
+    var sse = load64(y + VP9CH_SSE) + load64(uv + VP9CH_SSE);
+    var rate = load64(y + VP9CH_RATE) + load64(uv + VP9CH_RATE) + vp9_cost0(p);
+    if ((load64(y + VP9CH_ANY) + load64(uv + VP9CH_ANY)) == 0) {   # (nothing says of itself that it has no levels)
+        rate = load64(y + VP9CH_SAY) + load64(uv + VP9CH_SAY) + vp9_cost1(p);
+        store8(m + VP9MI_SKIP, 1);
+        store64(uv + VP9CH_END, lev);
+    }
+    rate = rate + here;
+    cost = vp9_enc_cost(e, sse, rate);
+    if (cost >= limit) { return VP9ENC_MOST; }
+    store64(e + VP9E_SSE, sse);
+    store64(e + VP9E_RATE, rate);
+    return cost;
+}
 # The block of `size` whose first 8x8 is at r, c: decided. Its J, with VP9E_SSE and VP9E_RATE, and all that others see
 # of it is in place: samples, record, grid, contexts, its levels at VP9E_NEXT, which is behind them then. VP9ENC_MOST
 # where that is not below limit, and nothing of it counts
@@ -807,24 +887,10 @@ fn vp9_enc_block(e, r, c, size, limit): i64 {
     if (c > load64(t + VP9TL_COL0)) { store64(t + VP9TL_LEFT, load64(grid - 8)); }
     var y = scr + VP9ES_ONE;
     var uv = scr + VP9ES_UV;
-    var lev = load64(e + VP9E_NEXT);
     var cost = 0;
-    if (size < 3) { cost = vp9_enc_subs(e, y, lev, limit); } else { cost = vp9_enc_luma(e, y, lev, limit); }
+    if (load64(s + VP9S_INTRA) != 0) { cost = vp9_enc_intra(e, y, uv, load64(e + VP9E_NEXT), 0, limit); }
+    else { cost = vp9_enc_either(e, y, uv, load64(e + VP9E_NEXT), limit); }
     if (cost == VP9ENC_MOST) { return VP9ENC_MOST; }
-    if (vp9_enc_chroma(e, uv, load64(y + VP9CH_END), limit - cost) == VP9ENC_MOST) { return VP9ENC_MOST; }
-    var ctx = 0;                              # (read_skip( ), 6.4.8)
-    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
-    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
-    var p = s + VP9S_PROBS + VP9P_SKIP + ctx;
-    var sse = load64(y + VP9CH_SSE) + load64(uv + VP9CH_SSE);
-    var rate = load64(y + VP9CH_RATE) + load64(uv + VP9CH_RATE) + vp9_cost0(p);
-    var none = (load64(y + VP9CH_ANY) + load64(uv + VP9CH_ANY)) == 0;
-    if (none != 0) {                          # (nothing has to say of itself that it has no levels)
-        rate = load64(y + VP9CH_SAY) + load64(uv + VP9CH_SAY) + vp9_cost1(p);
-        store8(m + VP9MI_SKIP, 1);
-    } else { lev = load64(uv + VP9CH_END); }
-    cost = vp9_enc_cost(e, sse, rate);
-    if (cost >= limit) { return VP9ENC_MOST; }
     vp9_enc_near(e, y, 0);
     vp9_enc_near(e, uv, 1);
     var wide = vp9_wide8(size);
@@ -837,9 +903,7 @@ fn vp9_enc_block(e, r, c, size, limit): i64 {
         grid = grid + (cols * 8);
         high = high - 1;
     }
-    store64(e + VP9E_NEXT, lev);
-    store64(e + VP9E_SSE, sse);
-    store64(e + VP9E_RATE, rate);
+    store64(e + VP9E_NEXT, load64(uv + VP9CH_END));
     return cost;
 }
 
@@ -940,6 +1004,16 @@ fn vp9_enc_parts(e, r, c, log, how, say, limit): i64 {
     store64(e + VP9E_RATE, rate);
     return all;
 }
+# Whether the square of 1 << log 8x8 a side, which has just been tried as one block, need not be divided: it is an inter
+# block without residue whose error is next to nothing
+fn vp9_enc_settled(e, log): i64 {
+    var t = load64(e + VP9E_TILE);
+    var m = load64(t + VP9TL_MI);
+    if ((load8(m + VP9MI_REF) == 0) || (load8(m + VP9MI_SKIP) == 0)) { return 0; }
+    if ((load64(e + VP9E_DECIDE) & VP9ENC_DECIDE_FULL) != 0) { return 0; }
+    var f = load32(t + VP9TL_FACTORS + 4);
+    return (load64(e + VP9E_SSE) * 8192) <= (f * f * (96 << (2 * log)));
+}
 # The square at r, c of 1 << log 8x8 a side: the best way to divide it (6.4.3), as vp9_enc_block has it
 fn vp9_enc_square(e, r, c, log, limit): i64 {
     var t = load64(e + VP9E_TILE);
@@ -952,6 +1026,7 @@ fn vp9_enc_square(e, r, c, log, limit): i64 {
     var left = t + VP9TL_LEFT_PART + (r & 7);
     var ctx = (log * 4) + (((load8(left) >> (3 - log)) & 1) * 2) + ((load8(above) >> (3 - log)) & 1);
     var p = VP9_T + VP9T_KF_PART + (ctx * 3);
+    if (load64(s + VP9S_INTRA) == 0) { p = s + VP9S_PROBS + VP9P_PART + (ctx * 3); }
     # the ways there are, a bit each
     var ways = (has_rows && has_cols) | (has_cols << 1) | (has_rows << 2) | 8;
     if (log == 0) { if ((decide & VP9ENC_DECIDE_SUB) == 0) { ways = 1; } }
@@ -993,6 +1068,7 @@ fn vp9_enc_square(e, r, c, log, limit): i64 {
                 end = lev + len;
                 if (ways != 0) { vp9_enc_keep(e, r, c, log, 0); }
             }
+            if ((how == 0) && (cost != VP9ENC_MOST)) { if (vp9_enc_settled(e, log) != 0) { ways = 0; } }
             if (ways != 0) { vp9_enc_context(e, r, c, 1 << log, &was, 1); }
         }
         i = i + 1;
@@ -1097,6 +1173,7 @@ fn vp9_enc_choose(s, large): i64 {
         if (saved <= flags) { dr_copy(p + VP9P_COEF + (size * 576), &was, 576); }
         size = size + 1;
     }
+    if (load64(s + VP9S_INTRA) == 0) { return vp9_enc_choose_p(s); }
     return 0;
 }
 # ...those that the frame is written by. DR_OK, or DR_ERR_OOM
@@ -1161,12 +1238,16 @@ fn vp9_enc_level(e): i64 {
     return level;
 }
 
-# What the frame says of itself but for its probabilities and the filter's level: a key frame that is shown, of profile
-# 0, which every later one may refer to. What is not set here is 0, as vp9_state_init left it: no colour space is named,
-# no deltas, no segments
-fn vp9_enc_header(e): i64 {
+# What the frame says of itself but for its probabilities and the filter's level: one that is shown, of profile 0;
+# key: whether it is a key frame, which every later one may refer to. What is not set here is 0, as vp9_state_init
+# left it: no colour space is named, no deltas, no segments
+fn vp9_enc_header(e, key): i64 {
     var s = load64(e + VP9E_STATE);
     var q = load64(e + VP9E_Q);
+    store64(s + VP9S_LAST_TYPE, load64(s + VP9S_TYPE));
+    store64(s + VP9S_CLEAR_MAP, 0);
+    store64(s + VP9S_TYPE, VP9_KEY_FRAME);
+    if (key == 0) { store64(s + VP9S_TYPE, VP9_NON_KEY_FRAME); }
     store64(s + VP9S_SHOW, 1);
     store64(s + VP9S_DEPTH, 8);
     store64(s + VP9S_SSX, 1);
@@ -1175,11 +1256,20 @@ fn vp9_enc_header(e): i64 {
     store64(s + VP9S_H, load64(e + VP9E_H));
     store64(s + VP9S_RENDER_W, load64(e + VP9E_W));
     store64(s + VP9S_RENDER_H, load64(e + VP9E_H));
-    store64(s + VP9S_INTRA, 1);
+    store64(s + VP9S_INTRA, key);
     store64(s + VP9S_REFRESH, 255);
+    store64(s + VP9S_FILTER, 0);
+    store64(s + VP9S_HP, 0);
+    dr_fill(s + VP9S_INDEX, 0, 24);
+    if (key == 0) {
+        vp9_enc_refer(e);
+        store64(s + VP9S_FILTER, 4);          # (each block says its own)
+        store64(s + VP9S_HP, q < VP9ENC_FINE);
+        store64(s + VP9S_FITS, 14);           # (all three references are of this size)
+    }
     vp9_image_size(s);
     store64(s + VP9S_REFRESH_CTX, 1);
-    vp9_past_independence(s);
+    if (key != 0) { vp9_past_independence(s); }
     store64(s + VP9S_SHARP, load64(e + VP9E_SHARP));
     store64(s + VP9S_Q, q);
     store64(s + VP9S_LOSSLESS, q == 0);
@@ -1213,6 +1303,11 @@ fn vp9_enc_weights(e): i64 {
     }
     store64(e + VP9E_LAM, (load32(f + 4) * load32(f + 4) * VP9ENC_LAMBDA) >> 4);
     store64(e + VP9E_ROOT, dr_root(load64(e + VP9E_LAM)));
+    if (load64(s + VP9S_INTRA) == 0) {
+        vp9_enc_p_modes(e, load64(e + VP9E_MODES));
+        vp9_me_costs(load64(e + VP9E_MVC), s + VP9S_PROBS + VP9P_MV_JOINT);
+        vp9_inter_refs(t);
+    }
     return vp9_costs_set(load64(e + VP9E_COSTS), s + VP9S_PROBS + VP9P_COEF);
 }
 # The superblocks of the frame, tile by tile
@@ -1247,7 +1342,9 @@ fn vp9_enc_frame(e, out, out_len): i64 {
     var d = load64(e + VP9E_DEC);
     var w = load64(e + VP9E_WHOLE);
     var s = load64(e + VP9E_STATE);
-    vp9_enc_header(e);
+    var key = vp9_enc_key_due(e);
+    vp9_enc_header(e, key);
+    if (key != 0) { store64(e + VP9E_GOLD, 1); store64(e + VP9E_HINTS, 0); store64(e + VP9E_HINTS + 8, 0); }
     var err = vp9_dec_place(d);
     if (err == DR_OK) { err = vp9_dec_frame_take(d); }
     if (err != DR_OK) { return err; }
@@ -1269,6 +1366,9 @@ fn vp9_enc_frame(e, out, out_len): i64 {
     vp9_refresh_probs(s);
     vp9_refresh_slots(s, f);
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
+    store64(e + VP9E_ISKEY, key);
+    store64(e + VP9E_FORCE, 0);
+    store64(e + VP9E_SINCE, (load64(e + VP9E_SINCE) * (1 - key)) + 1);
     return DR_OK;
 }
 
@@ -1279,7 +1379,7 @@ fn vp9_enc_frame(e, out, out_len): i64 {
 # *out_err.
 fn vp9_encoder_new(q, decide, out_err): i64 {
     store64(out_err, DR_ERR_BOUNDS);
-    if ((q < 0) || (q > 255) || (decide < 0) || (decide > VP9ENC_DECIDE_MOST)) { return 0; }
+    if ((q < 0) || (q > 255) || (decide < 0) || ((decide & (0 - 1 - VP9ENC_DECIDE_MOST)) != 0)) { return 0; }
     store64(out_err, DR_ERR_OOM);
     if (vp9_enc_tables() != DR_OK) { return 0; }
     var e = dr_alloc_keep(VP9E_SIZE);
@@ -1293,8 +1393,12 @@ fn vp9_encoder_new(q, decide, out_err): i64 {
     store64(e + VP9E_WHOLE, dr_alloc_keep(VP9F_SIZE));
     store64(e + VP9E_COSTS, dr_alloc_keep(VP9EB_COSTS));
     store64(e + VP9E_SCR, dr_alloc_keep(VP9ES_SIZE));
+    store64(e + VP9E_MVC, dr_alloc_keep(VP9MC_SIZE));
+    store64(e + VP9E_MODES, dr_alloc_keep(280));
+    store64(e + VP9E_REFS, 3);
     if ((load64(e + VP9E_ARENA) == 0) || (load64(e + VP9E_DEC) == 0) || (load64(e + VP9E_WHOLE) == 0)) { return 0; }
     if ((load64(e + VP9E_COSTS) == 0) || (load64(e + VP9E_SCR) == 0)) { return 0; }
+    if ((load64(e + VP9E_MVC) == 0) || (load64(e + VP9E_MODES) == 0)) { return 0; }
     dr_fill(load64(e + VP9E_SCR), 0, VP9ES_SIZE);
     var w = load64(e + VP9E_WHOLE);
     dr_fill(w, 0, VP9F_SIZE);
@@ -1331,6 +1435,30 @@ fn vp9_encoder_set_loop_filter(e, level, sharpness): i64 {
     store64(e + VP9E_SHARP, sharpness);
     return DR_OK;
 }
+# How many pictures a block may be predicted from: 1, the last one; 2, the golden one too, which is the last key frame,
+# or a later frame, a new one every VP9ENC_GOLDEN; 3, the default, altref too, the golden one before
+fn vp9_encoder_set_refs(e, n): i64 {
+    if ((e == 0) || (n < 1) || (n > 3)) { return DR_ERR_BOUNDS; }
+    store64(e + VP9E_REFS, n);
+    return DR_OK;
+}
+# A key frame every n frames at least; 0, the default: none behind the first
+fn vp9_encoder_set_key_interval(e, n): i64 {
+    if ((e == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
+    store64(e + VP9E_KEYINT, n);
+    return DR_OK;
+}
+# The next frame is a key frame
+fn vp9_encoder_force_key(e): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    store64(e + VP9E_FORCE, 1);
+    return DR_OK;
+}
+# Whether the last frame was one
+fn vp9_encoder_last_key(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + VP9E_ISKEY);
+}
 # What stopped it, DR_OK when nothing has; how many frames it has coded
 fn vp9_encoder_err(e): i64 {
     if (e == 0) { return DR_ERR_BOUNDS; }
@@ -1341,9 +1469,10 @@ fn vp9_encoder_count(e): i64 {
     return load64(e + VP9E_COUNT);
 }
 # How many blocks the last frame has of the size k (VP9MI_SIZE: 0 4x4, 1 4x8, 2 8x4, 3 8x8, 4 8x16 ... 12 64x64); and of
-# them, k - 13 being the transform size, 0 4x4 to 3 32x32, those with luma's of it; 17: those with no coefficient
+# them, k - 13 being the transform size, 0 4x4 to 3 32x32, those with luma's of it; 17: those with no coefficient;
+# 18, 19 and 20: those predicted from the last picture, the golden one and altref
 fn vp9_encoder_blocks(e, k): i64 {
-    if ((e == 0) || (k < 0) || (k > 17) || (vp9_encoder_count(e) == 0)) { return 0; }
+    if ((e == 0) || (k < 0) || (k > 20) || (vp9_encoder_count(e) == 0)) { return 0; }
     var s = load64(e + VP9E_STATE);
     var t = load64(e + VP9E_TILE);
     var n = load64(s + VP9S_COLS) * load64(s + VP9S_ROWS);
@@ -1354,7 +1483,8 @@ fn vp9_encoder_blocks(e, k): i64 {
         if (load64(load64(t + VP9TL_GRID) + (i * 8)) == m) {   # (each is counted where it begins)
             if (k < 13) { many = many + (load8(m + VP9MI_SIZE) == k); }
             elif (k < 17) { many = many + (load8(m + VP9MI_TX) == (k - 13)); }
-            else { many = many + load8(m + VP9MI_SKIP); }
+            elif (k < 18) { many = many + load8(m + VP9MI_SKIP); }
+            else { many = many + (load8(m + VP9MI_REF) == (k - 17)); }
         }
         i = i + 1;
     }
