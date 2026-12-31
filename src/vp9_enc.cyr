@@ -1,5 +1,5 @@
 # @public — drishti VP9: THE ENCODER (0.11.6): a picture in, a VP9 frame out, and the picture that every decoder makes
-# of it. Key frames, profile 0.
+# of it. Profile 0. Key frames are here, and all that they share with inter frames, whose own is in src/vp9_enc_p.cyr.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr, src/metric.cyr and the
 # whole of VP9 before it. Every symbol carries the vp9_ prefix: vp9_encoder_* is the interface, vp9_enc_* the rest.
@@ -21,6 +21,7 @@
 #   VP9ENC_DECIDE_Y      the luma mode, of the ten
 #   VP9ENC_DECIDE_UV     the chroma mode
 #   VP9ENC_DECIDE_LOOP   the loop filter's level, the one of those tried that leaves the least error
+#   VP9ENC_DECIDE_P      which blocks come from earlier pictures, and how; without it every frame is a key frame
 #   VP9ENC_DECIDE_FULL   (not in VP9ENC_DECIDE_ALL) weigh every mode with every transform size, which takes more than
 #                        twice the time and saves some 0.6% of the bits
 #
@@ -71,7 +72,7 @@ enum Vp9Enc {
     VP9E_ERR    = 0;      # what stopped it
     VP9E_Q      = 8;      # base_q_idx of the frames coded next, 0 to 255
     VP9E_DECIDE = 16;
-    VP9E_COUNT  = 24;     # frames coded
+    VP9E_COUNT  = 24;     # pictures coded, and shown
     VP9E_W      = 32;     # the first picture's size, every later one's; 0 before it
     VP9E_H      = 40;
     VP9E_LEVEL  = 48;     # the loop filter's level, -1: the encoder's choice
@@ -107,7 +108,8 @@ enum Vp9Enc {
     VP9E_LEFT   = 480;
     VP9E_AHEADQ = 488;    # the quantizer index of such a picture, -1: that of the others
     VP9E_HIDDEN = 496;    # 1 when the last call coded one
-    VP9E_SIZE   = 504;
+    VP9E_AGE    = 504;    # frames shown since there was a new golden picture
+    VP9E_SIZE   = 512;
 }
 # The scratch of the search
 enum Vp9EncScr {
@@ -1244,8 +1246,8 @@ fn vp9_enc_level(e): i64 {
     return level;
 }
 
-# What the frame says of itself but for its probabilities and the filter's level: one that is shown, of profile 0;
-# key: whether it is a key frame, which every later one may refer to. What is not set here is 0, as vp9_state_init
+# What the frame says of itself but for its probabilities and the filter's level, of profile 0; key: whether it is a key
+# frame, which every later one may refer to; show: whether it is shown. What is not set here is 0, as vp9_state_init
 # left it: no colour space is named, no deltas, no segments
 fn vp9_enc_header(e, key, show): i64 {
     var s = load64(e + VP9E_STATE);
@@ -1353,12 +1355,12 @@ fn vp9_enc_frame(e, show, out, out_len): i64 {
     vp9_enc_header(e, key, show);
     if (key != 0) {
         store64(e + VP9E_GOLD, 1);
+        store64(e + VP9E_AGE, 0);
         store64(e + VP9E_AHEAD, 0);
         store64(e + VP9E_LEFT, 0);
         store64(e + VP9E_HINTS, 0);
         store64(e + VP9E_HINTS + 8, 0);
     }
-    store64(e + VP9E_BESTREF, 1);
     var err = vp9_dec_place(d);
     if (err == DR_OK) { err = vp9_dec_frame_take(d); }
     if (err != DR_OK) { return err; }
@@ -1382,6 +1384,7 @@ fn vp9_enc_frame(e, show, out, out_len): i64 {
     store64(d + VP9D_TURN, 1 - load64(d + VP9D_TURN));
     if (show == 0) { return DR_OK; }
     store64(e + VP9E_LEFT, load64(e + VP9E_LEFT) - 1);
+    store64(e + VP9E_AGE, load64(e + VP9E_AGE) + 1);
     store64(e + VP9E_ISKEY, key);
     store64(e + VP9E_FORCE, 0);
     store64(e + VP9E_SINCE, (load64(e + VP9E_SINCE) * (1 - key)) + 1);
@@ -1560,9 +1563,9 @@ fn vp9_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
 }
 # The same, with a picture that is shown later, n pictures behind src: it is coded first and hidden, so that this one
 # and those until then may be predicted from it as from the past ones; the two are one chunk, a superframe (Annex B).
-# When its turn comes it is handed in as src, like every other, and takes a few percent of that. later 0: none. Nor is it
-# coded where src is a key frame, or where fewer than three pictures may be referred to: vp9_encoder_last_ahead says
-# so
+# When its turn comes it is handed in as src, like every other, and is little more than a reference to it. later 0:
+# none. Nor is it coded where src is a key frame, or where fewer than three pictures may be referred to:
+# vp9_encoder_last_ahead says so
 fn vp9_encoder_encode_ahead(e, src, later, n, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     if (out_recon != 0) { store64(out_recon, 0); }

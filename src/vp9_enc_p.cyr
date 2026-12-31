@@ -11,11 +11,11 @@
 #      altref is one of them, the mean of two pictures, the last and altref, and golden and altref, by the same four
 #      modes, each with both pictures' vectors. Each is guessed at, as an intra mode is (vp9_enc_rank): the absolute
 #      transformed differences of luma as a decoder predicts it by the filter EIGHTTAP, and what it costs to say.
-#   2. The VP9ENC_VECTORS best of them are weighed in full. First the filter, of the three (EIGHTTAP, _SMOOTH, _SHARP),
-#      in the same way; where the vectors are of whole samples the one that is cheapest to say. Then the residue: the
-#      transform size as for an intra block, from the largest down until one brings nothing better, by luma; chroma
-#      with what follows from it; and without any residue, where the block says that it is to be skipped, unless a
-#      lossless frame would lose something by it.
+#   2. The VP9ENC_VECTORS best of them, no two alike, are weighed in full. First the filter, of the three (EIGHTTAP,
+#      _SMOOTH, _SHARP), in the same way; where the vectors are of whole samples the one that is cheapest to say. Then
+#      the residue: the transform size as for an intra block, from the largest down until one brings nothing better, by
+#      luma; chroma with what follows from it; and without any residue, where the block says that it is to be skipped,
+#      unless a lossless frame would lose something by it.
 #   3. The block as an intra one, as in a key frame but by what modes cost here: unless the best has no residue, or the
 #      differences of the best intra mode come to more than VP9ENC_OWN eighths of the first vector's guess.
 # The least J is it, the first of those that are as good.
@@ -30,9 +30,10 @@
 # VP9ENC_DECIDE_FULL lifts these limits: how far whole samples may be behind, how far intra modes, a small block's one
 # picture, and this.
 #
-# WHAT IT IS PREDICTED FROM: the last picture; the golden one, which is every VP9ENC_GOLDEN-th from the last key frame
-# on; and altref: the golden one before that, or a picture that is coded ahead of its turn (vp9_encoder_encode_ahead)
-# until it has been shown, and so long golden stays the same.
+# WHAT IT IS PREDICTED FROM: the last picture; the golden one, which is the last key frame, then every
+# VP9ENC_GOLDEN-th frame behind the one before; and altref, which is the golden one before that. A picture that is
+# coded ahead of its turn (vp9_encoder_encode_ahead) is altref in its place, and until it is shown no other becomes
+# golden: that one does, or the first behind it that is VP9ENC_GOLDEN frames from the last.
 
 enum Vp9EncPConst {
     VP9ENC_VECTORS = 2;
@@ -287,23 +288,6 @@ fn vp9_enc_moved(e, near, y, uv, lev, limit): i64 {
     store64(e + VP9E_RATE, none);
     return cost;
 }
-# How far luma's w x h samples that begin x, y samples into the block at work lie from what the vector v predicts of
-# them out of the picture ref, by the filter EIGHTTAP
-fn vp9_enc_part(e, ref, x, y, w, h, v): i64 {
-    var t = load64(e + VP9E_TILE);
-    var s = load64(e + VP9E_STATE);
-    var j = load64(e + VP9E_SCR) + VP9ES_JOB;
-    var r = load64(t + VP9TL_ROW);
-    var c = load64(t + VP9TL_COL);
-    var ps = load64(j + VP9J_PS);
-    var p = load64(j + VP9J_P) + (y * ps) + (x * 2);
-    vp9_mc(t + VP9TL_REFS + ((ref - 1) * VP9RF_SIZE), 0,
-      (((c * 8) + x) << 4) + vp9_mv_kept(vp9_mv_col(v), c, 1, load64(s + VP9S_COLS), 0),
-      (((r * 8) + y) << 4) + vp9_mv_kept(vp9_mv_row(v), r, 1, load64(s + VP9S_ROWS), 0),
-      16, 16, w, h, VP9_T + VP9T_FILTERS, p, ps, 0, 8, load64(t + VP9TL_MC));
-    return vp9_me_satd(load64(j + VP9J_F) + (y * load64(j + VP9J_FS)) + (x * 2), load64(j + VP9J_FS), p, ps, w, h,
-      DR_MOST);
-}
 # The small block at work into the picture ref: the vector of each of its parts into its record; what it seems to cost
 fn vp9_enc_small(e, ref): i64 {
     var t = load64(e + VP9E_TILE);
@@ -349,7 +333,7 @@ fn vp9_enc_small(e, ref): i64 {
                 store64(w + VP9W_COST, 0);
                 vp9_write_inter_mode(w, t, ctx, mode);
                 if (mode == 13) { vp9_write_mv(w, t, mv, best); }
-                var far = vp9_enc_part(e, ref, x * 4, y * 4, across * 4, down * 4, mv);
+                var far = vp9_me_far(me, vp9_mv_row(mv), vp9_mv_col(mv), DR_MOST);
                 var seems = vp9_enc_seems(e, far, load64(w + VP9W_COST));
                 if (seems < least) { least = seems; it = i; }
                 i = i + 1;
@@ -441,6 +425,7 @@ fn vp9_enc_either(e, y, uv, lev, limit): i64 {
             if (load64(&all + (k * VP9N_SIZE) + VP9N_J) < load64(n + VP9N_J)) { n = &all + (k * VP9N_SIZE); }
             k = k + 1;
         }
+        if (load64(n + VP9N_J) == VP9ENC_MOST) { break; }   # (there is no other)
         ref = load64(n + VP9N_REF);
         if (i == 0) { seems = load64(n + VP9N_J); }
         if (small != 0) { dr_copy(m, e + VP9E_SMALL + (ref * VP9MI_BYTES), VP9MI_BYTES); }
@@ -448,7 +433,15 @@ fn vp9_enc_either(e, y, uv, lev, limit): i64 {
             if (i == 0) { store64(e + VP9E_BESTREF, ref & 255); }
             vp9_enc_vector(m, ref, load64(n + VP9N_MODE), load64(n + VP9N_MV));
         }
-        store64(n + VP9N_J, VP9ENC_MOST);
+        var pair = load64(n + VP9N_MV);
+        k = 0;
+        while (k < many) {                    # (whoever says the same by another mode would predict the same, for more)
+            var other = &all + (k * VP9N_SIZE);
+            if ((load64(other + VP9N_REF) == ref) && (load64(other + VP9N_MV) == pair)) {
+                store64(other + VP9N_J, VP9ENC_MOST);
+            }
+            k = k + 1;
+        }
         var cost = vp9_enc_moved(e, &v, y, uv, next, limit);
         if (cost < limit) {
             limit = cost;
@@ -496,10 +489,8 @@ fn vp9_enc_p_modes(e, c): i64 {
     var w = load64(e + VP9E_SCR) + VP9ES_W;
     var p = load64(e + VP9E_STATE) + VP9S_PROBS;
     var i = 0;
-    while (i < 140) {
-        var odds = p + VP9P_YMODE + ((i / 10) * 9);
-        if (i > 39) { odds = p + VP9P_UVMODE + (((i / 10) - 4) * 9); }
-        store16(c + (i * 2), vp9_me_tree(w, VP9TR_INTRA_MODE, odds, i % 10));
+    while (i < 140) {                         # (VP9P_UVMODE is right behind VP9P_YMODE)
+        store16(c + (i * 2), vp9_me_tree(w, VP9TR_INTRA_MODE, p + VP9P_YMODE + ((i / 10) * 9), i % 10));
         i = i + 1;
     }
     return 0;
@@ -549,21 +540,21 @@ fn vp9_enc_key_due(e): i64 {
 }
 # What an inter frame says of the pictures that it refers to, and which slots it goes into (8.10). Slot 0 is the last
 # picture's, 1 and 2 are the golden one's and the one's before it, by turns, and 3 that of a picture that is coded ahead
-# of its turn (show 0), which is altref until it has been shown and there is another golden one
+# of its turn (show 0), which is altref until there is another golden one
 fn vp9_enc_refer(e, show): i64 {
     var s = load64(e + VP9E_STATE);
     var golden = load64(e + VP9E_GOLD);
     var other = 3 - golden;
-    store64(s + VP9S_INDEX, 0);
-    store64(s + VP9S_INDEX + 8, golden);
+    store64(s + VP9S_INDEX + 8, golden);      # (the last one's is 0 already)
     store64(s + VP9S_INDEX + 16, other);
     store64(s + VP9S_REFRESH, 1 << 3);
     if (show != 0) {
         if (load64(e + VP9E_AHEAD) != 0) { store64(s + VP9S_INDEX + 16, 3); }
         store64(s + VP9S_REFRESH, 1);
-        if (((load64(e + VP9E_SINCE) % VP9ENC_GOLDEN) == 0) && (load64(e + VP9E_LEFT) <= 0)) {
+        if ((load64(e + VP9E_AGE) >= VP9ENC_GOLDEN) && (load64(e + VP9E_LEFT) <= 0)) {
             store64(s + VP9S_REFRESH, 1 | (1 << other));
             store64(e + VP9E_GOLD, other);
+            store64(e + VP9E_AGE, 0);
             store64(e + VP9E_AHEAD, 0);
         }
     }

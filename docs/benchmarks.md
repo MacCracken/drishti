@@ -261,7 +261,7 @@ prediction is the largest part still: what is left to gain there is SIMD's, whic
 
 Measured by [`scripts/vpx-bench.py`](../scripts/vpx-bench.py) (`make bench-vpx`), which anyone can re-run: some two minutes, with ffmpeg, libvpx as
 `scripts/refs/vpx_ref.py build` makes it, and the streams that `make conformance-vp8` and `-vp9` fetch. The program it times is
-[`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). Both have an encoder by now (0.11.5, 0.11.6), which are measured with 0.11.8, when they have rate control.
+[`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). Both have an encoder by now (0.11.5; 0.11.6 and 0.11.7), which are measured with 0.11.8, when they have rate control.
 
 **The short version:** over all of libvpx's own test streams drishti takes 1.43 times the CPU time of libvpx without its SIMD for VP8, and 1.22 times
 for VP9, one thread each. Beside ffmpeg's decoders, which have SIMD, it takes 0.45 and 1.42 times theirs; VP8's streams are so small that much of ffmpeg's

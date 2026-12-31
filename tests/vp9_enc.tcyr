@@ -40,8 +40,14 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
         return 60 + (120 * ((((x * (a - 4)) + (y * (b - 2)) + 4096) >> 3) & 1)) + (mix(x, y, s + (7 * k)) & 7);
     }
     if (kind == 8) { return 40 + (60 * (((x >> (5 - half)) + seed) & 3)) + (mix(x, y, s + (7 * k)) & 3); }
+    if (kind == 11) {
+        half = p > 0;
+        var dx = (x << half) - 10 - (k * (1 + (seed % 45)));
+        var dy = (y << half) - 12 - (k * (seed % 19));
+        return 255 - least(((dx * dx) + (dy * dy)) >> 3, 215);
+    }
     if (kind == 9) {
-        var one = (k > 0) && (mix(x, y, s + (7 * k)) == 9) && (mix(y, x, s + k) < 80);
+        var one = (k > 0) && (mix(x, y, s + (7 * k)) == 9) && (mix(y, x, s + k) < 16);
         return least(40 + (x * a) + (y * b), 200) + one;
     }
     var u = (4 * x) + (k * (((seed % 23) - 11) >>> half)) + 4096;
@@ -234,6 +240,48 @@ fn ve_choice(seed, mode, sum): i64 {
     return 0;
 }
 
+# ...and of the probabilities that a key frame has not: rows of counts, by the same rule, then all of them
+fn ve_choice_p(seed, sum): i64 {
+    var s = alloc(VP9S_SIZE);
+    dr_fill(s, 0, VP9S_SIZE);
+    dr_copy(s + VP9S_PROBS, VP9_T + VP9T_DEFAULT, VP9P_SIZE);
+    var x = 7;
+    var turn = 0;
+    while (turn < 2) {
+        var row = 300;
+        var i = 0;
+        while (i < 8) {
+            var sets = load8("\x07\x04\x04\x0A\x05\x05\x04\x10" + i);
+            var leaves = load8("\x04\x03\x02\x02\x02\x02\x0A\x04" + i);
+            var c = VP9C_INTER_MODE;
+            var p = VP9P_INTER_MODE;
+            if (i == 1) { c = VP9C_FILTER; p = VP9P_FILTER; }
+            if (i == 2) { c = VP9C_IS_INTER; p = VP9P_IS_INTER; }
+            if (i == 3) { c = VP9C_SINGLE_REF; p = VP9P_SINGLE_REF; }
+            if (i == 4) { c = VP9C_COMP_MODE; p = VP9P_COMP_MODE; }
+            if (i == 5) { c = VP9C_COMP_REF; p = VP9P_COMP_REF; }
+            if (i == 6) { c = VP9C_YMODE; p = VP9P_YMODE; }
+            if (i == 7) { c = VP9C_PART; p = VP9P_PART; }
+            var k = 0;
+            while ((k < (sets * leaves)) && (turn == 0)) {
+                store32(s + VP9S_COUNTS + c + (k * 4), times(row + (k / leaves), k % leaves, seed));
+                k = k + 1;
+            }
+            while ((k < (sets * (leaves - 1))) && (turn == 1)) {
+                x = fold(x, load8(s + VP9S_PROBS + p + k));
+                k = k + 1;
+            }
+            row = row + sets;
+            i = i + 1;
+        }
+        if (turn == 0) { vp9_enc_choose_p(s); }
+        turn = turn + 1;
+    }
+    assert_eq(x, sum, "...and those of inter frames");
+    Choices = Choices + 1;
+    return 0;
+}
+
 # What a transform's tokens cost by the table is what the bools cost that say them, for every size, every kind of level
 # and wherever they end
 fn costs() {
@@ -381,6 +429,10 @@ fn vectors() {
     vp9_me_window(m, t, vp9_mv_of(100, 5));
     ends = (load64(m + VP9ME_LOC) == (0 - 16368)) + (load64(m + VP9ME_HIC) == 16376);
     assert_eq(ends, 2, "...on either side");
+    vp9_me_window(m, t, vp9_mv_of(0, 0 - 100));
+    ends = (load64(m + VP9ME_LOC) == (0 - 16376)) + (load64(m + VP9ME_HIC) == 16272);
+    vp9_me_window(m, t, vp9_mv_of(0, 100));
+    assert_eq(ends + (load64(m + VP9ME_LOC) == (0 - 16272)) + (load64(m + VP9ME_HIC) == 16376), 4, "whichever is less");
     store64(t + VP9TL_COL, 990);
     vp9_me_window(m, t, 0);
     ends = (load64(m + VP9ME_HIC) == 640) + vp9_me_inside(m, 2048, 640) + vp9_me_inside(m, 0 - 768, 0 - 16376);
@@ -572,6 +624,24 @@ fn refusals() {
     }
     assert_eq(no, 20, "a later picture none pictures later, wider, past 255, higher, or of another format");
     assert_eq(vp9_encoder_count(e) + vp9_encoder_err(e), 1, "...and nothing has changed");
+    # behind a refusal not a bit of the encoder is another one: what was asked for and what was done last hold
+    var was = alloc(VP9E_SIZE);
+    vp9_encoder_encode_ahead(e, good, good, 7, &len, 0, &err);
+    vp9_encoder_force_key(e);
+    dr_copy(was, e, VP9E_SIZE);
+    no = (vp9_encoder_encode(e, 0, &len, 0, &err) == 0) + (vp9_encoder_encode(e, other, &len, 0, &err) == 0);
+    no = no + (vp9_encoder_encode(e, past, &len, 0, &err) == 0);
+    no = no + (vp9_encoder_encode_ahead(e, good, other, 2, &len, 0, &err) == 0);
+    no = no + (vp9_encoder_encode_ahead(e, good, good, 0, &len, 0, &err) == 0);
+    no = no + (vp9_encoder_set_q(e, 256) == DR_ERR_BOUNDS) + (vp9_encoder_set_refs(e, 4) == DR_ERR_BOUNDS);
+    no = no + (vp9_encoder_set_ahead_q(e, 256) == DR_ERR_BOUNDS) + (vp9_encoder_set_tiles(e, 7, 0) == DR_ERR_BOUNDS);
+    no = no + (vp9_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS);
+    no = no + (vp9_encoder_set_loop_filter(e, 64, 0) == DR_ERR_BOUNDS);
+    assert_eq(no, 11, "eleven refusals");
+    assert_eq(memeq(was, e, VP9E_SIZE) + vp9_encoder_last_ahead(e), 2, "...which leave everything as it was");
+    vp9_encoder_encode(e, good, &len, 0, &err);
+    assert_eq(vp9_encoder_last_key(e), 1, "...the key frame that was asked for, too");
+    assert_eq(load64(e + VP9E_HINTS) | load64(e + VP9E_HINTS + 8), 0, "behind which no vector is known");
     no = 0;
     i = 0;
     var area = 0;
@@ -645,9 +715,12 @@ fn defaults() {
     test_group("defaults, and settings between pictures");
     var err = 0;
     var src = dr_frame_new(40, 32, 3, 1, 1, 8, 0, &err);
+    var later = dr_frame_new(40, 32, 3, 1, 1, 8, 0, &err);
     var one = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);
     var two = vp9_encoder_new(9, VP9ENC_DECIDE_ALL, &err);
     var set = vp9_encoder_set_tiles(two, 0, 0) + vp9_encoder_set_loop_filter(two, 0 - 1, 0);
+    set = set + vp9_encoder_set_refs(two, 3) + vp9_encoder_set_key_interval(two, 0);
+    set = set + vp9_encoder_set_ahead_q(two, 0 - 1);
     assert_eq(set + vp9_encoder_set_q(two, 80), DR_OK, "all of them said");
     var same = 0;
     var len = 0;
@@ -657,9 +730,10 @@ fn defaults() {
     var n = 0;
     while (k < 3) {
         picture(src, 36, 4, k);
-        a = vp9_encoder_encode(one, src, &len, 0, &err);
+        picture(later, 36, 4, k + 2);
+        a = vp9_encoder_encode_ahead(one, src, later, 2, &len, 0, &err);
         n = len;
-        b = vp9_encoder_encode(two, src, &len, 0, &err);
+        b = vp9_encoder_encode_ahead(two, src, later, 2, &len, 0, &err);
         if (n == len) { same = same + memeq(a, b, n); }
         k = k + 1;
     }
@@ -984,7 +1058,7 @@ fn main() {
     ranks();
     odds();
     ve_choices();
-    assert_eq(Choices, 8, "eight sets of counts");
+    assert_eq(Choices, 12, "eight sets of counts, and four");
     refusals();
     sides();
     defaults();

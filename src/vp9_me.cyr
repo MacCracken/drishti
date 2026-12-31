@@ -30,7 +30,6 @@ enum Vp9MeConst {
     VP9ME_SUB  = 2;
     VP9ME_LONG = 16376;                 # 2047 samples
     VP9ME_MOST = 4611686018427387904;   # 2^62: no candidate yet
-    VP9ME_HAND = 8;                     # vectors handed over at most
 }
 # What the vectors' differences cost by a frame's probabilities (VP9MC_SIZE bytes), 1/256 of a bit, 16 bits each
 enum Vp9MvCost {
@@ -62,7 +61,7 @@ enum Vp9Me {
     VP9ME_LOC  = 136;
     VP9ME_HIC  = 144;
     VP9ME_N    = 152;    # the vectors handed over: how many, and they, 32 bits each (vp9_mv_of)
-    VP9ME_V    = 160;
+    VP9ME_V    = 160;    # [ 4 ]
     VP9ME_ROW  = 192;    # the best one, and its cost
     VP9ME_COL  = 200;
     VP9ME_J    = 208;
@@ -174,10 +173,9 @@ fn vp9_me_inside(m, row, col): i64 {
     if ((row < load64(m + VP9ME_LOR)) || (row > load64(m + VP9ME_HIR))) { return 0; }
     return (col >= load64(m + VP9ME_LOC)) && (col <= load64(m + VP9ME_HIC));
 }
-# One more vector to begin from
+# One more vector to begin from, the fourth at most
 fn vp9_me_hand(m, v): i64 {
     var n = load64(m + VP9ME_N);
-    if (n == VP9ME_HAND) { return 0; }
     store32(m + VP9ME_V + (n * 4), v);
     return store64(m + VP9ME_N, n + 1);
 }
@@ -215,12 +213,17 @@ fn vp9_me_satd(a, as, b, bs, w, h, most): i64 {
     }
     return sum;
 }
-# The luma that a decoder predicts of the block by the vector row, col and a filter (VP9MI_FILTER), at VP9ME_TO
-fn vp9_me_predict(m, row, col, filter): i64 {
-    return vp9_mc(load64(m + VP9ME_REF), 0, (load64(m + VP9ME_X) * 16) + (col * 2),
-      (load64(m + VP9ME_Y) * 16) + (row * 2), 16, 16, load64(m + VP9ME_W), load64(m + VP9ME_H),
-      VP9_T + VP9T_FILTERS + (filter * 1024), load64(m + VP9ME_TO), load64(m + VP9ME_TS), 0, 8,
-      load64(m + VP9ME_WORK));
+# How far the block lies from the luma that a decoder predicts of it by the vector row, col and the filter EIGHTTAP,
+# by transformed differences, at VP9ME_TO; or `most` or more. (A vector that a decoder would cut (8.5.2.2) is not cut
+# here: it predicts the same, for past the picture's edges all is alike)
+fn vp9_me_far(m, row, col, most): i64 {
+    var to = load64(m + VP9ME_TO);
+    var ts = load64(m + VP9ME_TS);
+    var w = load64(m + VP9ME_W);
+    var h = load64(m + VP9ME_H);
+    vp9_mc(load64(m + VP9ME_REF), 0, (load64(m + VP9ME_X) * 16) + (col * 2), (load64(m + VP9ME_Y) * 16) + (row * 2),
+      16, 16, w, h, VP9_T + VP9T_FILTERS, to, ts, 0, 8, load64(m + VP9ME_WORK));
+    return vp9_me_satd(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), to, ts, w, h, most);
 }
 
 # The vector row, col, tried: 1 where it is the best now. A whole one by SAD (whole 1), any by SATD of its prediction
@@ -246,9 +249,7 @@ fn vp9_me_try(m, row, col, whole): i64 {
         }
         j = vp9_me_sad(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), at, rs, w, h, most);
     } else {
-        vp9_me_predict(m, row, col, 0);
-        j = vp9_me_satd(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), load64(m + VP9ME_TO), load64(m + VP9ME_TS), w, h,
-          most);
+        j = vp9_me_far(m, row, col, most);
     }
     j = (j << 8) + rate;
     if (j >= least) { return 0; }
@@ -311,7 +312,7 @@ fn vp9_me_wholes(m): i64 {
     vp9_me_ring(m, load64(m + VP9ME_ROW), load64(m + VP9ME_COL), 8);
     return load64(m + VP9ME_J);
 }
-# ...and from there on the best one there is, by the other measure
+# ...and from there on the best one there is, by the other measure, into the same place
 fn vp9_me_parts(m): i64 {
     var i = 0;
     store64(m + VP9ME_J, VP9ME_MOST);
@@ -325,5 +326,5 @@ fn vp9_me_parts(m): i64 {
         }
         step = step >> 1;
     }
-    return load64(m + VP9ME_J);
+    return 0;
 }

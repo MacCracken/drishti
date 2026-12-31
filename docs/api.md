@@ -748,15 +748,16 @@ not write to it.
 
 `vp9_encoder_encode_ahead(enc, src, later, n, &len, &recon, &err)` is the same with a second picture, the one that will be shown `n` pictures behind `src`. It
 is coded first and hidden, so that `src` and every picture until then can be predicted from what comes as from what has been; the two frames are one chunk, a
-superframe. When its turn comes, hand it in as `src` like every other: it then takes 1 to 9% of the bytes it took before. Whether this pays depends on what is filmed: with one of every
-eight pictures coded so, a scan over a page took 12% fewer bits and a hand-held camera 9% more. It is left out where `src` becomes a key frame and where fewer than
+superframe. When its turn comes, hand it in as `src` like every other: it is then little more than a reference to what was coded (1 to 9% of those bytes in two clips of 352x288 at index
+100; a larger part in smaller pictures and at coarser steps, and more than before where `vp9_encoder_set_ahead_q` made it coarser than the others). Whether this pays depends on
+what is filmed: with one of every eight pictures coded so, a scan over a page took 12% fewer bits and a hand-held camera 9% more. It is left out where `src` becomes a key frame and where fewer than
 three pictures may be referred to; `vp9_encoder_last_ahead` says whether it was coded.
 
 | function | |
 |---|---|
 | `vp9_encoder_set_q(enc, q)` | the index from the next picture on |
 | `vp9_encoder_set_ahead_q(enc, q)` | the index of the pictures coded ahead of their turn; -1, the default: that of the others |
-| `vp9_encoder_set_refs(enc, n)` | how many pictures a block may be predicted from: 1, the last; 2, the golden one too, a new one every four frames; 3, the default, altref too, which is the golden one before or a picture coded ahead of its turn. With three a block may take the mean of two, altref and one of the others. Each is searched, so fewer are faster |
+| `vp9_encoder_set_refs(enc, n)` | how many pictures a block may be predicted from: 1, the last; 2, the golden one too: the last key frame, then a new one every four frames, but none while a picture coded ahead of its turn is still to be shown; 3, the default, altref too, which is the golden one before that, or such a picture. With three a block may take the mean of two, altref and one of the others. Each is searched, so fewer are faster |
 | `vp9_encoder_set_key_interval(enc, n)`, `vp9_encoder_force_key(enc)`, `vp9_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
 | `vp9_encoder_set_tiles(enc, cols, rows)` | 2^cols tiles across (0 to 6), which a decoder may read side by side, and 2^rows down (0 to 2). There are as many across as the width has room for, four superblocks each at least (256 samples, but for what the picture's edge cuts off the last), and needs, 4096 samples each at most |
 | `vp9_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7. At index 0 there is no filter |

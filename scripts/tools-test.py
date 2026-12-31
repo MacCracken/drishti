@@ -1980,10 +1980,11 @@ def gate_vp9_enc(at):
     g.traced = lambda wd, stream: (now['libvpx'], now['exit'])
     g.by_ffmpeg = lambda stream: now['shown']
 
-    def judge(stream, yuv, sets, recon, tables):
+    def judge(stream, yuv, sets, recon, tables, told):
         now['asked'] = sets, recon
         if now['choice']:
             raise g.choices.Wrong(now['choice'])
+        told += [(None, 9, True), (None, 9, False)]
         return 40
 
     def headers(stream, w, h, sets, tables):
@@ -1991,7 +1992,7 @@ def gate_vp9_enc(at):
         if now['header']:
             raise g.choices.Wrong(now['header'])
         return now['frames']
-    g.choices.judge, g.choices.headers = judge, headers
+    g.choices.judge, g.choices.headers, g.choices.kinds = judge, headers, lambda told: list(range(22))
     v = g.gate8.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=25, tiles=2)] * 3)
     says = 'SUMMARY frames=2 bytes=6 blocks=%s sse_y=1 sse_u=1 sse_v=1 largest=100 taken=%d\n'
     most = 22 * 4096 + 1000 + (1 << 20)
@@ -2006,10 +2007,11 @@ def gate_vp9_enc(at):
     expect(g.everything([v])[2] == 'REGRESSED', 'fewer blocks judged than there are to be')
     with open(os.path.join(at, 'had-own-0')) as f:
         had = json.load(f)
-    expect(had == dict({str(k): 120 for k in range(22)}, judged=120), 'what it had: %s' % had)
+    expect(had == dict({str(k): 120 for k in range(22)}, judged=120, **{'judged %d' % k: 3 * k if k < 22 else 3 for k in range(23)}), 'what it had: %s' % had)
+    least = dict({str(k): 100 for k in range(22)}, judged=3000, **{'judged %d' % k: 50 if 18 <= k < 22 else 20 if k == 22 else 5 for k in range(23)})
     for k in [None] + list(had):
         with open(os.path.join(at, 'had-own-0'), 'w') as f:
-            json.dump(dict({x: 100 for x in had}, judged=2000) if k is None else dict({x: 100 for x in had}, judged=2000, **{k: 99}) if k != 'judged' else dict({x: 100 for x in had}, judged=1999), f)
+            json.dump(least if k is None else dict(least, **{k: least[k] - 1}), f)
         expect(g.everything([v])[2] == ('MATCHED' if k is None else 'REGRESSED'), 'too few of %s: %s' % (k, g.everything([v])))
     os.remove(os.path.join(at, 'had-own-0'))
     expect(g.everything([v])[2] == 'REGRESSED', 'a case that was not judged')
@@ -2019,6 +2021,17 @@ def gate_vp9_enc(at):
                     ('a line less', dict(libvpx=['F'])), ('libvpx refusing it', dict(exit=1)), ('ffmpeg with another picture', dict(shown=[sums[1], sums[0]])), ('ffmpeg with one less', dict(shown=sums[:1])),
                     ('a choice that is wrong', dict(choice='it chose badly')), ('a header that is wrong', dict(header='a setting is ignored')), ('frames that nobody asked for', dict(frames=3))):
         expect(told(**k)[0] == 'REGRESSED', '%s: %s' % (what, told(**k)))
+    # at index 0 the pictures have to be the source's, which no decoder can say
+    exact = g.gate8.Owns('own-2', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=0)])
+    expect(told(exact)[0] == 'REGRESSED' and 'picture 0 is not what it was' in told(exact)[1], 'something lost at index 0: %s' % (told(exact),))
+    same = [b'.' * 7] * 2
+    sound = dict(recon=b''.join(same), decoded=[hashlib.md5(x).hexdigest() for x in same], shown=[hashlib.md5(x).hexdigest() for x in same])
+    expect(told(exact, **sound)[0] == 'MATCHED', 'nothing lost: %s' % (told(exact, **sound),))
+    lost = [same[0], b'......,']
+    expect('picture 1 is not what it was' in told(exact, recon=b''.join(lost), decoded=[hashlib.md5(x).hexdigest() for x in lost], shown=[hashlib.md5(x).hexdigest() for x in lost])[1], 'the last sample')
+    # a clip that is made by a rule, whatever its size, is judged
+    ruled = g.gate8.Owns('moving-9', [g.Own('rule=4', 90, 90, 2, q=7)])
+    expect(ruled.clips[0].judged(), 'which move')
     large = g.gate8.Owns('own-1', [g.Own('testsrc2=s=80x66', 80, 66, 1, q=7)])
     now.clear()
     expect(not large.clips[0].judged() and g.Own('x', 80, 65, 1).judged() and not g.Own('x', 80, 65, 1, decide=383).judged(), 'which are judged')
@@ -2162,7 +2175,7 @@ def gate_vp9_command(at):
         return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
-    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 48 else 'REGRESSED', '')
+    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 63 else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}

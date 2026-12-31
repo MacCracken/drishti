@@ -743,7 +743,8 @@ class Encoder:
         best, guesses = None, sorted(guesses)
         if not small:
             self.before.best = guesses[0][2][0]
-        for _, _, m.ref, m.mode, m.mvs in guesses[:1 if small else VECTORS]:
+        first = [x for k, x in enumerate(guesses) if small or not any((x[2], x[4]) == (o[2], o[4]) for o in guesses[:k])]   # (no two alike)
+        for _, _, m.ref, m.mode, m.mvs in first[:1 if small else VECTORS]:
             got = self.moved(m, near, limit)
             if got:
                 limit = got[2]
@@ -954,9 +955,17 @@ def probabilities(e, s):
                         large.setdefault((tx, chroma, int(m.ref[0] > ref.INTRA), band, x), [0] * 11)[token] += 1
     p = chosen(e.t, e.p, e.tx_mode, s.counted, large)
     if e.before:
-        for name, t in (('inter_mode', 'inter'), ('interp_filter', 'filter'), ('is_inter', 'binary'), ('single_ref', 'binary'), ('comp_mode', 'binary'), ('comp_ref', 'binary'), ('y_mode', 'mode'), ('partition', 'partition')):
-            by_tree(TREES[t], p[name], s.counted[name], t == 'binary')
+        chosen_p(p, s.counted)
     return p
+
+
+INTER_SETS = (('inter_mode', 'inter'), ('interp_filter', 'filter'), ('is_inter', 'binary'), ('single_ref', 'binary'), ('comp_mode', 'binary'), ('comp_ref', 'binary'), ('y_mode', 'mode'), ('partition', 'partition'))
+
+
+def chosen_p(p, count):
+    """those that a key frame has not"""
+    for name, t in INTER_SETS:
+        by_tree(TREES[t], p[name], count[name], t == 'binary')
 
 
 def by_tree(t, p, count, single):
@@ -1065,22 +1074,22 @@ class Coded:
 
 def plan(k, pictures):
     """the frames that the settings ask for, in the order they are coded"""
-    out, since, gold, slot, left = [], 0, 1, False, 0   # slot: whether altref is a picture that was coded ahead; left: how many are shown before it
+    out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
     for n in range(pictures):
         q = (k['q'] + n * k['qstep']) % 256
         if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint']:
             out.append(Coded(n, 1, True, q, [0, 0, 0], 255))
-            since, gold, slot, left = 1, 1, False, -1
+            since, age, gold, slot, left = 1, 1, 1, False, -1
             continue
         if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 and min(k['ahead'] - 1, pictures - 1 - n) > 0:
             slot, left = True, min(k['ahead'] - 1, pictures - 1 - n)
             out.append(Coded(n + left, 0, False, k['aheadq'] if k['aheadq'] >= 0 else q, [0, gold, 3 - gold], 8))
         index, refresh = [0, gold, 3 if slot else 3 - gold], 1
-        if since % GOLDEN == 0 and left <= 0:
-            gold, slot = 3 - gold, False
+        if age >= GOLDEN and left <= 0:
+            age, gold, slot = 0, 3 - gold, False
             refresh |= 1 << gold
         out.append(Coded(n, 1, False, q, index, refresh))
-        since, left = since + 1, left - 1
+        since, age, left = since + 1, age + 1, left - 1
     return out
 
 
@@ -1215,7 +1224,10 @@ def sample(seed, p, kind, k, x, y, w):
     if kind == 8:     # columns of 32 samples of luma, each of its own brightness, with a little noise: blocks twice as high as wide
         return 40 + 60 * ((x >> 5 - (p > 0)) + seed & 3) + (mix(x, y, s + 7 * k) & 3)
     if kind == 9:     # a ramp where from the second picture on a sample here and there is one more
-        return min(40 + x * a + y * b, 200) + (k > 0 and mix(x, y, s + 7 * k) == 9 and mix(y, x, s + k) < 80)
+        return min(40 + x * a + y * b, 200) + (k > 0 and mix(x, y, s + 7 * k) == 9 and mix(y, x, s + k) < 16)
+    if kind == 11:    # a hill that goes far from picture to picture
+        x, y = x << (p > 0), y << (p > 0)
+        return 255 - min((x - 10 - k * (1 + seed % 45)) ** 2 + (y - 12 - k * (seed % 19)) ** 2 >> 3, 215)
     if kind == 10:    # the texture below, of one of four scenes, two of which come back
         s, kind = s + 50 * (0, 1, 0, 2, 3, 0)[k % 6], 4
     # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples
@@ -1262,11 +1274,11 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES
     (47, 32, 32, 4, 3, 40, 0, 63, -1, 0, 0, 0, 200, 3, 0, 0, 0, -1), (48, 32, 32, 4, 4, 230, 70, 63, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (49, 40, 24, 0, 4, 250, 253, 63, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (50, 48, 48, 4, 2, 180, 0, 63, 63, 0, 0, 0, -1, 3, 0, 0, 0, -1),
     # inter frames: vectors in quarters and eighths, all three references, other sizes of blocks
     (60, 64, 64, 6, 2, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (61, 48, 48, 4, 3, 60, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (62, 40, 56, 4, 4, 20, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
-    (63, 48, 32, 10, 7, 50, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (66, 48, 48, 7, 3, 150, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (67, 56, 24, 8, 3, 210, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
+    (63, 48, 32, 10, 7, 50, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (66, 48, 48, 7, 3, 150, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (67, 56, 24, 8, 3, 199, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
     (68, 24, 24, 10, 13, 80, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (69, 24, 24, 10, 10, 80, 0, 127, -1, 0, 0, 0, -1, 1, 0, 0, 0, -1), (70, 24, 24, 10, 10, 80, 0, 127, -1, 0, 0, 0, -1, 2, 0, 0, 0, -1),
-    (90, 64, 64, 4, 3, 190, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (91, 64, 64, 2, 3, 120, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (92, 32, 64, 0, 3, 230, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
+    (90, 64, 64, 4, 3, 200, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (91, 64, 64, 2, 3, 120, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (92, 32, 64, 0, 3, 230, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
     # nothing lost, though a block without residue would cost less
-    (64, 32, 32, 9, 4, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (65, 32, 32, 1, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
+    (200, 64, 64, 9, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (65, 32, 32, 1, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
     # key frames between them, asked for and by their count
     (71, 16, 16, 4, 10, 120, 0, 127, -1, 0, 0, 0, -1, 3, 4, 0, 0, -1), (72, 16, 16, 10, 9, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 3, 0, -1),
     # with one decision less, or none but where a block comes from, and with all there is to weigh
@@ -1281,6 +1293,17 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES
     (93, 24, 16, 4, 5, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, 0), (94, 16, 24, 10, 6, 90, 9, 127, -1, 0, 0, 0, -1, 2, 0, 0, 3, -1), (95, 48, 48, 4, 4, 150, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, 100),
     # small blocks with vectors of their own, and the mean of two pictures
     (96, 40, 40, 6, 3, 25, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (97, 32, 48, 4, 5, 15, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (98, 24, 24, 7, 5, 40, 0, 383, -1, 0, 0, 0, -1, 3, 0, 0, 4, -1),
+    # a key frame while a later picture is ahead, and between pictures that move: nothing of before it counts; one ahead without loss among others with it
+    (99, 16, 16, 4, 12, 100, 0, 127, -1, 0, 0, 0, -1, 3, 0, 3, 10, -1), (106, 32, 32, 11, 7, 60, 0, 127, -1, 0, 0, 0, -1, 3, 4, 0, 0, -1), (107, 24, 24, 4, 4, 90, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, 0),
+    # where a small mistake shows, sought fault by fault: in which parts of a small block a filter counts, how vectors are begun with, corners of the search, what is left of what lost
+    (407, 24, 40, 8, 4, 10, 0, 127, -1, 0, 0, 0, -1, 1, 0, 0, 3, -1), (499, 16, 32, 4, 3, 110, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40), (125, 16, 24, 0, 3, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, 40),
+    (311, 16, 16, 4, 3, 10, 0, 383, -1, 0, 0, 0, -1, 2, 0, 0, 0, 40), (704, 40, 40, 4, 2, 0, 0, 127, -1, 0, 0, 0, -1, 1, 0, 0, 0, -1), (734, 24, 40, 11, 2, 110, 0, 383, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1),
+    (242, 24, 32, 11, 2, 150, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40), (936, 40, 24, 8, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40), (553, 24, 16, 0, 4, 10, 0, 127, -1, 0, 0, 0, -1, 2, 0, 0, 0, -1),
+    (381, 16, 40, 10, 3, 30, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (984, 40, 24, 11, 3, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40), (945, 40, 40, 6, 2, 30, 0, 383, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40),
+    (345, 40, 40, 0, 4, 30, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, -1), (968, 31, 6, 6, 3, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40), (431, 40, 72, 6, 2, 60, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, -1),
+    (621, 40, 40, 6, 2, 190, 0, 127, -1, 0, 0, 0, -1, 1, 0, 0, 3, 40), (995, 40, 16, 4, 2, 0, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 3, 40), (577, 64, 64, 11, 3, 250, 0, 127, -1, 0, 0, 0, -1, 3, 0, 0, 0, 40),
+    # far on the right, in the second of two tiles
+    (108, 1152, 8, 10, 3, 100, 0, 65, -1, 0, 1, 0, -1, 3, 0, 0, 0, -1),
 ]
 
 
@@ -1308,13 +1331,18 @@ def kinds(told):
     return n
 
 
+def times(i, j, seed):
+    """how often a value was read: none, a few, many"""
+    v = mix(i, j, seed)
+    return 0 if v < 60 else v & 15 if v < 120 else v if v < 200 else v * mix(j, i, seed)
+
+
 def choices():
     """the lines of tests/vp9_enc.tcyr's ve_choice( seed, tx_mode, x over the probabilities ): counts drawn by a rule"""
     t, out = ref.Tables(), []
     for seed in range(8):
-        def n(i, j):   # none, a few, many
-            v = mix(i, j, seed)
-            return 0 if v < 60 else v & 15 if v < 120 else v if v < 200 else v * mix(j, i, seed)
+        def n(i, j):
+            return times(i, j, seed)
         mode = (4, 4, 4, 3, 2, 1, 0, 4)[seed]
         count = {'skip': [[n(i, j) for j in range(2)] for i in range(3)], 'tx8': [[n(10 + i, j) for j in range(2)] for i in range(2)], 'tx16': [[n(20 + i, j) for j in range(3)] for i in range(2)],
                  'tx32': [[n(30 + i, j) for j in range(4)] for i in range(2)], 'token': ref.shape((4, 2, 2, 6, 6, 3)), 'more': ref.shape((4, 2, 2, 6, 6, 2))}
@@ -1333,6 +1361,20 @@ def choices():
         flat = [v for tx in range(4) for chroma in range(2) for inter in range(2) for band in range(6) for x in range(3 if band == 0 else 6) for v in p['coef'][tx][chroma][inter][band][x]]
         flat += list(ref.flat([p['tx8'], p['tx16'], p['tx32'], p['skip']]))
         out.append('    ve_choice(%d, %d, %d);' % (seed, mode, ref_s64(fold(7, flat))))
+    return [v.replace(', -', ', 0 - ') for v in out]
+
+
+def choices_p():
+    """...and of ve_choice_p( seed, x ): of what a key frame has not; each set of counts is a row"""
+    t, out = ref.Tables(), []
+    for seed in range(4):
+        row, count, p = 300, {}, ref.copied(t.default)
+        for name, sets, leaves in (('inter_mode', 7, 4), ('interp_filter', 4, 3), ('is_inter', 4, 2), ('single_ref', 10, 2), ('comp_mode', 5, 2), ('comp_ref', 5, 2), ('y_mode', 4, 10), ('partition', 16, 4)):
+            count[name] = [[times(row + i, j, seed) for j in range(leaves)] for i in range(sets)]
+            row += sets
+        count['single_ref'] = [count['single_ref'][i:i + 2] for i in range(0, 10, 2)]
+        chosen_p(p, count)
+        out.append('    ve_choice_p(%d, %d);' % (seed, ref_s64(fold(7, [v for name, _ in INTER_SETS for v in ref.flat(p[name])]))))
     return [v.replace(', -', ', 0 - ') for v in out]
 
 
@@ -1381,7 +1423,7 @@ def suite():
     if min(n) < 10 or not refused or len(uv) < 10 or len(luma) < 10 or not {0, 63} <= levels:
         raise SystemExit('the clips have not all that they are there for: chroma modes %s, luma modes %s' % (sorted(uv), sorted(luma)))
     return '\n'.join(out + [line for line, _, _ in got] + ['    return %d;' % len(CLIPS), '}', '# ve_choice( seed, tx_mode, x over the probabilities that are sent )',
-                                                          'fn ve_choices(): i64 {'] + choices() + ['    return 0;', '}', ''])
+                                                          'fn ve_choices(): i64 {'] + choices() + choices_p() + ['    return 0;', '}', ''])
 
 
 if __name__ == '__main__':

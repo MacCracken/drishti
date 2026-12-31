@@ -2,6 +2,29 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.7] - 2026-12-31
+
+**drishti encodes VP9.** With pictures predicted from others, at a fixed quantizer: libvpx, ffmpeg and drishti's own decoder make of every stream exactly
+the pictures that the encoder says they will. A target bitrate comes with 0.11.8.
+
+### Added
+
+- **Inter frames in `vp9_encoder_*`**: every frame behind the first refers to up to three earlier pictures (`vp9_encoder_set_refs`), each block, of all thirteen
+  sizes, to one of them or to the mean of two, by vectors of up to an eighth of a sample that a search finds or its neighbours give, through one of three filters, with
+  a residue or without; or it is an intra one, where that is cheaper. Key frames at an interval, on demand, and asked after
+  (`vp9_encoder_set_key_interval`, `_force_key`, `_last_key`). Quantizer index 0 loses nothing here either.
+- **`vp9_encoder_encode_ahead`**: a picture and a later one, which is coded first and hidden, so that all until then can be predicted from what comes too. Both
+  frames are one chunk, a superframe. `vp9_encoder_set_ahead_q` gives such pictures a quantizer of their own.
+- Under it: the motion search (`src/vp9_me.cyr`) and the decisions of an inter frame (`src/vp9_enc_p.cyr`).
+- The second encoder in Python (`scripts/refs/vp9_enc_ref.py`) decides inter frames too: the search, vectors, references, filters, hidden frames. The section `enc`
+  of `make conformance-vp9` draws clips with all of it, and the suite pins 103 clips that it has judged.
+
+### Changed
+
+- `VP9ENC_DECIDE_ALL` is 127, with the new bit `VP9ENC_DECIDE_P` (64), without which every frame is a key frame, as in 0.11.6; `VP9ENC_DECIDE_FULL` is 256.
+  Key frames are, byte for byte, what they were.
+- `vp9_encoder_blocks` says too how many blocks came from each picture, and from two.
+
 ## [0.11.6] - 2026-12-31
 
 **drishti encodes VP9's key frames.** Profile 0, each picture by itself, at a fixed quantizer: libvpx, ffmpeg and drishti's own decoder make of every
