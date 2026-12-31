@@ -2,6 +2,15 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **VP9's memory has a bound with a proof** ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)): less than 140 bytes
+  for each luma sample of the largest picture in 4:2:0, 272 in 4:4:4, whatever sizes come in what order.
+- `vp9_decoder_set_frame_size_limit` refuses a frame, too, whose whole superblocks have more than four times the limit's samples (and more
+  than 2^18): one of 65,536 x 1 took 64 times what the limit let through. No frame of 64 samples a side or more is concerned.
+
 ## [0.11.3] - 2026-12-30
 
 **VP9 decodes.** Each of the 314 streams libvpx is tested with, in all four profiles, gives the MD5 published for every picture,

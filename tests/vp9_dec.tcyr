@@ -728,6 +728,38 @@ fn test_new() {
     return 0;
 }
 
+# a frame of w x h under a limit: is it too large?
+fn shape(w, h, limit): i64 {
+    var s = load64(D + VP9D_STATE);
+    store64(s + VP9S_W, w);
+    store64(s + VP9S_H, h);
+    store64(s + VP9S_COLS, (w + 7) >> 3);
+    store64(s + VP9S_ROWS, (h + 7) >> 3);
+    return vp9_dec_too_large(s, limit);
+}
+# a picture is made in whole superblocks: a frame that is all edge counts for them
+fn test_shapes(): i64 {
+    assert_eq(shape(65536, 1, 65536), 1, "65536 x 1 has as many samples as the limit, and takes 64 times as many");
+    assert_eq(shape(1, 65536, 65536), 1, "on its side too");
+    assert_eq(shape(4096, 16, 65536), 0, "4096 x 16 takes four times as many: that much is let through");
+    assert_eq(shape(8192, 32, 262143), 1, "(not with a sample more than the limit)");
+    assert_eq(shape(8192, 9, 131071), 1, "8192 x 9 a sample more than four times");
+    assert_eq(shape(8192, 9, 131072), 0, "and as many");
+    assert_eq(shape(1, 4096, 4096), 0, "what takes no more than 512 x 512 may be as thin as it likes");
+    assert_eq(shape(1, 4097, 4097), 1, "and a superblock more may not");
+    assert_eq(shape(1, 1, 1), 0, "one sample is one");
+    assert_eq(shape(65536, 4096, VP9_MAX_SAMPLES), 0, "the largest there is");
+    var bad = 0;
+    var w = 64;
+    while (w < 700) {                           # no frame of 64 samples a side is refused for its superblocks
+        var h = 64;
+        while (h < 700) { bad = bad + shape(w, h, w * h); h = h + 13; }
+        w = w + 7;
+    }
+    assert_eq(bad, 0, "sides of 64 and more are let through by their samples alone");
+    return 0;
+}
+
 fn test_limits() {
     test_group("how large");
     vp9_decoder_reset(D);
@@ -758,6 +790,7 @@ fn test_limits() {
     vp9_decoder_set_frame_size_limit(D, VP9_MAX_SAMPLES + 65536);
     assert_eq(read(), DR_ERR_OVERSIZE, "no limit is above that");
     vp9_decoder_reset(D);
+    test_shapes();
     F_H = 1;
     F_Cols = 3;                                 # from 4 on, one at a time: 7 is one too many (7.2.11)
     assert_eq(again(), DR_ERR_BAD_HEADER, "128 columns of tiles");
@@ -1250,6 +1283,92 @@ fn test_memory() {
     return 0;
 }
 
+# ADR 0002: the frames a decoder ever takes, whatever sizes its pictures have. No more than 11: one is made only when
+# none is idle, that is when each is held, or was when the last one was taken, by eight slots and the picture that is to
+# come out, or is that last one. And each takes less than four times the largest picture's bytes, what its growth left
+# behind included: it grows to twice its size at least, when it is smaller than a picture.
+var B_Most = 0;     # the most taken, in hundredths of the largest picture's bytes
+var B_Frames = 0;   # and the most frames
+var B_Large = 0;    # the superblocks of the largest of this stream
+# As the decoder does it: a picture of w x h superblocks is taken and made; `slots` are those it goes into; show 1: it
+# is the one that is to come out, 2: a new chunk begins behind it, and nothing is
+fn take(w, h, slots, show): i64 {
+    var s = load64(D + VP9D_STATE);
+    store64(s + VP9S_W, w * 64);
+    store64(s + VP9S_H, h * 64);
+    store64(s + VP9S_COLS, w * 8);
+    store64(s + VP9S_ROWS, h * 8);
+    store64(s + VP9S_SSX, 1);
+    store64(s + VP9S_SSY, 1);
+    store64(s + VP9S_DEPTH, 8);
+    store64(s + VP9S_REFRESH, slots);
+    if (vp9_dec_frame_take(D) != DR_OK) { return 0; }
+    vp9_refresh_slots(s, load64(D + VP9D_FRAME));
+    if (show == 1) { store64(D + VP9D_SHOWN, load64(D + VP9D_FRAME)); }
+    if (show == 2) { store64(D + VP9D_SHOWN, 0); }
+    if ((w * h) > B_Large) { B_Large = w * h; }
+    return 1;
+}
+var Draw = 5;
+fn draw(n): i64 {
+    Draw = ((Draw * 1103515245) + 12345) & 0x7FFFFFFF;
+    return (Draw >> 8) % n;
+}
+# a stream of sizes by `how`, through a decoder of its own
+fn grows(how): i64 {
+    D = vp9_decoder_new();
+    B_Large = 0;
+    var before = dr_alloc_global_bytes();
+    var made = 1;
+    var i = 0;
+    if (how == 0) {                             # each size a superblock more than there is room for, until ten have it
+        var room = 1;
+        var w = 1;
+        while (w < 40) {
+            i = 0;
+            while (i < 10) { made = made & take(w, 1, (1 << i) & 255, i > 7); i = i + 1; }
+            take(1, 1, 0, 2);
+            w = room + 1;
+            room = room * 2;
+        }
+    }
+    while ((how > 0) && (i < 200)) {
+        var a = 1 + (i / 8);                    # rising slowly
+        var b = 1;
+        if (how == 2) { a = 1 << draw(6); b = 1 + draw(2); }
+        if (how == 3) { a = 1 + draw(40); b = 1 + draw(3); }
+        if (how == 4) { a = 1 + (draw(2) * i); }
+        if (how > 4) { a = 1 + draw(1 + (i / 4)); }
+        made = made & take(a, b, (1 << draw(9)) & 255, draw(3));
+        i = i + 1;
+    }
+    assert_eq(made, 1, "each has its picture");
+    var took = dr_alloc_global_bytes() - before;
+    var n = dr_frame_pool_count(load64(D + VP9D_POOL));
+    var one = B_Large * 64 * 64 * 3;
+    assert(n <= 11, "11 frames at most");
+    assert(took < ((11 * 4 * one) + 4096), "and less than four of the largest picture for each");
+    if (n > B_Frames) { B_Frames = n; }
+    if (((took * 100) / one) > B_Most) { B_Most = (took * 100) / one; }
+    return 0;
+}
+fn test_bound(): i64 {
+    test_group("a bound");
+    var d = D;
+    dr_alloc_set_poison(0);
+    var how = 0;
+    while (how < 24) { grows(how); how = how + 1; }
+    dr_alloc_set_poison(1);
+    D = d;
+    assert_gt(B_Most, 3800, "(sizes that make it take more than 38 of the largest picture, of 44)");
+    assert_eq(B_Frames, 11, "(and eleven frames)");
+    # beside the pictures: what every decoder has, whatever it reads
+    var before = dr_alloc_global_bytes();
+    vp9_decoder_new();
+    assert(dr_alloc_global_bytes() - before < 131072, "less than 128 KB at first");
+    return 0;
+}
+
 var O_Key = 0;     # two frames for it, and how long they are
 var O_KeyLen = 0;
 var O_Inter = 0;
@@ -1316,6 +1435,7 @@ fn main() {
     test_pictures();
     test_player();
     test_memory();
+    test_bound();
     test_oom();
     return assert_summary();
 }

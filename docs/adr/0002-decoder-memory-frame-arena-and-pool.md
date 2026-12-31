@@ -177,6 +177,27 @@ pictures takes 111 MB.
 
 The one-shot entry points: `av1_decode_frame` and `av1_decode_obus` take from the global allocator. `av1_decode_obus` is the streaming decoder's walk over `av1_decoder_new_unbounded`, a decoder with no arena or pool. `av1_decode_stream` builds a whole (bounded) decoder per call and abandons it. Each keeps everything it took, for good: they are for tests and one-off decodes.
 
+## Amendment (0.11.4): a bound with a proof for VP9
+
+The VP9 decoder takes less than 140 bytes for each luma sample of the largest picture in 4:2:0, 272 in 4:4:4, 4 for each of a row,
+and 128 KB, whatever sizes come in what order. The picture is counted in whole superblocks of 64x64, as it is made.
+
+- **11 frames at most.** The pool makes one only when no free frame fits and none is idle, that is when every frame is held now, or was
+  held or taken when the last picture began. What was held then is in the eight slots or is the picture that is to come out, and one
+  more was taken: ten; and the new one.
+- **Each less than four of the largest picture's**, as for H.265 (0.10.5): what is replaced was too small for a picture, by one at least twice its
+  size. 11 times 4 times two bytes are 88 for each sample of a plane: 132 for one of luma in 4:2:0, 264 in 4:4:4. The pool is not
+  told the caller's limit (`dr_frame_pool_set_most`), for the reason given there.
+- **What a frame says of its blocks** grows by the same rule: 114 bytes for 64 samples, and 8 for 8 of a row, four times each.
+
+The worst that a search over sizes, slots and pictures shown finds is 38.5 of the largest picture in 11 frames, where the proof has 44
+(`test_bound` in `tests/vp9_dec.tcyr`). A stream of one size takes at most ten frames, 30 bytes a sample in 4:2:0.
+
+**The limit counts superblocks where they count.** `vp9_decoder_set_frame_size_limit` compares the samples of the frame, which is what a caller
+knows, and a frame of 65,536 x 1 took 64 times that. Since 0.11.4 a frame is refused, too, when its whole superblocks have more than four times the
+limit's samples, and more than 2^18. No frame of 64 samples a side or more is refused by that alone, and none, however thin, whose
+picture takes no more than one of 512 x 512. So a picture never has more than four times the limit's samples, or 2^18 where that is more.
+
 ## Amendment (0.11.3): the picture that comes out
 
 `vp9_decoder_decode` holds one picture more, the one that it gives of a chunk, until the next chunk: a hidden frame behind it may
@@ -190,7 +211,7 @@ and the one that is made, each of two bytes a sample in whole superblocks of 64x
 each luma sample in 4:2:0, 54 in 4:4:4. **Where sizes change it is more**: a picture that must grow is made twice as large as the
 old one at least, and leaves that behind. 40 intra-only frames, of 900x1024 and then of 1024x1024, left ten pictures in the pool of
 17 times the largest one's size together, and about 24 times that size had been taken (0.11.2's review); 60 of six sizes, each one
-superblock past the room there was, took 32.65 times the largest (0.11.3's review). The bound, with a proof, is 0.11.4's.
+superblock past the room there was, took 32.65 times the largest (0.11.3's review). The bound, with a proof, is 0.11.4's (above).
 
 A frame of a few bytes can ask for a picture of 2^28 samples, 800 MB, before its data turn out to be too short: who decodes what
 they do not trust says `vp9_decoder_set_frame_size_limit`. It counts the samples of the frame, and a picture is made in whole superblocks: one of
