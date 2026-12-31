@@ -1,0 +1,670 @@
+# @public — drishti VP9: the forward transforms and the quantizer (0.11.6, the encode lane): a block's samples less its
+# prediction to the levels that the decoder multiplies and transforms back (8.6.2, 8.7; src/vp9_itx.cyr).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/vp9_tab.cyr (the scans) and src/vp9_itx.cyr. Every
+# symbol carries the vp9_ prefix.
+#
+# WHAT THEY ARE. The standard has the decoder's half alone; this one is derived from it (scripts/refs/vp9_fwd_ref.py
+# --check). A line of n goes back through a matrix M whose columns are at right angles and sqrt( n / 2 ) long, the
+# cosine transform's and the sine's; so what gives a block X back is M^t X M, times 16 / n for what the last shift of
+# 8.6.2 takes (and half of that for 32 x 32, whose coefficients are halved before they are transformed: the step is
+# the same). M^t is the decoder's own butterflies run from their end to their beginning, each turned over: the turns
+# are rounded where they stand, the sums are exact.
+#
+# UNITS. What comes out is 32 / n times that: 17 bits with the sign at every size, for samples of 8 bits; finer where a
+# block is small.
+#
+# TWO LANES. Two lines go through at a time, a word a * 2^32 + b with a and b of either sign: sums, differences and
+# products by a constant are those of both, whatever they borrow from one another, as long as each stays below 2^31
+# where it is rounded (--check).
+#
+# THE LOSSLESS ONE is the steps of 8.7.1.10 from the last to the first, and gives back every bit.
+
+enum Vp9Ftx {
+    VP9FT_BIAS  = 0x8000200080002000;  # in each lane 2^31, and half of what is shifted out;
+    VP9FT_LANES = 0x0003FFFF0003FFFF;  # 18 bits of each,
+    VP9FT_LESS  = 0x0002000000020000;  # and the 2^31 as it stands then
+    VP9FT_EVEN  = 0x0000FFFF0000FFFF;
+    VP9FT_LOW   = 0x80000000;          # 2^31 in the low lane
+    VP9FT_ONE   = 0x100000000;         # 1 in the high one,
+    VP9FT_MORE  = 0x180000000;         # and both
+    VP9FT_HIGH  = 0xFFFFFFFF00000000;
+    VP9FT_WORK  = 8704;                # bytes to work in: 32 x 16 words, twice, and two lines of 32
+    VP9FT_SHIFT = 31;
+    VP9FT_FITS  = 23124;               # ( 2^15 - 1 - 64 ) / sqrt( 2 ): see vp9_fits
+}
+# How a plane's transforms of one size are quantized (VP9Q_SIZE bytes): for the first coefficient, then for the others,
+enum Vp9Quant {
+    VP9Q_F    = 0;     # the factor (8.6.1),
+    VP9Q_M    = 8;     # floor( 2^31 / step ) + 1,
+    VP9Q_R    = 16;    # what is added before the division,
+    VP9Q_T    = 24;    # and the least number whose level is not 0
+    VP9Q_NEXT = 32;
+    VP9Q_HALF = 64;    # 1 where coefficients are halved (32 x 32), else 0
+    VP9Q_SIZE = 72;
+}
+
+# Round2( x, 14 ) of both lanes
+#inline
+fn vp9_l14(x): i64 { return (((x + VP9FT_BIAS) >> 14) & VP9FT_LANES) - VP9FT_LESS; }
+# The words at p and q: their sum to p; their difference
+#inline
+fn vp9_fold(p, q): i64 {
+    var a = load64(p);
+    var b = load64(q);
+    store64(p, a + b);
+    return a - b;
+}
+
+# The forward cosine transforms of the words at x, `sx` bytes apart, to those at y, `sy` apart; what is at x is lost.
+# Those of the even coefficients are half the size, over the sums of the first and the last; the odd ones come from
+# their differences.
+fn vp9_fdct4(x, sx, y, sy): i64 {
+    var a = load64(x);
+    var b = load64(x + sx);
+    var c = load64(x + (2 * sx));
+    var d = load64(x + (3 * sx));
+    var e = a + d;
+    d = a - d;
+    a = b + c;
+    c = b - c;
+    store64(y, vp9_l14((e + a) * 11585));
+    store64(y + sy, vp9_l14((c * 6270) + (d * 15137)));
+    store64(y + (2 * sy), vp9_l14((e - a) * 11585));
+    store64(y + (3 * sy), vp9_l14((d * 6270) - (c * 15137)));
+    return 0;
+}
+fn vp9_fdct8(x, sx, y, sy): i64 {
+    var e0 = vp9_fold(x, x + (7 * sx));
+    var e1 = vp9_fold(x + sx, x + (6 * sx));
+    var e2 = vp9_fold(x + (2 * sx), x + (5 * sx));
+    var e3 = vp9_fold(x + (3 * sx), x + (4 * sx));
+    var d = vp9_l14((e1 + e2) * 11585);
+    var a = vp9_l14((e1 - e2) * 11585);
+    var b = e3 - a;
+    a = e3 + a;
+    var c = e0 - d;
+    d = e0 + d;
+    store64(y + sy, vp9_l14((a * 3196) + (d * 16069)));
+    store64(y + (3 * sy), vp9_l14((c * 13623) - (b * 9102)));
+    store64(y + (5 * sy), vp9_l14((b * 13623) + (c * 9102)));
+    store64(y + (7 * sy), vp9_l14((d * 3196) - (a * 16069)));
+    return vp9_fdct4(x, sx, y, 2 * sy);
+}
+fn vp9_fdct16(x, sx, y, sy): i64 {
+    var last = x + (15 * sx);
+    var e0 = vp9_fold(x, last);
+    var e1 = vp9_fold(x + sx, last - sx);
+    var e2 = vp9_fold(x + (2 * sx), last - (2 * sx));
+    var e3 = vp9_fold(x + (3 * sx), last - (3 * sx));
+    var e4 = vp9_fold(x + (4 * sx), last - (4 * sx));
+    var e5 = vp9_fold(x + (5 * sx), last - (5 * sx));
+    var e6 = vp9_fold(x + (6 * sx), last - (6 * sx));
+    var e7 = vp9_fold(x + (7 * sx), last - (7 * sx));
+    var q = vp9_l14((e3 + e4) * 11585);
+    var p = vp9_l14((e3 - e4) * 11585);
+    var b0 = e7 + p;
+    var b3 = e7 - p;
+    var b7 = e0 + q;
+    var b4 = e0 - q;
+    q = vp9_l14((e2 + e5) * 11585);
+    p = vp9_l14((e2 - e5) * 11585);
+    var a1 = e6 + p;
+    var a2 = e6 - p;
+    var a6 = e1 + q;
+    var a5 = e1 - q;
+    var b6 = vp9_l14((a1 * 6270) + (a6 * 15137));
+    var b1 = vp9_l14((a6 * 6270) - (a1 * 15137));
+    var b2 = vp9_l14(0 - ((a2 * 6270) + (a5 * 15137)));
+    var b5 = vp9_l14((a5 * 6270) - (a2 * 15137));
+    var a0 = b0 + b1;
+    a1 = b0 - b1;
+    a2 = b3 - b2;
+    var a3 = b3 + b2;
+    var a4 = b4 + b5;
+    a5 = b4 - b5;
+    a6 = b7 - b6;
+    var a7 = b7 + b6;
+    store64(y + sy, vp9_l14((a0 * 1606) + (a7 * 16305)));
+    store64(y + (15 * sy), vp9_l14((a7 * 1606) - (a0 * 16305)));
+    store64(y + (9 * sy), vp9_l14((a1 * 12665) + (a6 * 10394)));
+    store64(y + (7 * sy), vp9_l14((a6 * 12665) - (a1 * 10394)));
+    store64(y + (5 * sy), vp9_l14((a2 * 7723) + (a5 * 14449)));
+    store64(y + (11 * sy), vp9_l14((a5 * 7723) - (a2 * 14449)));
+    store64(y + (13 * sy), vp9_l14((a3 * 15679) + (a4 * 4756)));
+    store64(y + (3 * sy), vp9_l14((a4 * 15679) - (a3 * 4756)));
+    return vp9_fdct8(x, sx, y, 2 * sy);
+}
+fn vp9_fdct32(x, sx, y, sy): i64 {
+    var last = x + (31 * sx);
+    var at = x + (8 * sx);
+    var end = last - (8 * sx);
+    # the outermost sixteen,
+    var e0 = vp9_fold(x, last);
+    var e1 = vp9_fold(x + sx, last - sx);
+    var e2 = vp9_fold(x + (2 * sx), last - (2 * sx));
+    var e3 = vp9_fold(x + (3 * sx), last - (3 * sx));
+    var e4 = vp9_fold(x + (4 * sx), last - (4 * sx));
+    var e5 = vp9_fold(x + (5 * sx), last - (5 * sx));
+    var e6 = vp9_fold(x + (6 * sx), last - (6 * sx));
+    var e7 = vp9_fold(x + (7 * sx), last - (7 * sx));
+    # ...and the others
+    var q = vp9_fold(at, end);                              # (8 and 23)
+    var p = vp9_l14((e7 - q) * 11585);
+    q = vp9_l14((e7 + q) * 11585);
+    var e15 = vp9_fold(at + (7 * sx), end - (7 * sx));
+    var a0 = e15 + p;
+    var a7 = e15 - p;
+    var a15 = e0 + q;
+    var a8 = e0 - q;
+    q = vp9_fold(at + sx, end - sx);                        # (9 and 22)
+    p = vp9_l14((e6 - q) * 11585);
+    q = vp9_l14((e6 + q) * 11585);
+    var e14 = vp9_fold(at + (6 * sx), end - (6 * sx));
+    var b1 = e14 + p;
+    var b6 = e14 - p;
+    var b14 = e1 + q;
+    var b9 = e1 - q;
+    q = vp9_fold(at + (2 * sx), end - (2 * sx));            # (10 and 21)
+    p = vp9_l14((e5 - q) * 11585);
+    q = vp9_l14((e5 + q) * 11585);
+    var e13 = vp9_fold(at + (5 * sx), end - (5 * sx));
+    var a2 = e13 + p;
+    var a5 = e13 - p;
+    var a13 = e2 + q;
+    var a10 = e2 - q;
+    q = vp9_fold(at + (3 * sx), end - (3 * sx));            # (11 and 20)
+    p = vp9_l14((e4 - q) * 11585);
+    q = vp9_l14((e4 + q) * 11585);
+    var e12 = vp9_fold(at + (4 * sx), end - (4 * sx));
+    var b3 = e12 + p;
+    var b4 = e12 - p;
+    var b12 = e3 + q;
+    var b11 = e3 - q;
+    # the turns of fours
+    var b13 = vp9_l14((a2 * 6270) + (a13 * 15137));
+    var b2 = vp9_l14((a13 * 6270) - (a2 * 15137));
+    var a12 = vp9_l14((b3 * 6270) + (b12 * 15137));
+    var a3 = vp9_l14((b12 * 6270) - (b3 * 15137));
+    var b5 = vp9_l14(0 - ((a5 * 6270) + (a10 * 15137)));
+    var b10 = vp9_l14((a10 * 6270) - (a5 * 15137));
+    var a4 = vp9_l14(0 - ((b4 * 6270) + (b11 * 15137)));
+    var a11 = vp9_l14((b11 * 6270) - (b4 * 15137));
+    # ...of twos: a sum and a difference, and the turns of what comes from the rotated ones
+    var a1 = b1 + b2;
+    a2 = b1 - b2;
+    var a6 = b6 + b5;
+    a5 = b6 - b5;
+    var a9 = b9 + b10;
+    a10 = b9 - b10;
+    var a14 = b14 + b13;
+    a13 = b14 - b13;
+    var b0 = a0 + a3;
+    b3 = a0 - a3;
+    var b7 = a7 + a4;
+    b4 = a7 - a4;
+    var b8 = a8 + a11;
+    b11 = a8 - a11;
+    var b15 = a15 + a12;
+    b12 = a15 - a12;
+    b14 = vp9_l14((a1 * 3196) + (a14 * 16069));
+    b1 = vp9_l14((a14 * 3196) - (a1 * 16069));
+    b2 = vp9_l14(0 - ((a2 * 3196) + (a13 * 16069)));
+    b13 = vp9_l14((a13 * 3196) - (a2 * 16069));
+    b10 = vp9_l14((a5 * 13623) + (a10 * 9102));
+    b5 = vp9_l14((a10 * 13623) - (a5 * 9102));
+    b6 = vp9_l14(0 - ((a6 * 13623) + (a9 * 9102)));
+    b9 = vp9_l14((a9 * 13623) - (a6 * 9102));
+    # ...and of the coefficients
+    a0 = b0 + b1;
+    a15 = b15 + b14;
+    store64(y + sy, vp9_l14((a0 * 804) + (a15 * 16364)));
+    store64(y + (31 * sy), vp9_l14((a15 * 804) - (a0 * 16364)));
+    a1 = b0 - b1;
+    a14 = b15 - b14;
+    store64(y + (17 * sy), vp9_l14((a1 * 12140) + (a14 * 11003)));
+    store64(y + (15 * sy), vp9_l14((a14 * 12140) - (a1 * 11003)));
+    a2 = b3 - b2;
+    a13 = b12 - b13;
+    store64(y + (9 * sy), vp9_l14((a2 * 7005) + (a13 * 14811)));
+    store64(y + (23 * sy), vp9_l14((a13 * 7005) - (a2 * 14811)));
+    a3 = b3 + b2;
+    a12 = b12 + b13;
+    store64(y + (25 * sy), vp9_l14((a3 * 15426) + (a12 * 5520)));
+    store64(y + (7 * sy), vp9_l14((a12 * 15426) - (a3 * 5520)));
+    a4 = b4 + b5;
+    a11 = b11 + b10;
+    store64(y + (5 * sy), vp9_l14((a4 * 3981) + (a11 * 15893)));
+    store64(y + (27 * sy), vp9_l14((a11 * 3981) - (a4 * 15893)));
+    a5 = b4 - b5;
+    a10 = b11 - b10;
+    store64(y + (21 * sy), vp9_l14((a5 * 14053) + (a10 * 8423)));
+    store64(y + (11 * sy), vp9_l14((a10 * 14053) - (a5 * 8423)));
+    a6 = b7 - b6;
+    a9 = b8 - b9;
+    store64(y + (13 * sy), vp9_l14((a6 * 9760) + (a9 * 13160)));
+    store64(y + (19 * sy), vp9_l14((a9 * 9760) - (a6 * 13160)));
+    a7 = b7 + b6;
+    a8 = b8 + b9;
+    store64(y + (29 * sy), vp9_l14((a7 * 16207) + (a8 * 2404)));
+    store64(y + (3 * sy), vp9_l14((a8 * 16207) - (a7 * 2404)));
+    return vp9_fdct16(x, sx, y, 2 * sy);
+}
+
+# The forward sine transforms, the same way
+fn vp9_fadst4(x, sx, y, sy): i64 {
+    var a = load64(x);
+    var b = load64(x + sx);
+    var c = load64(x + (2 * sx)) * 13377;                   # SINPI_3_9
+    var d = load64(x + (3 * sx));
+    store64(y, vp9_l14((a * 5283) + (b * 9929) + c + (d * 15212)));
+    store64(y + sy, vp9_l14((a + b - d) * 13377));
+    store64(y + (2 * sy), vp9_l14((a * 15212) - (b * 5283) - c + (d * 9929)));
+    store64(y + (3 * sy), vp9_l14((a * 9929) - (b * 15212) + c - (d * 5283)));
+    return 0;
+}
+fn vp9_fadst8(x, sx, y, sy): i64 {
+    # 1, 3, 5 and 7 come with the other sign
+    var p = load64(x + (4 * sx));
+    var q = load64(x + (3 * sx));
+    var c0 = vp9_l14((p - q) * 11585);
+    var c2 = vp9_l14(0 - ((p + q) * 11585));
+    p = load64(x + (2 * sx));
+    q = load64(x + (5 * sx));
+    var b4 = vp9_l14((p - q) * 11585);
+    var b5 = vp9_l14((p + q) * 11585);
+    p = load64(x);
+    var a0 = p + c0;
+    var a2 = p - c0;
+    p = load64(x + (7 * sx));
+    var a1 = c2 - p;
+    var a3 = 0 - (p + c2);
+    p = load64(x + sx);
+    var s4 = b4 - p;
+    var s6 = 0 - (p + b4);
+    p = load64(x + (6 * sx));
+    var s5 = p + b5;
+    var s7 = p - b5;
+    var a4 = vp9_l14((s4 * 15137) + (s5 * 6270));
+    var a5 = vp9_l14((s4 * 6270) - (s5 * 15137));
+    var a7 = vp9_l14((s6 * 15137) + (s7 * 6270));
+    var a6 = vp9_l14((s7 * 15137) - (s6 * 6270));
+    p = a0 + a4;
+    q = a1 + a5;
+    store64(y + (7 * sy), vp9_l14((p * 16305) + (q * 1606)));
+    store64(y, vp9_l14((p * 1606) - (q * 16305)));
+    p = a2 + a6;
+    q = a3 + a7;
+    store64(y + (5 * sy), vp9_l14((p * 14449) + (q * 7723)));
+    store64(y + (2 * sy), vp9_l14((p * 7723) - (q * 14449)));
+    p = a0 - a4;
+    q = a1 - a5;
+    store64(y + (3 * sy), vp9_l14((p * 10394) + (q * 12665)));
+    store64(y + (4 * sy), vp9_l14((p * 12665) - (q * 10394)));
+    p = a2 - a6;
+    q = a3 - a7;
+    store64(y + sy, vp9_l14((p * 4756) + (q * 15679)));
+    store64(y + (6 * sy), vp9_l14((p * 15679) - (q * 4756)));
+    return 0;
+}
+fn vp9_fadst16(x, sx, y, sy): i64 {
+    # 1, 3, 13 and 15 come with the other sign. Eighths
+    var u = load64(x + (4 * sx));
+    var v = load64(x + (11 * sx));
+    var p = vp9_l14((u - v) * 11585);
+    var q = vp9_l14((u + v) * 11585);
+    u = load64(x + (3 * sx));
+    v = load64(x + (12 * sx));
+    var s4 = p - u;
+    var s6 = 0 - (u + p);
+    var s5 = v + q;
+    var s7 = v - q;
+    u = load64(x + (5 * sx));
+    v = load64(x + (10 * sx));
+    p = vp9_l14((v - u) * 11585);
+    q = vp9_l14(0 - ((u + v) * 11585));
+    u = load64(x + (2 * sx));
+    v = load64(x + (13 * sx));
+    var s12 = u + p;
+    var s14 = u - p;
+    var s13 = q - v;
+    var s15 = 0 - (v + q);
+    u = load64(x + (6 * sx));
+    v = load64(x + (9 * sx));
+    p = vp9_l14((u - v) * 11585);
+    q = vp9_l14((u + v) * 11585);
+    u = load64(x + sx);
+    v = load64(x + (14 * sx));
+    var a8 = p - u;
+    var a10 = 0 - (u + p);
+    var a9 = v + q;
+    var a11 = v - q;
+    u = load64(x + (7 * sx));
+    v = load64(x + (8 * sx));
+    p = vp9_l14((v - u) * 11585);
+    q = vp9_l14(0 - ((u + v) * 11585));
+    u = load64(x);
+    v = load64(x + (15 * sx));
+    var s0 = u + p;
+    var s2 = u - p;
+    var s1 = q - v;
+    var s3 = 0 - (v + q);
+    # quarters
+    p = vp9_l14((s4 * 15137) + (s5 * 6270));
+    var a0 = s0 + p;
+    var a4 = s0 - p;
+    p = vp9_l14((s4 * 6270) - (s5 * 15137));
+    var a1 = s1 + p;
+    var a5 = s1 - p;
+    p = vp9_l14((s7 * 15137) - (s6 * 6270));
+    var a2 = s2 + p;
+    var a6 = s2 - p;
+    p = vp9_l14((s6 * 15137) + (s7 * 6270));
+    var a3 = s3 + p;
+    var a7 = s3 - p;
+    var a12 = vp9_l14((s12 * 15137) + (s13 * 6270));
+    var a13 = vp9_l14((s12 * 6270) - (s13 * 15137));
+    var a14 = vp9_l14((s15 * 15137) - (s14 * 6270));
+    var a15 = vp9_l14((s14 * 15137) + (s15 * 6270));
+    # halves
+    var s8 = a8 + a12;
+    s12 = a8 - a12;
+    var s9 = a9 + a13;
+    s13 = a9 - a13;
+    var s10 = a10 + a14;
+    s14 = a10 - a14;
+    var s11 = a11 + a15;
+    s15 = a11 - a15;
+    a8 = vp9_l14((s8 * 16069) + (s9 * 3196));
+    a9 = vp9_l14((s8 * 3196) - (s9 * 16069));
+    a10 = vp9_l14((s10 * 9102) + (s11 * 13623));
+    a11 = vp9_l14((s10 * 13623) - (s11 * 9102));
+    a12 = vp9_l14((s13 * 16069) - (s12 * 3196));
+    a13 = vp9_l14((s12 * 16069) + (s13 * 3196));
+    a14 = vp9_l14((s15 * 9102) - (s14 * 13623));
+    a15 = vp9_l14((s14 * 9102) + (s15 * 13623));
+    # and the coefficients
+    p = a0 + a8;
+    q = a1 + a9;
+    store64(y + (15 * sy), vp9_l14((p * 16364) + (q * 804)));
+    store64(y, vp9_l14((p * 804) - (q * 16364)));
+    p = a2 + a10;
+    q = a3 + a11;
+    store64(y + (13 * sy), vp9_l14((p * 15893) + (q * 3981)));
+    store64(y + (2 * sy), vp9_l14((p * 3981) - (q * 15893)));
+    p = a4 + a12;
+    q = a5 + a13;
+    store64(y + (11 * sy), vp9_l14((p * 14811) + (q * 7005)));
+    store64(y + (4 * sy), vp9_l14((p * 7005) - (q * 14811)));
+    p = a6 + a14;
+    q = a7 + a15;
+    store64(y + (9 * sy), vp9_l14((p * 13160) + (q * 9760)));
+    store64(y + (6 * sy), vp9_l14((p * 9760) - (q * 13160)));
+    p = a0 - a8;
+    q = a1 - a9;
+    store64(y + (7 * sy), vp9_l14((p * 11003) + (q * 12140)));
+    store64(y + (8 * sy), vp9_l14((p * 12140) - (q * 11003)));
+    p = a2 - a10;
+    q = a3 - a11;
+    store64(y + (5 * sy), vp9_l14((p * 8423) + (q * 14053)));
+    store64(y + (10 * sy), vp9_l14((p * 14053) - (q * 8423)));
+    p = a4 - a12;
+    q = a5 - a13;
+    store64(y + (3 * sy), vp9_l14((p * 5520) + (q * 15426)));
+    store64(y + (12 * sy), vp9_l14((p * 15426) - (q * 5520)));
+    p = a6 - a14;
+    q = a7 - a15;
+    store64(y + sy, vp9_l14((p * 2404) + (q * 16207)));
+    store64(y + (14 * sy), vp9_l14((p * 16207) - (q * 2404)));
+    return 0;
+}
+# Two lines, 1 << log words of them: how 0 the cosine transform, 1 the sine
+fn vp9_ftx_line(x, sx, y, sy, log, how): i64 {
+    if (log == 2) {
+        if (how != 0) { return vp9_fadst4(x, sx, y, sy); }
+        return vp9_fdct4(x, sx, y, sy);
+    }
+    if (log == 3) {
+        if (how != 0) { return vp9_fadst8(x, sx, y, sy); }
+        return vp9_fdct8(x, sx, y, sy);
+    }
+    if (log == 4) {
+        if (how != 0) { return vp9_fadst16(x, sx, y, sy); }
+        return vp9_fdct16(x, sx, y, sy);
+    }
+    return vp9_fdct32(x, sx, y, sy);
+}
+
+# The lossless one: the 4x4 differences at p, i64 by rows, in place: columns first, for the decoder does them last
+fn vp9_fwht(p): i64 {
+    var step = 32;                           # between a line's numbers,
+    var line = 8;                            # and between lines
+    while (step != 0) {
+        var i = 0;
+        while (i < 4) {
+            var x = p + (i * line);
+            var a = load64(x) + load64(x + step);
+            var c = load64(x + (2 * step));
+            var d = load64(x + (3 * step)) - c;
+            var e = (a - d) >>> 1;
+            c = e - c;
+            var b = e - load64(x + step);
+            store64(x, a - c);
+            store64(x + step, c);
+            store64(x + (2 * step), d + b);
+            store64(x + (3 * step), b);
+            i = i + 1;
+        }
+        if (step == 32) { step = 8; line = 32; } else { step = 0; }
+    }
+    return 0;
+}
+
+# The samples at src less those at p, 16 bits each, rows of n of them ss and ps bytes apart, shifted up, to the words
+# at x: of four in a row 0 and 2 are the lanes of one word, 1 and 3 those of the next
+fn vp9_ftx_less(src, ss, p, ps, n, up, x): i64 {
+    var s = src;
+    var q = p;
+    var to = x;
+    var a = 0;
+    var b = 0;
+    ss = ss - (n * 2);
+    ps = ps - (n * 2);
+    var end = to + (n * n * 4);
+    while (to < end) {
+        var row = to + (n * 4);
+        while (to < row) {
+            a = load64(s);
+            b = load64(q);
+            store64(to, ((a & VP9FT_EVEN) - (b & VP9FT_EVEN)) << up);
+            store64(to + 8, (((a >> 16) & VP9FT_EVEN) - ((b >> 16) & VP9FT_EVEN)) << up);
+            s = s + 8;
+            q = q + 8;
+            to = to + 16;
+        }
+        s = s + ss;
+        q = q + ps;
+    }
+    return 0;
+}
+# Two rows of such words, `row` bytes each from t on, as a line of words whose lanes are the rows, at x. half: 1 where
+# each number is halved on the way (Round2( , 1 ))
+fn vp9_ftx_turn(t, row, x, half): i64 {
+    var p = t;
+    var to = x;
+    var a = 0;
+    var b = 0;
+    var end = t + row;
+    while (p < end) {
+        a = load64(p);                       # (0 and 2 of four)
+        b = load64(p + row);
+        if (half == 0) {
+            store64(to, ((a << 32) >>> 32) + (b << 32));
+            store64(to + 16, ((a + VP9FT_LOW) >>> 32) + ((b + VP9FT_LOW) & VP9FT_HIGH));
+            a = load64(p + 8);               # (1 and 3)
+            b = load64(p + row + 8);
+            store64(to + 8, ((a << 32) >>> 32) + (b << 32));
+            store64(to + 24, ((a + VP9FT_LOW) >>> 32) + ((b + VP9FT_LOW) & VP9FT_HIGH));
+        } else {
+            store64(to, (((a << 32) + VP9FT_ONE) >>> 33) + ((((b << 32) + VP9FT_ONE) >>> 1) & VP9FT_HIGH));
+            store64(to + 16, ((a + VP9FT_MORE) >>> 33) + (((b + VP9FT_MORE) >>> 1) & VP9FT_HIGH));
+            a = load64(p + 8);
+            b = load64(p + row + 8);
+            store64(to + 8, (((a << 32) + VP9FT_ONE) >>> 33) + ((((b << 32) + VP9FT_ONE) >>> 1) & VP9FT_HIGH));
+            store64(to + 24, ((a + VP9FT_MORE) >>> 33) + (((b + VP9FT_MORE) >>> 1) & VP9FT_HIGH));
+        }
+        p = p + 16;
+        to = to + 32;
+    }
+    return 0;
+}
+# The line of n words at y as two rows of 32 bits a number, `row` bytes each from out on
+fn vp9_ftx_rows(y, n, out, row): i64 {
+    var p = y;
+    var to = out;
+    var v = 0;
+    var end = y + (n * 8);
+    while (p < end) {
+        v = load64(p);
+        store32(to, v);
+        store32(to + row, (v + VP9FT_LOW) >> 32);
+        p = p + 8;
+        to = to + 4;
+    }
+    return 0;
+}
+
+# The samples at src less those at p, 16 bits each, their rows ss and ps bytes apart, 1 << log a side, transformed: 32
+# bits each by rows to out, in the units above. type: TxType, or VP9X_WHT (whose numbers come four times as large, for
+# the factor of 4 that a lossless frame has); w: VP9FT_WORK bytes
+fn vp9_fwd(src, ss, p, ps, log, type, out, w): i64 {
+    var i = 0;
+    if (type == VP9X_WHT) {
+        while (i < 16) {
+            store64(w + (i * 8), load16(src + ((i & 3) * 2)) - load16(p + ((i & 3) * 2)));
+            i = i + 1;
+            if ((i & 3) == 0) { src = src + ss; p = p + ps; }
+        }
+        vp9_fwht(w);
+        i = 0;
+        while (i < 16) { store32(out + (i * 4), load64(w + (i * 8)) * 4); i = i + 1; }
+        return 0;
+    }
+    var n = 1 << log;
+    var row = n * 4;                         # bytes of a row, in the words of two lanes as in out
+    var up = 9 - (2 * log);                  # 5, 3, 1; and 0, with a half on the way
+    if (log == 5) { up = 0; }
+    vp9_ftx_less(src, ss, p, ps, n, up, w);
+    # columns first, two at a time; then rows
+    var t = w + 4096;
+    i = 0;
+    while (i < row) {
+        vp9_ftx_line(w + i, row, t + i, row, log, type & 1);
+        i = i + 8;
+    }
+    var x = w + 8192;
+    i = 0;
+    while (i < n) {
+        vp9_ftx_turn(t, row, x, log == 5);
+        vp9_ftx_line(x, 8, x + 256, 8, log, type >> 1);
+        vp9_ftx_rows(x + 256, n, out, row);
+        t = t + (2 * row);
+        out = out + (2 * row);
+        i = i + 2;
+    }
+    return 0;
+}
+
+# The quantizer q of a transform of 1 << log a side for the factors dc and ac, with round / 128 of a step added before
+# the division: half would be the nearest level, less makes 0 of more, which costs error and saves bits. The division is
+# a product and a shift, exact for every number there is (--check).
+fn vp9_quant_set(q, dc, ac, log, round): i64 {
+    var i = 0;
+    while (i < 2) {
+        var step = dc << (5 - log);
+        var r = (step * round) >> 7;
+        store64(q + VP9Q_F, dc);
+        store64(q + VP9Q_M, ((1 << VP9FT_SHIFT) / step) + 1);
+        store64(q + VP9Q_R, r);
+        store64(q + VP9Q_T, step - r);
+        dc = ac;
+        q = q + VP9Q_NEXT;
+        i = i + 1;
+    }
+    return store64(q - (2 * VP9Q_NEXT) + VP9Q_HALF, log == 5);
+}
+# ...of the lossless transform: every number is its level times 4
+fn vp9_quant_lossless(q): i64 {
+    vp9_quant_set(q, 4, 4, 5, 0);
+    return store64(q + VP9Q_HALF, 0);
+}
+# The numbers of vp9_fwd at t by the quantizer q: the levels to lev, 16 bits each in the order of the scan, as many as
+# there are places up to the last that is not 0; and what the decoder makes of them to c, 32 bits each by place, which
+# has to be 0. scan: its words (vp9_scan), n: how many places it has. The answer, in one word: how many levels, | the
+# bits that the places of those that are not 0 have between them << 16 (what vp9_itx_add calls most), | the sum of what
+# their coefficients come to, whatever the signs << 32.
+fn vp9_quant(t, q, scan, n, lev, c): i64 {
+    var least = load64(q + VP9Q_NEXT + VP9Q_T);
+    var i = n - 1;
+    var w = 0;
+    while (i > 0) {                          # the last
+        w = (load32(t + ((load64(scan + (i * 8)) & 65535) * 4)) << 32) >>> 32;
+        if ((w >= least) || (w <= (0 - least))) { break; }
+        i = i - 1;
+    }
+    var many = 0;
+    var most = 0;
+    var sum = 0;
+    var half = load64(q + VP9Q_HALF);
+    var k = 0;
+    while (k <= i) {
+        var at = load64(scan + (k * 8)) & 65535;
+        w = (load32(t + (at * 4)) << 32) >>> 32;
+        var a = w;
+        if (w < 0) { a = 0 - w; }
+        a = ((a + load64(q + VP9Q_R)) * load64(q + VP9Q_M)) >> VP9FT_SHIFT;
+        if (a != 0) {
+            many = k + 1;
+            most = most | at;
+            var made = (a * load64(q + VP9Q_F)) >> half;
+            sum = sum + made;
+            if (w < 0) { a = 0 - a; made = 0 - made; }
+            store32(c + (at * 4), made);
+        }
+        store16(lev + (k * 2), a);
+        if (k == 0) { q = q + VP9Q_NEXT; }
+        k = k + 1;
+    }
+    return many | (most << 16) | (sum << 32);
+}
+
+# Whether a decoder has room for all that it makes of a block's coefficients, 8 + BitDepth bits each, here 16 (8.6.2,
+# 8.7.1.1); where it has not, each decoder shows something else. got: what vp9_quant answered; w: the work of
+# vp9_itx_add, which has to be behind it.
+#
+# No value within a line is more than sqrt( 2 ) times the most that comes out of it, nor than sqrt( 2 ) times the sum of
+# what goes in (--check): so it is enough to look at the sum, and where that is too much at what came out of the rows
+# and of the columns. VP9FT_FITS leaves 64 for what has been rounded.
+fn vp9_fits(got, log, type, w): i64 {
+    var sum = got >> 32;
+    if (sum <= VP9FT_FITS) { return 1; }
+    if ((((got >> 16) & 65535) == 0) && (type == VP9X_DCT)) { return sum < 32768; }   # (one number all over)
+    var n = 1 << (2 * log);
+    var i = 0;
+    while (i < n) {
+        var v = load64(w + (i * 8));
+        if ((v > VP9FT_FITS) || (v < (0 - VP9FT_FITS))) { return 0; }
+        i = i + 1;
+    }
+    var shift = log + 2;
+    if (shift > 6) { shift = 6; }
+    var top = VP9FT_FITS >> shift;
+    i = 0;
+    while (i < n) {
+        var r = load16(w + 8704 + (i * 2));
+        r = (r << 48) >>> 48;
+        if ((r > top) || (r < (0 - top))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}

@@ -2445,7 +2445,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (115 `[lib]` modules, in `[lib]` dependency order)
+## Source (116 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2564,8 +2564,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2), four places of an edge at a time, and what it asks of a block, once for each (0.11.4) |
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 | `src/vp9_write.cyr` | `vp9_` (`Vp9Put`, `Vp9Whole`) | what the decoder reads, written (0.11.6): both headers, tiles, partitions, blocks and tokens of a frame; the same walk weighs them and counts them as the decoder does |
+| `src/vp9_ftx.cyr` | `vp9_` (`Vp9Quant`) | the forward transforms, derived from the standard's inverse ones (`scripts/refs/vp9_fwd_ref.py`), the quantizer, and whether a decoder has room for what comes of it (`vp9_fits`; 0.11.6) |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 115 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 116 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2877,7 +2878,13 @@ quantizer. Nothing is half done. **The next release is 0.11.6: VP9 key frames th
 
 **Bite 1 of 0.11.6 is done** (2026-12-31, branch `vpx-0.11.6`): `src/vp9_write.cyr` writes all that the decoder reads, inter frames too, 8 bits a
 sample. It is held by other people's streams: read to records and written again (`programs/vp9-rewrite.cyr`, `tests/vp9/again.cyr`), libvpx makes the same
-pictures of the 306 and of 643 drawn ones (the gate's `rewrite`). Next: the forward transforms and the quantizer; then key frames, with
+pictures of the 306 and of 643 drawn ones (the gate's `rewrite`).
+
+**Bite 2 is done** (2026-12-31): `src/vp9_ftx.cyr`, the forward transforms (cosines of 4 to 32, sines of 4 to 16, the lossless one) and the quantizer,
+held to `scripts/refs/vp9_fwd_ref.py` bit for bit. The standard has 16 bits for every number inside a transform and leaves it to the encoder that they are
+enough (8.6.2); a coarse step on a picture as far from its prediction as can be passes them. `vp9_fits` says it after `vp9_itx_add`: a
+transform it refuses is no candidate, and 4x4 always fits (`--check`). `vp9_quant` looks at every place from the last on: with inverse scans it could
+skip pairs of zeros, which a profile of the whole encoder should decide. Next: key frames, with
 a search for partitions, transform sizes and modes. What an encoder needs to know that writes with it:
 - A frame's records are the decoder's (`Vp9Tile`'s grid, `Vp9Mi`); its levels stand one behind the other as they are coded, in the order of the scan.
 - `vp9_count_frame` counts as the decoder does and says what the tiles cost; then the probabilities are chosen, the frame written, and

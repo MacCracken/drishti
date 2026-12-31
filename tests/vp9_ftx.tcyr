@@ -1,0 +1,236 @@
+# tests/vp9_ftx.tcyr — VP9's forward transforms and quantizer (src/vp9_ftx.cyr, 0.11.6), held to
+# scripts/refs/vp9_fwd_ref.py: 1,400 drawn blocks of every size and type (noise, near their prediction, flat, black
+# against white, stripes of these) by drawn quantizers at four roundings: their coefficients, the levels, what these
+# come to, and whether a decoder has room for all of it, this last also at its limits. And what the decoder makes of the
+# levels is the block again, as near as the step allows.
+include "src/main.cyr"
+
+var Draw_x = 0;
+fn draw(n): i64 {
+    Draw_x = Draw_x ^ (Draw_x << 13);
+    Draw_x = Draw_x ^ (Draw_x >> 7);
+    Draw_x = Draw_x ^ (Draw_x << 17);
+    return (Draw_x >> 20) % n;
+}
+fn fold(h, v): i64 { return (h ^ v) * 0x100000001B3; }
+
+# a block of samples and its prediction: rows of 40 samples, and of 48, with others behind them
+enum Rows { SRC_ROW = 80; PRD_ROW = 96; }
+var Src_p = 0;
+var Prd_p = 0;
+fn put_src(x, y, v): i64 { return store16(Src_p + (y * SRC_ROW) + (x * 2), v); }
+fn put_prd(x, y, v): i64 { return store16(Prd_p + (y * PRD_ROW) + (x * 2), v); }
+fn src_at(x, y): i64 { return load16(Src_p + (y * SRC_ROW) + (x * 2)); }
+fn prd_at(x, y): i64 { return load16(Prd_p + (y * PRD_ROW) + (x * 2)); }
+
+fn block(n, kind) {   # (vp9_fwd_ref.py block)
+    var a = 0;
+    var b = 0;
+    var k = 0;
+    var m = 0;
+    if (kind == 2) {
+        a = draw(256);
+        b = draw(256);
+        if (draw(4) == 0) { a = 255 * draw(2); b = 255 * draw(2); }
+    }
+    if (kind == 4) { a = 1 + draw(n); b = 1 + draw(n); k = draw(n); m = draw(n); }
+    var i = 0;
+    while (i < (n * n)) {
+        var x = i % n;
+        var y = i / n;
+        if (kind == 0) { put_src(x, y, draw(256)); }
+        elif (kind == 1) { put_prd(x, y, draw(256)); }
+        elif (kind == 2) { put_src(x, y, a); put_prd(x, y, b); }
+        else {
+            var v = 0;
+            if (kind == 3) { v = 255 * draw(2); }
+            else { v = 255 * ((((y + k) / a) + ((x + m) / b)) & 1); }
+            put_src(x, y, v);
+            put_prd(x, y, 255 - v);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while ((i < (n * n)) && (kind < 2)) {
+        var x = i % n;
+        var y = i / n;
+        if (kind == 0) { put_prd(x, y, draw(256)); }
+        else { put_src(x, y, dr_clip3(0, 255, prd_at(x, y) + draw(17) - 8)); }
+        i = i + 1;
+    }
+    return 0;
+}
+fn rounding(i): i64 { return load8("\x40\x15\x2B\x40" + i) * (i > 0); }   # 0, 21, 43, 64
+
+fn blocks() {
+    test_group("blocks of every size and type");
+    Draw_x = 88172645463325252;
+    var w = alloc(4104);
+    var lev = alloc(2048);
+    var c = alloc(4096);
+    var q = alloc(VP9Q_SIZE);
+    var work = alloc(VP9X_WORK);
+    var over = 0;     # words touched behind what is a block's
+    var h = 0xCBF29CE484222325;
+    var hd = 0xCBF29CE484222325;
+    var none = 0;
+    var wide = 0;
+    var most = 0;
+    var left = 0;     # coefficients that the decoder left behind
+    var back = 0;     # blocks that come back too far off
+    var behind = 0;   # levels written behind the last
+    var kinds = "\x20\x21\x22\x23\x24\x30\x31\x32\x33\x40\x41\x42\x43\x50";   # log, type
+    var i = 0;
+    dr_fill(c, 0, 4096);
+    while (i < 1400) {
+        var log = load8(kinds + (i % 14)) >> 4;
+        var type = load8(kinds + (i % 14)) & 15;
+        var n = 1 << log;
+        dr_fill(Src_p, 0xA5, 32 * SRC_ROW);
+        dr_fill(Prd_p, 0x5A, 32 * PRD_ROW);
+        dr_fill(work, 0xA5, VP9X_WORK);
+        block(n, (i / 14) % 5);
+        var qi = 1 + draw(255);
+        var round = rounding(draw(4));
+        dr_fill(w, 0xA5, 4104);
+        vp9_fwd(Src_p, SRC_ROW, Prd_p, PRD_ROW, log, type, w, work);
+        over = over + (load64(w + (n * n * 4)) != 0xA5A5A5A5A5A5A5A5);
+        over = over + (load64(work + VP9FT_WORK) != 0xA5A5A5A5A5A5A5A5);
+        if (n < 32) {     # (the differences, then a line)
+            if (type != VP9X_WHT) { over = over + (load64(work + (n * n * 4)) != 0xA5A5A5A5A5A5A5A5); }
+            over = over + (load64(work + 8192 + (n * 8)) != 0xA5A5A5A5A5A5A5A5);
+        }
+        var k = 0;
+        while (k < (n * n)) {
+            var v = (load32(w + (k * 4)) << 32) >>> 32;
+            h = fold(h, v);
+            if (v < 0) { v = 0 - v; }
+            if (v > most) { most = v; }
+            k = k + 1;
+        }
+        var dc = load16(VP9_T + VP9T_DC_Q + (qi * 2));
+        var ac = load16(VP9_T + VP9T_AC_Q + (qi * 2));
+        var scan = vp9_scan(log - 2, 0);
+        if (type == VP9X_WHT) { vp9_quant_lossless(q); }
+        else {
+            vp9_quant_set(q, dc, ac, log, round);
+            if (log < 5) { scan = vp9_scan(log - 2, (0x0120 >> (type * 4)) & 3); }
+        }
+        dr_fill(lev, 0xA5, 2048);
+        var got = vp9_quant(w, q, scan, n * n, lev, c);
+        var many = got & 65535;
+        k = 0;
+        while (k < many) {
+            hd = fold(hd, (load16(lev + (k * 2)) << 48) >>> 48);
+            k = k + 1;
+        }
+        behind = behind + ((many < 1024) && (load16(lev + 2046) != 0xA5A5));
+        k = 0;
+        while (k < (n * n)) {
+            hd = fold(hd, (load32(c + (k * 4)) << 32) >>> 32);
+            k = k + 1;
+        }
+        hd = fold(hd, got);
+        none = none + (many == 0);
+        dr_fill(work, 0xA5, VP9X_WORK);
+        if (many != 0) { vp9_itx_add(Prd_p, PRD_ROW, c, log, (got >> 16) & 65535, type, 8, work); }
+        var fits = vp9_fits(got, log, type, work);
+        hd = fold(hd, fits);
+        wide = wide + (fits == 0);
+        k = 0;
+        while (k < 4096) { left = left + (load64(c + k) != 0); k = k + 8; }
+        # each coefficient is off by half a step at most, the block by an eighth of that: its squares by a 256th of the
+        # steps', and for all that is rounded besides, a sample and a half each
+        var off = 0;
+        k = 0;
+        while (k < (n * n)) {
+            var d = src_at(k % n, k / n) - prd_at(k % n, k / n);
+            off = off + (d * d);
+            k = k + 1;
+        }
+        if (type == VP9X_WHT) { back = back + (off != 0); }
+        elif ((round == 64) && (fits != 0)) {
+            var step = (((n * n) - 1) * ac * ac) + (dc * dc);
+            back = back + (off > ((step / 128) + (n * n * 2)));
+        }
+        i = i + 1;
+    }
+    assert_eq(h, 0x92f28025c3360b00, "the coefficients of 1,400 blocks");
+    assert_eq(hd, 0xf3535577576aca03, "their levels, what these come to, which places have some, and whether they fit");
+    assert_eq(none, 196, "blocks with no level");
+    assert_eq(wide, 19, "...and that a decoder may not have room for");
+    assert_eq(most, 65279, "and one as far apart as can be");
+    assert_eq(over, 0, "nothing is written behind a block's own");
+    assert_eq(left, 0, "nothing is left behind the decoder's transform");
+    assert_eq(behind, 0, "nothing is written behind the last level");
+    assert_eq(back, 0, "each comes back within what its step allows, a lossless one as it was");
+    return 0;
+}
+
+# vp9_fits at its limits: 23124 is the most that a row or a column may give, the residue being this shifted, 361 for
+# 16x16 and 32x32, 722 for 8x8 and 1445 for 4x4
+fn at(w, i, v): i64 { return store64(w + (i * 8), v); }
+fn sum_of(n): i64 { return (n << 32) | (3 << 16) | 9; }   # a block of that sum with more than its first coefficient
+fn res(w, i, v): i64 { return store16(w + 8704 + (i * 2), v); }
+fn limits() {
+    test_group("what a decoder has room for");
+    var w = alloc(VP9X_WORK);
+    dr_fill(w, 0x7F, VP9X_WORK);              # (large numbers everywhere)
+    assert_eq(vp9_fits(sum_of(23124), 5, VP9X_DCT, w), 1, "a sum that is small enough is enough");
+    assert_eq(vp9_fits(sum_of(23125), 5, VP9X_DCT, w), 0, "...and one more is not");
+    assert_eq(vp9_fits((32767 << 32) | 1, 5, VP9X_DCT, w), 1, "a first coefficient alone may be all there is room for");
+    assert_eq(vp9_fits((32768 << 32) | 1, 5, VP9X_DCT, w), 0, "...and no more");
+    assert_eq(vp9_fits((32767 << 32) | 1, 4, 3, w), 0, "but a sine transform does not make one number of it");
+    var log = 2;
+    while (log < 6) {
+        var n = 1 << (2 * log);
+        var top = 361;
+        if (log == 3) { top = 722; }
+        if (log == 2) { top = 1445; }
+        var got = sum_of(40000);
+        dr_fill(w, 0x7F, VP9X_WORK);          # (behind a block's own it does not matter)
+        dr_fill(w, 0, n * 8);
+        dr_fill(w + 8704, 0, n * 2);
+        var bad = 0;
+        var k = 0;
+        while (k < 2) {
+            var i = k * (n - 1);              # the first and the last
+            at(w, i, 23124);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 1);
+            at(w, i, 0 - 23124);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 1);
+            at(w, i, 23125);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 0);
+            at(w, i, 0 - 23125);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 0);
+            at(w, i, 0);
+            res(w, i, top);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 1);
+            res(w, i, 0 - top);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 1);
+            res(w, i, top + 1);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 0);
+            res(w, i, 0 - top - 1);
+            bad = bad + (vp9_fits(got, log, VP9X_DCT, w) != 0);
+            res(w, i, 0);
+            k = k + 1;
+        }
+        assert_eq(bad, 0, "the most that a row or a column gives, of either sign, in the first place and the last");
+        log = log + 1;
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    vp9_tables();
+    Src_p = alloc(32 * SRC_ROW);
+    Prd_p = alloc(32 * PRD_ROW);
+    blocks();
+    limits();
+    var f = assert_summary();
+    if (f > 255) { f = 255; }
+    return f;
+}
+var r = main();
+sys_exit_group(r);
