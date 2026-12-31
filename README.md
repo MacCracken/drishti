@@ -114,11 +114,11 @@ coded data, which others do not ask for: of the bits of small streams 90 in 100 
 would be. Its memory has a bound with a proof (0.11.4, [ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)), and 133 clips
 of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 
-**Gates at 0.11.4:** `make test` 103 suites, 137,943 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
+**Gates at 0.11.5:** `make test` 108 suites, 138,531 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
-skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 295 matched / 0 regressed / 0
-skipped; `make conformance-vp9` 563 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.43 times libvpx's CPU time without SIMD for VP8
-and 1.22 for VP9, of the 1.5 there may be.
+skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 420 matched / 0 regressed / 0
+skipped; `make conformance-vp9` 563 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.41 times libvpx's CPU time without SIMD for VP8
+and 1.19 for VP9, of the 1.5 there may be.
 
 What is not done of the last family: VP9's encoder, and rate control for both.
 

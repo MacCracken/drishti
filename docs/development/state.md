@@ -6,6 +6,43 @@
 
 ## Version
 
+**0.11.5** — cut 2026-12-31. **drishti emits VP8 that others decode**, key frames and inter frames, and what they make of it is
+the encoder's own reconstruction. Bites, each committed as it landed: the writers with key frames; the pictures predicted from
+others; what planted faults and a fresh review found. **The outcome holds.** At a fixed quantizer so far: rate control, and the
+bar for quality, are 0.11.8's.
+- **The writers** (`src/vp8_write.cyr`) are the decoder's parse the other way. One walk writes, weighs or counts, so what an
+  encoder weighs is what it writes. libvpx's 62 streams and 500 drawn ones, read to records and written again, give libvpx the
+  same pictures (the gate's `rewrite`); 1,600 of the 62's 1,934 frames come out byte for byte, the others with something said once
+  that was said twice.
+- **The encoder** decides over a decoder's records (`src/vp8_enc.cyr`): prediction, transforms and filter are that decoder's
+  functions, so there is no second reconstruction that could differ. A frame is decided first, then its probabilities chosen by
+  what was counted, then it is written. Inter macroblocks (`src/vp8_enc_p.cyr`): no motion, the neighbours' vectors and a new one
+  from each of up to three pictures, in up to sixteen pieces, with tokens or skipped, or intra. The search (`src/vp8_me.cyr`) ends
+  on quarter samples of what a decoder predicts.
+- **Derived, then measured.** The forward transforms follow from the RFC's inverse. lambda follows from theory and did not hold:
+  five eighths of it is best over five clips, by 2% of the bits.
+- **How choices are held**, which no decoder can judge: a second encoder in Python over the port of the RFC
+  (`scripts/refs/vp8_enc_ref.py`) weighs every choice again, looks for every vector again, and holds each stream of the suite and
+  the small ones of the gate to it. The two agreed on inter frames at the first run; with any one rule changed they part (lambda
+  by 1 in 74 is noticed).
+- **A first look at how good it is** (`build/vpx-tools/bd8.py`, luma, five clips of 30 pictures at four fixed quantizers): 2.5%
+  fewer bits than `vpxenc --good --cpu-used=0` in one pass without a lag, with all three references; 1.8% more with the last
+  picture alone. At about four times its CPU time without SIMD. The comparison that counts, and the bar, are 0.11.8's.
+- **What planted faults and a fresh review found.** Of 5,677 small faults in the new files, 549 lived at first in the encoder, the
+  search, the transforms and the metrics; the suite asks for the rarer turns by name now, and those that still live change nothing
+  that can be seen. The review coded some 55,000 frames of its own, 26,000 of them by an encoder that decides at random, and no
+  decoder read one differently, nor did anything leave its memory. What it did find: behind a jump of the quantizer index the
+  filter's level took several frames to follow, which it looks for from the frame's own index now; a first partition that is too
+  long cost coefficients 4 to 40 dB, where now its own bits weigh more and modes become plainer; and nothing held a frame's header
+  to the settings that were asked for, which the gate and the suite's judge now do. Of 561 faults more in what that changed 77
+  lived, and one of them mattered: no test had a partition run out of memory while it grew, where one line stops a stream cut
+  short from being returned as a good one.
+- **Gates at the cut:** make test 108 suites, 138,531 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp8`
+  420 / 0 / 0 on the released sources; `make conformance` 9311 / 0 / 0 / 0, `make conformance-vp9` 563 / 0 / 0, `make conformance-h264`
+  1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on frozen copies from which those differ in the files
+  of VP8's encoder and nothing else; `make bench-vpx` 1.41 and 1.19; 24,000 mutants of VP8's seeds; the changed suites on
+  aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
+
 **0.11.4** — cut 2026-12-31. **Both decoders are hardened and fast enough to use.** The bar, the user's: at most 1.5 times libvpx's CPU time
 without its SIMD. VP8 takes 1.43 times it over its 62 streams, VP9 1.22 over its 314; before, about 3 and 1.8 to 3. Bites, each committed as
 it landed: VP9's memory; the streams nobody judged yet; the speed; and what a fresh review found.
@@ -2542,7 +2579,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the
   tables against the RFC's text (`tables`). Since 0.11.4 also the 5 streams libvpx is tested to refuse without harm
   (`tests/vp8/invalid.tsv`; `invalid`), 12 files of several streams one behind the other (`joined`), and 92 clips that libvpx's
-  encoder makes there, judged by the port, libvpx and ffmpeg (`vpxenc`). Two minutes.
+  encoder makes there, judged by the port, libvpx and ffmpeg (`vpxenc`). Since 0.11.5 the 62 and 500 drawn streams read and
+  written again (`rewrite`), and 491 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's decoder, each
+  header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Four minutes.
 - `make conformance-vp9` (0.11.1) — VP9's gate: each of the 314 streams libvpx's own suite decodes
   (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
   probability held to a traced libvpx, and every picture, shown or not (0.11.2, 0.11.3), those that a player gets to their
@@ -2878,6 +2917,8 @@ other constants), `plant.sh` (one fault). A new worktree needs `ref`,
   (`insnall.py`). The compiler does not fold a product whose bit 63 is set, and gives registers to the first five locals that live to a
   loop's end.
 - A constant that theory gives is a place to begin: measure it (lambda, 0.11.5). A search's own limits need cases of their own, or a fault in them shows nowhere.
+- A sweep over failing allocations reaches only the buffers that its input makes grow (0.11.5). A setting is not tested until something
+  reads it out of the stream. And a suite that is red already calls every planted fault noticed: see it green first.
 - `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
 
 ### What the closed arcs left that still holds
