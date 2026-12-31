@@ -41,7 +41,7 @@ item. These rules exist so no arc does that again.
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
-| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes) and 0.11.4 (both decoders hardened and fast) done; 0.11.5–0.11.10 planned, the last the P(-1) pass |
+| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes), 0.11.4 (both decoders hardened and fast) and 0.11.5 (VP8 encodes) done; 0.11.6–0.11.10 planned, the last the P(-1) pass |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
 | **1.0.0** | **Close-out** | clean cut, all criteria green | — | one |
@@ -407,7 +407,7 @@ gitignored `build/`. The judges, probed 2026-12-29, not estimated:
 | **0.11.2** (cut 2026-12-29) | **VP9's key and intra-only pictures are bit-exact**, in every profile. | The transforms of 4 to 32 and the lossless one, ten intra modes, the loop filter, tiles, 10 and 12 bits, the other chroma formats. |
 | **0.11.3** (cut 2026-12-30) | **VP9 decodes: 314 of 314 streams to the MD5 of every picture.** | Prediction by one and two pictures, the four filters, references of another size, hidden and repeated pictures, layered streams; what a player calls (`vp9_decoder_*`). |
 | **0.11.4** (cut 2026-12-31) | **Both decoders are hardened and fast enough to use.** The bar, the user's (2026-12-29): at most 1.5 times libvpx's CPU time without its SIMD. | Invalid, joined and vpxenc's streams judged by both others; where VP9 goes on behind an error, decided; the memory bound with a proof, and a size limit that counts whole superblocks; four samples at a time in both decoders; `make bench-vpx`, which holds the bar. |
-| **0.11.5** | **drishti emits VP8 that others decode**: key frames and inter pictures, to its reconstruction. | The writers, the forward transforms, motion search, decisions by rate and distortion. |
+| **0.11.5** (cut 2026-12-31) | **drishti emits VP8 that others decode**: key frames and inter pictures, to its reconstruction. | The writers, held to libvpx's own streams written again; the forward transforms, derived from the inverse; motion search in up to three pictures; decisions by rate and distortion, judged by a second encoder over the RFC's port. |
 | **0.11.6** | **VP9 key frames that others decode.** | VP9's writers, forward transforms, partition search. |
 | **0.11.7** | **VP9 inter pictures that others decode.** | Motion search over its block sizes, prediction by two pictures, hidden altref pictures in superframes. |
 | **0.11.8** | **Both hit a target bitrate, and are measured against vpxenc.** | Rate control on `src/rc.cyr`; quality, and the bar for it, with the user. |

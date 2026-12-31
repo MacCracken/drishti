@@ -83,7 +83,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 47}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 48}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -476,6 +476,8 @@ def owns():
     out = [Owns('own-%d' % k, [own(s) for s in range(k * OWN, (k + 1) * OWN)]) for k in range(40)]
     for w, h, sets in ((640, 360, dict(q=20)), (1280, 720, dict(q=50, parts=8)), (1920, 1080, dict(q=90, parts=4)), (3840, 2160, dict(q=30, parts=2)), (16383, 16, dict(q=60)), (16, 16383, dict(q=60, parts=8))):
         out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 3, **sets)]))
+    # so many macroblocks of B_PRED that the first partition is longer than its size can say, until bits weigh more
+    out.append(Owns('own-too-long', [Own('nullsrc=s=6000x5600:r=30,noise=alls=100:allf=t', 6000, 5600, 1, q=100, decide=15, parts=8)]))
     return out
 
 

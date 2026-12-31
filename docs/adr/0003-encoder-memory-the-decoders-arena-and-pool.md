@@ -102,3 +102,13 @@ sets, the macroblock records, the last picture's vectors, the rate controller, a
 references as have been searched at once. Rate control codes a picture several times in one call (0.9.7): every attempt
 writes the same reconstruction frame and the same bit writer, and its access unit comes from the call's arena, so the
 arena settles at the most attempts' units a call has made. `tests/h264_rate.tcyr` `test_memory` holds that.
+
+## Amendment (0.11.5): VP8's encoder
+
+The same again, over a decoder of its own (`Vp8Dec`): its pool has the reconstruction and the pictures referred to, four
+frames when each of the three is another one. Kept for good besides: the source in whole macroblocks and a picture the
+loop filter is tried on, a record of 96 bytes and 800 bytes of levels for each macroblock (a frame is decided before it
+is written, for its probabilities stand in front of what is read by them), the last picture's vectors. That is less than
+22 bytes a luma sample of whole macroblocks. A call's arena has the bool encoders' buffers, which double, and the frame
+that is returned: at most ten times the longest frame. `make conformance-vp8` holds every clip of its section `enc` to
+the sum, and `tests/vp8_enc.tcyr` that nothing is taken once the pictures referred to have all been different.

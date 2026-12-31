@@ -64,14 +64,84 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
     if (v > 255) { return 255; }
     return v;
 }
+# vp8_enc_ref.py broad
+fn broad(seed, p, x, y): i64 {
+    var s = seed + (1000 * p);
+    var i = x >> 5;
+    var j = y >> 5;
+    var u = x & 31;
+    var t = y & 31;
+    var top = (mix(i, j, s) * (32 - u)) + (mix(i + 1, j, s) * u);
+    var low = (mix(i, j + 1, s) * (32 - u)) + (mix(i + 1, j + 1, s) * u);
+    var v = (((top * (32 - t)) + (low * t) + 512) >> 10) + (mix(x, y, s) & 15);
+    if (v > 255) { return 255; }
+    return v;
+}
+# kind 8, vp8_enc_ref.py jumps: each macroblock a piece of the picture before, which f still is
+var Was = 0;
+fn jump(f, seed, k): i64 {
+    var a = (seed % 3) == 1;
+    var b = (seed % 3) == 2;
+    var p = 0;
+    while (p < 3) {
+        var w = dr_frame_plane_width(f, p);
+        var h = dr_frame_plane_height(f, p);
+        var s = 4 - (p > 0);
+        var i = 0;
+        while (i < (w * h)) { store16(Was + (i * 2), dr_frame_get(f, p, i % w, i / w)); i = i + 1; }
+        i = 0;
+        while (i < (w * h)) {
+            var x = i % w;
+            var y = i / w;
+            var mx = (x >> s) + (k * a);
+            var my = (y >> s) + (k * b);
+            var u = dr_clip3(0, w - 1, x + (((mix(mx, my, seed) & 63) - 32) >>> (p > 0)));
+            var v = dr_clip3(0, h - 1, y + (((mix(mx, my, seed + 1) & 63) - 32) >>> (p > 0)));
+            dr_frame_set(f, p, x, y, load16(Was + (((v * w) + u) * 2)));
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+fn texel(f, seed, p, kind, k, x, y): i64 {
+    if (kind == 8) { return broad(seed, p, x, y); }
+    return sample(seed, p, kind, k, x, y, dr_frame_width(f));
+}
+# kind 9, its shifts: how far all of picture k has moved from the one before, across (i 1) and down (2)
+fn shift(seed, k, i): i64 {
+    var v = mix(k, i, seed);
+    return (16 + (v & 15)) * (1 - ((v >> 3) & 2)) * (k & 1);
+}
 fn picture(f, seed, kind, k): i64 {
+    if (kind == 9) {
+        var dx = shift(seed, k, 1);
+        var dy = shift(seed, k, 2);
+        var c = 0;
+        while (c < 3) {
+            var wide = dr_frame_plane_width(f, c);
+            var high = dr_frame_plane_height(f, c);
+            var i = 0;
+            while (i < (wide * high)) {
+                var u = dr_clip3(0, wide - 1, (i % wide) + (dx >>> (c > 0)));
+                var v = dr_clip3(0, high - 1, (i / wide) + (dy >>> (c > 0)));
+                dr_frame_set(f, c, i % wide, i / wide, broad(seed + (k & (0 - 2)), c, u, v));
+                i = i + 1;
+            }
+            c = c + 1;
+        }
+        return 0;
+    }
+    if (kind == 8) {
+        if (k > 0) { return jump(f, seed, k); }
+    }
     var p = 0;
     while (p < 3) {
         var w = dr_frame_plane_width(f, p);
         var y = 0;
         while (y < dr_frame_plane_height(f, p)) {
             var x = 0;
-            while (x < w) { dr_frame_set(f, p, x, y, sample(seed, p, kind, k, x, y, dr_frame_width(f))); x = x + 1; }
+            while (x < w) { dr_frame_set(f, p, x, y, texel(f, seed, p, kind, k, x, y)); x = x + 1; }
             y = y + 1;
         }
         p = p + 1;
@@ -94,7 +164,7 @@ fn seen(x, f): i64 {
 }
 
 fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, refs, bytes, sum,
-    pics): i64 {
+    pics, kinds): i64 {
     var err = 0;
     var e = vp8_encoder_new(q, decide, &err);
     var set = vp8_encoder_set_loop_filter(e, level, sharp) + vp8_encoder_set_partitions(e, parts);
@@ -118,6 +188,9 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, vers
         while (i < len) { x = fold(x, load8(out + i)); i = i + 1; }
         n = n + len;
         y = seen(y, rec);
+        i = 0;
+        var much = 1;
+        while (i < 6) { kinds = kinds - (vp8_encoder_mbs(e, i) * much); much = much * 1000; i = i + 1; }
         # drishti's own decoder has the same picture
         var f = vp8_decoder_decode(Dec, out, len, &err);
         if ((f == 0) || (seen(7, f) != seen(7, rec))) { Bad = Bad + 1; }
@@ -127,6 +200,7 @@ fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, vers
     assert_eq(x, sum, "...and which");
     assert_eq(y, pics, "...and its pictures");
     assert_eq(vp8_encoder_count(e), frames, "...and that it says so");
+    assert_eq(kinds, 0, "...and of what kinds its macroblocks are");
     Clips = Clips + 1;
     return 0;
 }
@@ -178,7 +252,92 @@ fn costs() {
         t = t + 1;
     }
     assert_eq(bad, 0, "a block's by the table and by its bools");
+    # and n x n blocks without any, whatever is beside them
+    dr_fill(lev, 0, 32);
+    var i = 0;
+    var near = 0;
+    t = 0;
+    while (t < 256) {
+        var n = 2 + (2 * (t & 1));
+        var a = mix(t, 1, 9) & 0x0F;
+        var l = mix(t, 2, 9) & 0x0F;
+        var sides[8];   # bytes: above, then on the left
+        i = 0;
+        while (i < 4) { store8(&sides + i, (a >> i) & 1); store8(&sides + 4 + i, (l >> i) & 1); i = i + 1; }
+        var y2 = (t >> 1) & 1 & (n == 4);
+        var kind = (3 - (3 * y2)) * (n == 4) + (2 * (n == 2));
+        store64(&w + VP8W_COST, 0);
+        i = 0;
+        while (i < (n * n)) {
+            near = 0;
+            if (i < n) { near = load8(&sides + i); }
+            if ((i % n) == 0) { near = near + load8(&sides + 4 + (i / n)); }
+            vp8_write_block(&w, probs + (kind * 264), y2, near, lev);
+            i = i + 1;
+        }
+        if (vp8_enc_none(n, y2, c + (kind * 1024), &sides, &sides + 4) != load64(&w + VP8W_COST)) { bad = bad + 1; }
+        t = t + 1;
+    }
+    assert_eq(bad, 0, "...and of blocks without tokens");
     assert_gt(tokens, 3000, "(most of them have some)");
+    return 0;
+}
+
+# A search by itself (vp8_enc_ref.py searches): a block of one drawn picture in another, from drawn vectors, by the rule
+# at the head of src/vp8_me.cyr
+var Searched = 0;
+fn ve_search(i, x, y, w, h, hands, version, j, row, col): i64 {
+    var kind = load8("\x04\x05\x01\x04" + (i & 3));
+    var err = 0;
+    var src = dr_frame_new(64, 48, 1, 0, 0, 8, 0, &err);
+    var old = dr_frame_new(64, 48, 1, 0, 0, 8, 0, &err);
+    var to = dr_frame_new(64, 48, 1, 0, 0, 8, 0, &err);
+    var k = 0;
+    while (k < (64 * 48)) {
+        dr_frame_set(src, 0, k & 63, k >> 6, sample(100 + i, 0, kind, 0, k & 63, k >> 6, 64));
+        dr_frame_set(old, 0, k & 63, k >> 6, sample(100 + i, 0, kind, 1 + (mix(i, 1, 77) & 3), k & 63, k >> 6, 64));
+        k = k + 1;
+    }
+    var p[40];     # bytes: 38 probabilities
+    dr_copy(&p, VP8_T + VP8T_MV, 38);
+    k = 0;
+    while ((k < 38) && ((i % 5) == 0)) { store8(&p + k, mix(k, i, 5) | 1); k = k + 1; }
+    var m = alloc(VP8ME_SIZE);
+    dr_fill(m, 0xA5, VP8ME_SIZE);
+    var stride = dr_frame_plane_stride(src, 0) * 2;
+    store64(m + VP8ME_SRC, dr_frame_plane_ptr(src, 0) + (y * stride) + (x * 2));
+    store64(m + VP8ME_SS, stride);
+    store64(m + VP8ME_REF, dr_frame_plane_ptr(old, 0));
+    store64(m + VP8ME_RS, stride);
+    store64(m + VP8ME_TO, dr_frame_plane_ptr(to, 0) + (y * stride) + (x * 2));
+    store64(m + VP8ME_PW, 64);
+    store64(m + VP8ME_PH, 48);
+    store64(m + VP8ME_X, x);
+    store64(m + VP8ME_Y, y);
+    store64(m + VP8ME_W, w);
+    store64(m + VP8ME_H, h);
+    store64(m + VP8ME_VERSION, version);
+    store64(m + VP8ME_WORK, alloc(VP8R_WORK));
+    store64(m + VP8ME_LAM, ((mix(i, 2, 77) * mix(i, 3, 77)) >> 2) + 1);
+    store64(m + VP8ME_COST, alloc(8192));
+    vp8_me_costs(load64(m + VP8ME_COST), &p);
+    var by = vp8_clamp_mv(vp8_mv(2 * (mix(i, 9, 77) - 128), 2 * (mix(i, 10, 77) - 128)), x >> 4, y >> 4, 4, 3);
+    var n = 0;
+    if ((i % 9) == 0) { by = vp8_mv(2000 + (2 * mix(i, 9, 77)), 2000 + (2 * mix(i, 10, 77))); n = 36; }
+    vp8_me_window(m, x >> 4, y >> 4, 4 + n, 3 + n + (n > 0), by);
+    store64(m + VP8ME_N, 0);
+    vp8_me_hand(m, by);
+    k = 0;
+    while (k < hands) {
+        vp8_me_hand(m, vp8_mv(2 * (mix(i, 11 + (2 * k), 77) - 128), 2 * (mix(i, 12 + (2 * k), 77) - 128)));
+        k = k + 1;
+    }
+    var got = vp8_me_search(m);
+    if ((got != j) || (load64(m + VP8ME_J) != j) || (load64(m + VP8ME_ROW) != row) || (load64(m + VP8ME_COL) != col)) {
+        assert_eq(0 - i, i + 1, "a search");
+        Bad = Bad + 1;
+    }
+    Searched = Searched + 1;
     return 0;
 }
 
@@ -221,13 +380,19 @@ fn refusals() {
     no = no + (vp8_encoder_set_loop_filter(e, 0, 8) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_set_loop_filter(e, 0, 0 - 1) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_set_key_interval(e, 0 - 1) == DR_ERR_BOUNDS);
-    assert_eq(no, 12, "settings past their ends");
+    no = no + (vp8_encoder_set_refs(e, 0) == DR_ERR_BOUNDS) + (vp8_encoder_set_refs(e, 4) == DR_ERR_BOUNDS);
+    assert_eq(no, 14, "settings past their ends");
+    var yes = vp8_encoder_set_q(e, 0) + vp8_encoder_set_q(e, 127) + vp8_encoder_set_partitions(e, 8);
+    yes = yes + vp8_encoder_set_version(e, 3) + vp8_encoder_set_loop_filter(e, 63, 7) + vp8_encoder_set_refs(e, 1);
+    yes = yes + vp8_encoder_set_loop_filter(e, 0 - 1, 0) + vp8_encoder_set_version(e, 0) + vp8_encoder_set_refs(e, 3);
+    assert_eq(yes + vp8_encoder_set_partitions(e, 1), DR_OK, "...and at them");
     no = (vp8_encoder_set_q(0, 1) == DR_ERR_BOUNDS) + (vp8_encoder_set_partitions(0, 1) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_set_version(0, 1) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_set_loop_filter(0, 1, 1) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_set_key_interval(0, 1) == DR_ERR_BOUNDS) + (vp8_encoder_force_key(0) == DR_ERR_BOUNDS);
     no = no + (vp8_encoder_err(0) == DR_ERR_BOUNDS) + (vp8_encoder_count(0) == 0) + (vp8_encoder_last_key(0) == 0);
-    assert_eq(no + (vp8_encoder_mbs(0, 0) == 0), 10, "no encoder");
+    no = no + (vp8_encoder_set_refs(0, 1) == DR_ERR_BOUNDS);
+    assert_eq(no + (vp8_encoder_mbs(0, 0) == 0), 11, "no encoder");
     # pictures it does not take: the encoder goes on
     var len = 5;
     var rec = 5;
@@ -274,9 +439,67 @@ fn refusals() {
     assert_eq(vp8_encoder_count(e), 1, "one was coded");
     assert_eq(vp8_encoder_mbs(e, 0) + vp8_encoder_mbs(e, 1), 4, "of four macroblocks");
     assert_eq(vp8_encoder_mbs(e, 0 - 1) + vp8_encoder_mbs(e, VP8ENC_KINDS), 0, "...and of no other kinds");
+    # the longest sides there are
+    i = 0;
+    while (i < 2) {
+        e = vp8_encoder_new(60, 0, &err);
+        f = dr_frame_new(1 + (16382 * i), 16383 - (16382 * i), 3, 1, 1, 8, 0, &err);
+        dr_frame_fill(f, 0, 90);
+        var out = vp8_encoder_encode(e, f, &len, &rec, &err);
+        vp8_decoder_reset(Dec);
+        var got = vp8_decoder_decode(Dec, out, len, &err);
+        assert_eq(seen(7, got), seen(7, rec), "16,383 samples high, or wide");
+        i = i + 1;
+    }
     return 0;
 }
 
+# An encoder nobody has told anything is one that was told what docs/api.md says are the defaults; and what is asked for
+# between pictures holds from the next one on
+fn defaults() {
+    test_group("defaults, and settings between pictures");
+    var err = 0;
+    var src = dr_frame_new(32, 32, 3, 1, 1, 8, 0, &err);
+    var one = vp8_encoder_new(40, VP8ENC_DECIDE_ALL, &err);
+    var two = vp8_encoder_new(9, VP8ENC_DECIDE_ALL, &err);
+    var set = vp8_encoder_set_refs(two, 3) + vp8_encoder_set_partitions(two, 1) + vp8_encoder_set_version(two, 0);
+    set = set + vp8_encoder_set_loop_filter(two, 0 - 1, 0) + vp8_encoder_set_key_interval(two, 0);
+    assert_eq(set + vp8_encoder_set_q(two, 40), DR_OK, "all of them said");
+    var same = 0;
+    var keys = 0;
+    var len = 0;
+    var k = 0;
+    while (k < 20) {
+        picture(src, 36, 7, k);
+        var a = vp8_encoder_encode(one, src, &len, 0, &err);
+        var n = len;
+        keys = (keys << 1) | vp8_encoder_last_key(one);
+        var b = vp8_encoder_encode(two, src, &len, 0, &err);
+        same = same + ((n == len) && memeq(a, b, n));
+        k = k + 1;
+    }
+    assert_eq(same, 20, "twenty frames alike, golden and altref among them");
+    assert_eq(keys, 1 << 19, "of which the first alone is a key frame");
+    # another partition count, a level, an index and a key frame, each on the frame behind the call
+    var s = load64(load64(one + VP8E_WHOLE) + VP8F_STATE);
+    vp8_encoder_set_partitions(one, 4);
+    vp8_encoder_set_loop_filter(one, 21, 5);
+    vp8_encoder_set_q(one, 77);
+    vp8_encoder_force_key(one);
+    vp8_encoder_encode(one, src, &len, 0, &err);
+    var got = (load64(s + VP8S_PARTS) == 4) + (load64(s + VP8S_LEVEL) == 21) + (load64(s + VP8S_SHARP) == 5);
+    assert_eq(got + (load64(s + VP8S_Q) == 77) + vp8_encoder_last_key(one), 5, "as asked for");
+    vp8_encoder_set_key_interval(one, 3);
+    keys = 0;
+    k = 0;
+    while (k < 7) {
+        vp8_encoder_encode(one, src, &len, 0, &err);
+        keys = (keys << 1) | vp8_encoder_last_key(one);
+        k = k + 1;
+    }
+    assert_eq(keys, 0x12, "a key frame every three, counted from the forced one");
+    return 0;
+}
 # A frame whose first partition may be of so many bytes and no more, or a token partition: it is coded with less in it
 # until it fits, and still decodes to what the encoder says
 fn long_ones() {
@@ -398,13 +621,18 @@ fn main() {
     alloc_init();
     dr_alloc_set_poison(1);
     Dec = vp8_decoder_new();
+    Was = alloc(2 * 80 * 80);
     assert_eq(vp8_enc_tables(), DR_OK, "the tables");
     costs();
     test_group("clips, each choice judged");
     var n = ve_clips();
     assert_eq(Clips, n, "as many as there are");
     windows();
+    test_group("searches");
+    n = ve_searches();
+    assert_eq(Searched, n, "each finds the vector that it should, at its cost");
     refusals();
+    defaults();
     long_ones();
     memory();
     oom();

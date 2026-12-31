@@ -185,7 +185,7 @@ class Judge(pic.Pictures):
     def __init__(self, tables, decide, refs=3):
         super().__init__(tables)
         self.decide, self.many, self.weighed, self.level_from = decide, refs, 0, None
-        self.said, self.hints, self.filtered_once = (128, 32, 224, 128), {}, {}
+        self.said, self.hints, self.filtered_once, self.kinds, self.clamped, self.taken = (128, 32, 224, 128), {}, {}, [0] * 7, 0, 0
 
     # ---- what a block costs
 
@@ -449,6 +449,7 @@ class Judge(pic.Pictures):
             m = ref.Mb()
             m.ref = r
             mvs, cnt = s.near(m, *around)
+            self.clamped += any(s.clamp(v, x, y) != v for v in mvs[1:3])
             return [s.clamp(v, x, y) for v in mvs[:3]], cnt
 
         def one(r, how, mv, mvs=None, part=None):
@@ -533,7 +534,13 @@ class Judge(pic.Pictures):
             raise Wrong('macroblock %d, %d, block %d of kind %d: levels %s, and not %s' % (x, y, i, kinds[i], had[i], want[i]))
         if m.skip != (not any(map(any, want))):
             raise Wrong('macroblock %d, %d: skip %d' % (x, y, m.skip))
+        if m.y in (ref.NEAREST, ref.NEAR):
+            s, out = self.s, ref.Mb()
+            v = s.near(m, s.mbs[y - 1][x] if y else out, s.mbs[y][x - 1] if x else out, s.mbs[y - 1][x - 1] if x and y else out)[0][1 + (m.y == ref.NEAR)]
+            self.taken += v != m.mv
         self.skips += m.skip
+        for k, one in enumerate((not m.ref and m.y != ref.B_PRED, m.y == ref.B_PRED, m.skip, m.ref and m.y != ref.SPLIT, m.y == ref.SPLIT, m.ref == 2, m.ref == 3)):
+            self.kinds[k] += bool(one)
         self.whom[m.ref] += 1
         self.mvs_now[x, y] = m.mv
         if not self.key:
@@ -683,7 +690,7 @@ def padded(yuv, w, h, n):
     return out
 
 
-def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3):
+def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3, told=None):
     """how many macroblocks were weighed, each as the stream has it; or Wrong. recon: what the encoder says the pictures are"""
     s = ref.Stream(tables or ref.Tables())
     g, n = Judge(s.t, decide, refs), 0
@@ -706,6 +713,8 @@ def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3):
         n += 1
     if recon is not None and len(recon) != n * size:
         raise Wrong('%d frames, and %d bytes of pictures' % (n, len(recon)))
+    if told is not None:
+        told += g.kinds + [g.clamped, g.taken]
     return g.weighed
 
 
@@ -747,7 +756,53 @@ def sample(seed, p, kind, k, x, y, w):
     return min((top * (32 - g) + low * g + 512 >> 10) + (mix(x, y, s + 7 * k) & 3 if kind == 5 else 0), 255)
 
 
+def broad(seed, p, x, y):
+    """a texture with slopes of 32 samples, which a search can follow, and a little noise, which only the right vector has"""
+    s, i, j, f, g = seed + 1000 * p, x >> 5, y >> 5, x & 31, y & 31
+    top = mix(i, j, s) * (32 - f) + mix(i + 1, j, s) * f
+    low = mix(i, j + 1, s) * (32 - f) + mix(i + 1, j + 1, s) * f
+    return min((top * (32 - g) + low * g + 512 >> 10) + (mix(x, y, s) & 15), 255)
+
+
+def jumps(seed, w, h, frames):
+    """kind 8: each macroblock is a piece of the picture before, from up to 32 samples away; what one had, the one on its left (seed % 3 is 1) or
+    above it (2) has in the next picture, or itself (0): where a search begins at the last picture's vectors it finds them"""
+    a, b, sizes = seed % 3 == 1, seed % 3 == 2, ((w, h), ((w + 1) // 2, (h + 1) // 2), ((w + 1) // 2, (h + 1) // 2))
+    now = [[[broad(seed, p, x, y) for x in range(pw)] for y in range(ph)] for p, (pw, ph) in enumerate(sizes)]
+    out = []
+    for k in range(frames):
+        if k:
+            was, now = now, []
+            for p, (pw, ph) in enumerate(sizes):
+                s, rows = 4 - (p > 0), []
+                for y in range(ph):
+                    row = []
+                    for x in range(pw):
+                        i, j = (x >> s) + k * a, (y >> s) + k * b
+                        dx, dy = (mix(i, j, seed) & 63) - 32 >> (p > 0), (mix(i, j, seed + 1) & 63) - 32 >> (p > 0)
+                        row.append(was[p][min(max(y + dy, 0), ph - 1)][min(max(x + dx, 0), pw - 1)])
+                    rows.append(row)
+                now.append(rows)
+        out.append(b''.join(bytes(r) for p in now for r in p))
+    return b''.join(out)
+
+
+def shifts(seed, w, h, frames):
+    """kind 9: every other picture is new, and the one behind it the same moved by 16 to 31 samples each way, all of it at once: past an edge, where
+    its last samples repeat, the neighbours' vector leads further out than a macroblock's may"""
+    out = []
+    for k in range(frames):
+        dx, dy = ((16 + (mix(k, i, seed) & 15)) * (1 - (mix(k, i, seed) >> 3 & 2)) * (k & 1) for i in (1, 2))
+        for p, (pw, ph) in enumerate(((w, h), ((w + 1) // 2, (h + 1) // 2), ((w + 1) // 2, (h + 1) // 2))):
+            out.append(bytes(broad(seed + (k & ~1), p, min(max(x + (dx >> (p > 0)), 0), pw - 1), min(max(y + (dy >> (p > 0)), 0), ph - 1)) for y in range(ph) for x in range(pw)))
+    return b''.join(out)
+
+
 def clip(seed, w, h, kind, frames):
+    if kind == 8:
+        return jumps(seed, w, h, frames)
+    if kind == 9:
+        return shifts(seed, w, h, frames)
     return bytes(sample(seed, p, kind, k, x, y, w) for k in range(frames) for p in range(3)
                  for y in range((h + 1) // 2 if p else h) for x in range((w + 1) // 2 if p else w))
 
@@ -760,6 +815,7 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 
     (10, 48, 48, 0, 1, 40, 0, 1, -1, 0, 1, 0, 0, 0, 1), (11, 48, 48, 4, 1, 40, 0, 2, -1, 0, 1, 0, 0, 0, 1), (12, 48, 48, 0, 1, 40, 0, 4, 30, 5, 1, 0, 0, 0, 1),
     (13, 48, 48, 4, 1, 80, 0, 8, -1, 0, 1, 0, 0, 0, 1), (14, 48, 32, 0, 2, 50, 0, 15, -1, 0, 1, 1, 0, 0, 1), (15, 48, 32, 4, 2, 50, 0, 15, -1, 0, 1, 2, 0, 0, 1),
     (16, 48, 32, 0, 2, 50, 0, 15, 63, 0, 1, 3, 0, 0, 1), (17, 32, 32, 1, 1, 0, 0, 15, 0, 0, 1, 0, 0, 0, 1), (18, 64, 64, 4, 1, 25, 0, 15, -1, 1, 4, 0, 0, 0, 1),
+    (73, 48, 48, 0, 2, 127, 0, 15, -1, 0, 1, 0, 0, 0, 1),   # (its second picture is best with the highest level of the filter there is)
     # and pictures predicted from others: textures that move, some of them in pieces (5), up to two golden pictures
     (19, 64, 64, 5, 4, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (20, 64, 48, 5, 4, 12, 0, 63, -1, 0, 2, 0, 0, 0, 3), (21, 48, 64, 4, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 3),
     (22, 48, 48, 5, 18, 70, 0, 63, -1, 0, 1, 0, 0, 0, 3), (23, 48, 48, 5, 11, 45, 0, 63, -1, 2, 1, 0, 0, 0, 2), (24, 64, 64, 5, 3, 20, 0, 31, -1, 0, 1, 0, 0, 0, 1),
@@ -767,8 +823,43 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 
     (28, 35, 21, 5, 6, 5, 31, 63, -1, 0, 1, 0, 3, 0, 3), (29, 21, 35, 0, 5, 60, 0, 63, -1, 0, 1, 0, 0, 2, 3), (30, 48, 48, 1, 3, 100, 0, 63, -1, 0, 1, 0, 0, 0, 3),
     (31, 48, 32, 3, 4, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3), (32, 96, 32, 6, 4, 25, 0, 63, -1, 0, 1, 0, 0, 0, 3), (33, 32, 96, 6, 4, 25, 0, 48, 20, 0, 1, 0, 0, 0, 3),
     (34, 1, 16, 5, 4, 0, 40, 63, -1, 0, 1, 0, 0, 0, 3), (35, 48, 48, 2, 4, 90, 0, 63, -1, 0, 1, 0, 0, 0, 3), (36, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3),
-    (37, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 2),
+    (37, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 2), (39, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1), (40, 80, 64, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    (41, 64, 80, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1), (43, 64, 64, 8, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 1),
+    # two rows, or two columns: a neighbour's vector that leads further out than this macroblock's may, and is clamped (16.3); and chosen (9)
+    (44, 64, 32, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (45, 32, 64, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (47, 80, 32, 8, 6, 60, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    (51, 80, 48, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1), (52, 48, 80, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1),
 ]
+
+
+def searches(T):
+    """the lines of tests/vp8_enc.tcyr's search known answers: a block of one drawn picture looked for in another, begun at drawn vectors, inside
+    windows that end near them, at every size and version"""
+    out, n = [], 0
+    for i in range(80):
+        r = [mix(i, k, 77) for k in range(24)]
+        kind = (4, 5, 1, 4)[i & 3]
+        cols, rows = 4, 3
+        g = Judge.__new__(Judge)
+        g.taps, g.filtered_once, g.parts_cost = [[f[6 * k:6 * k + 6] for k in range(8)] for f in (T.sixtap, T.bilinear)], {}, {}
+        g.s = type('S', (), dict(version=(0, 0, 1, 3)[r[0] & 3]))
+        g.src = [[[sample(100 + i, 0, kind, 0, x, y, 64) for x in range(64)] for y in range(48)]]
+        old = [[bytes(sample(100 + i, 0, kind, 1 + (r[1] & 3), x, y, 64) for x in range(64)) for y in range(48)]]
+        g.mvp = [v if i % 5 else mix(k, i, 5) | 1 for k, v in enumerate(T.mv)]
+        g.lamm = (r[2] * r[3] >> 2) + 1
+        mx, my, size = r[4] % cols, r[5] % rows, (16, 16, 8, 4)[r[6] & 3]
+        w, h = (size, size) if i % 7 else ((16, 8) if i & 1 else (8, 16))
+        x, y = 16 * mx + (r[7] % (17 - w) & ~3), 16 * my + (r[8] % (17 - h) & ~3)
+        # what it is coded by is where the window lets a vector be; or so far away, in a larger picture, that none near no motion can be said
+        by = tuple(min(max(2 * (r[9 + k] - 128), -(at + 1) * 128), (n - at) * 128) for k, at, n in ((0, my, rows), (1, mx, cols)))
+        if i % 9 == 0:
+            by, cols, rows = (2000 + 2 * r[9], 2000 + 2 * r[10]), 40, 40
+        hands = [(2 * (r[11 + 2 * k] - 128), 2 * (r[12 + 2 * k] - 128)) for k in range(r[23] % 7)]
+        look = Search(g, old, x, y, w, h, by, ((-(my + 1) * 128, (rows - my) * 128), (-(mx + 1) * 128, (cols - mx) * 128)))
+        look.hands += hands
+        j, v = look.run()
+        n += 1
+        out.append('    ve_search(%d, %d, %d, %d, %d, %d, %d, %d, %d, %d);' % (i, x, y, w, h, len(hands), g.s.version, j, v[0], v[1]))
+    return [line.replace(', -', ', 0 - ') for line in out], n
 
 
 def fold(x, data):
@@ -792,22 +883,32 @@ def pinned(c):
         with open(d + '/build/vp8-enc.ivf', 'rb') as f, open(d + '/build/vp8-enc-recon.yuv', 'rb') as g:
             stream, recon = f.read(), g.read()
     try:
-        judge(stream, yuv, c[7], c[8], recon, refs=c[14])
+        told = []
+        judge(stream, yuv, c[7], c[8], recon, refs=c[14], told=told)
+        if c[0] in (44, 45, 47) and not told[7]:
+            return None, '%s: no vector was clamped in it' % (c,)
+        if c[0] in (51, 52) and not told[8]:
+            return None, '%s: no clamped vector was chosen in it' % (c,)
     except Wrong as x:
         return None, '%s: %s' % (c, x)
     data = b''.join(ref.ivf_frames(stream))
-    return '    ve_clip(%s, %d, %d,\n      %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), len(data), ref_s64(fold(7, data)), ref_s64(fold(7, recon))), None
+    line = '    ve_clip(%s, %d, %d,\n      %d, %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), len(data), ref_s64(fold(7, data)), ref_s64(fold(7, recon)), sum(
+        n * 1000 ** k for k, n in enumerate(told[:6])))
+    return line, None
 
 
 def suite():
     out = ['# tests/vp8/encoded.cyr — made by scripts/refs/vp8_enc_ref.py suite, which says what the clips are and has judged',
            '# every choice in the streams. Not to be edited. ve_clip( seed, width, height, kind, frames,',
-           '# %s, the bytes of its frames,' % ', '.join(NAMES), '# x over them, x over its pictures )', 'fn ve_clips(): i64 {']
+           '# %s, the bytes of its frames,' % ', '.join(NAMES),
+           '# x over them, x over its pictures, the macroblocks of each kind: 1000 times as much for each )', 'fn ve_clips(): i64 {']
     with ProcessPoolExecutor(min(len(CLIPS), max((os.cpu_count() or 2) - 4, 1))) as ex:
         got = list(ex.map(pinned, CLIPS))
     if any(why for _, why in got):
         raise SystemExit('\n'.join(why for _, why in got if why))
-    return '\n'.join(out + [line for line, _ in got] + ['    return %d;' % len(CLIPS), '}', ''])
+    lines, n = searches(ref.Tables())
+    return '\n'.join(out + [line for line, _ in got] + ['    return %d;' % len(CLIPS), '}', '# ve_search( its number, the block, the vectors it begins at, the version, its cost, the vector )',
+                     'fn ve_searches(): i64 {'] + lines + ['    return %d;' % n, '}', ''])
 
 
 def ref_s64(v):

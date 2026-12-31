@@ -413,6 +413,11 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   corrupt frame), `vp8/decoder/decodeframe.c` (partitions that are empty or not all there), `vp8/common/alloccommon.c`
   (`vp8_setup_version`: versions 4-7 decoded as 0; ffmpeg warns and decodes them bilinear; drishti refuses them, for 9.1
   gives them no meaning).
+- **VP8's encoder** (0.11.5). The RFC has the decoder's half alone; what an encoder does is its own. The forward transforms are derived from
+  the inverse ones of 14.3 (`scripts/refs/vp8_fwd_ref.py --check`), the cost of a choice is squared error and bits as in every encoder here, the
+  weight between them the theory's for a high rate, corrected by measurement (`src/vp8_enc.cyr`). libvpx's encoder was run, to compare with, and not read.
+  An encoder keeps clear of what decoders read in different ways (above): no segments, no filter deltas, no vector longer than 4,095 samples or
+  further out than a macroblock's own size, no empty partition, never golden to altref and altref to golden in one frame.
 - **"VP9 Bitstream & Decoding Process Specification"** v0.7 of 2017-02-22 (Grange / de Rivaz / Hunt, Google), a draft —
   authoritative for VP9. Its PDF and the words out of it are in the gitignored `build/vpx-spec/`, pinned by
   `scripts/refs/vp9_ref.py`, which reads its tables out of them. Read for 0.11.1: 6 (the syntax), 7 (semantics), 8.2 to 8.4

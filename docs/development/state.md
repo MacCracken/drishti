@@ -2408,7 +2408,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (108 `[lib]` modules, in `[lib]` dependency order)
+## Source (114 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2418,6 +2418,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/trace.cyr` | core `dr_` (`dr_tr_*`) | the syntax trace (0.10.0, H.264's until then): every element a parser reads, as "position name value" lines, for the gates to hold to JM's and HM's |
 | `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
 | `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
+| `src/metric.cyr` | `dr_` | how far two blocks of samples are apart (0.11.5; the first two were H.264's until then): the sum of absolute differences, of transformed ones, the squared error; for encoders of 8-bit video |
 | `src/rc.cyr` | `dr_` (`dr_rc_*`) | the rate controller every encoder shares (0.9.7; AV1's own from 0.8.10): the reservoir plan over a family's fitted rate curves (ADR 0004), the trial, the follower, CBR's buffer, CQ's floor, a format's own limit on a picture's bits, the recode |
 | `src/av1_obu.cyr` | `av1_` | OBU header parse, iterator walk and header write (5.3.1–5.3.3); trailing-bits / byte-alignment checks (5.3.4 / 5.3.5); the `drop_obu` operating-point test |
 | `src/av1_seq.cyr` | `av1_` | `sequence_header_obu` (5.5.1–5.5.5) → Av1Seq, every field; `choose_operating_point` |
@@ -2472,7 +2473,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h264_mb.cyr` | `h264_` (`h264_pic_*` / `h264_mb_*` / `h264_mbc_*` / `h264_mv_*` / `h264_mot_*`) | `slice_data()` of I, P and B slices under CAVLC and CABAC (CABAC's ctxIdxInc from the neighbours, 9.3.3.1.1) and `macroblock_layer()` (I_NxN 4x4, Intra_16x16, I_PCM; P_Skip, the P_L0 partitions, P_8x8 / P_8x8ref0; B_Skip, B_Direct_16x16, the B partitions over L0 / L1 / Bi, B_8x8 with B_Direct_8x8): neighbours, nC, Intra4x4PredMode (with constrained intra prediction), QP; motion vectors (8.4.1) of both lists, direct prediction spatial and temporal (8.4.1.2) over the co-located picture's kept motion (`h264_pic_save_motion`); the picture's macroblock records and coefficient scratch (0.9.0 bite 2; P 0.9.1 bites 1 and 3; CABAC 0.9.2 bites 1 and 2; B parsed bite 3, their motion bite 4; transform_size_8x8_flag, Intra8x8PredMode and LumaLevel8x8 0.9.3 bite 1) |
 | `src/h264_mbw.cyr` | `h264_` (`h264_mbw_*`) | the macroblock layer writer (0.9.4): `macroblock_layer()` of Intra macroblocks under CAVLC (I_NxN 4x4 and 8x8, Intra_16x16, I_PCM) from the parser's own record and coefficients; since 0.9.5 P macroblocks (every type of Table 7-13, the motion vector differences worked out from the record's vectors) and `mb_skip_run` around them |
 | `src/h264_inter.cyr` | `h264_` (`h264_mc_*`) | inter sample prediction of a rectangle of one motion vector (8.4.2.2: quarter-sample luma, eighth-sample chroma, four samples at a time in 64-bit words) and the weighted combination of one or two (8.4.2.3: default, explicit, implicit) (0.9.3 bite 5; sample by sample in `h264_recon` before) |
-| `src/h264_me.cyr` | `h264_` (`h264_me_*`) | motion estimation (0.9.5, the encode lane): a reference picture's four filtered planes (whole samples and the three kinds of half samples, past every edge), SAD and SATD four samples at a time, the window a vector may point into (A.3.1 k, l), the search (predictions, a hexagon, half and quarter sample rings) |
+| `src/h264_me.cyr` | `h264_` (`h264_me_*`) | motion estimation (0.9.5, the encode lane): a reference picture's four filtered planes (whole samples and the three kinds of half samples, past every edge), the window a vector may point into (A.3.1 k, l), the search (predictions, a hexagon, half and quarter sample rings) |
 | `src/h264_recon.cyr` | `h264_` (`h264_recon_*` / `h264_rc_*`) | reconstruction of one macroblock: Intra_4x4 / Intra_8x8 / Intra_16x16 / chroma prediction (8.3, with constrained intra prediction), I_PCM, an Inter macroblock cut into the largest rectangles that predict alike, the inverse scans, QPC, the level scales of the scaling lists in force (Table 7-2's fall-back rules), the DC transforms, the residual scaling and the 4x4 and 8x8 transforms (8.5), Clip1 into the picture (0.9.0 bite 3; inter 0.9.1 bite 3; High 0.9.3 bite 2) |
 | `src/h264_ftx.cyr` | `h264_` (`h264_ftx_*` / `h264_fq_*`) | the forward 4x4 transform, the DC transforms and the quantiser (0.9.4), derived from the decoder's scaling by `scripts/refs/h264_fwd_ref.py`; levels capped at +-2063 (A.2.1) |
 | `src/h264_deblock.cyr` | `h264_` (`h264_deblock_*` / `h264_db_*`) | the deblocking filter of a picture (8.7): the edge loop with disable_deblocking_filter_idc 0 / 1 / 2, bS per segment (4 / 3 intra; 2 coefficients; 1 or 0 by the partitions' reference pictures and one or two motion vectors, P and B), the thresholds of Tables 8-16 / 8-17, the bS < 4 and bS 4 filters, the 8x8 transform's edges (0.9.0 bite 4; inter edges 0.9.1 bite 3; B edges 0.9.2 bite 4; 8x8 0.9.3 bite 2; bS once a segment, thresholds once an edge, bite 5) |
@@ -2507,6 +2508,11 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8_recon.cyr` | `vp8_` | the transforms (14), intra prediction (12), inter prediction by six taps or two (18; 0.11.0), all four samples at a time (0.11.4) |
 | `src/vp8_loop.cyr` | `vp8_` | the loop filter (15; 0.11.0), simple and normal, over a whole picture, four places of an edge at a time (0.11.4) |
 | `src/vp8_dec.cyr` | `vp8_` (`vp8_decoder_*`) | the streaming decoder (0.11.0): a frame's bytes in, its picture out; golden and altref pictures, memory bounded by a frame pool |
+| `src/vp8_write.cyr` | `vp8_` (`Vp8Put`, `Vp8Whole`) | what the decoder reads, written (0.11.5): a frame's header, its macroblocks' modes and vectors, its tokens; the same walk weighs them, counts them by their probabilities, or writes them |
+| `src/vp8_ftx.cyr` | `vp8_` (`Vp8Quant`) | the forward transforms, derived from the RFC's inverse ones (`scripts/refs/vp8_fwd_ref.py`), and the quantizer (0.11.5) |
+| `src/vp8_me.cyr` | `vp8_` (`Vp8Me`) | motion search (0.11.5): whole samples by differences, then halves and quarters by the transformed differences of what a decoder predicts |
+| `src/vp8_enc.cyr` | `vp8_` (`vp8_encoder_*`) | the encoder (0.11.5): a picture in, a frame out; the macroblocks of a key frame, what tokens cost, the probabilities worth sending, the filter's level |
+| `src/vp8_enc_p.cyr` | `vp8_` | a macroblock of an inter frame (0.11.5): by one vector or several, from up to three pictures, or an intra one; skipped or not |
 | `src/vp9.cyr` | `vp9_` | the front of the uncompressed header (6.2 to 6.2.4): what a frame says of the stream without the one before it |
 | `src/vp9_tab.cyr` | `vp9_` (`VP9T_*`) | the standard's tables (0.11.1), written by `scripts/refs/vp9_ref.py` out of its text; the scans with each place's neighbours and band |
 | `src/vp9_prob.cyr` | `vp9_` (`VP9P_*`, `VP9C_*`) | the probabilities of a frame, how often each value was read, and the adaptation of the one by the other (8.3, 8.4; 0.11.1) |
@@ -2521,7 +2527,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2), four places of an edge at a time, and what it asks of a block, once for each (0.11.4) |
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 108 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 114 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2815,11 +2821,10 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-### Picking up at 0.11.5 (handoff of 0.11.4)
+### Picking up at 0.11.6 (handoff of 0.11.5)
 
-**Where we are.** AV1, H.264 and H.265 are closed; VP8 decodes since 0.11.0 and VP9 since 0.11.3, and since 0.11.4 both are hardened
-and fast enough to use. Nothing is half done. **The next release is 0.11.5: drishti emits VP8 that others decode**, key frames and inter
-pictures, to its own reconstruction. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md)
+**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use; VP8 encodes since 0.11.5, at a fixed
+quantizer. Nothing is half done. **The next release is 0.11.6: VP9 key frames that others decode**, to drishti's own reconstruction. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md)
 (§ 0.11.x).
 
 **What the user has decided for this arc (2026-12-29), and it stands:**
@@ -2830,13 +2835,19 @@ pictures, to its own reconstruction. The plan of the arc, eleven releases with o
   be is set with the user at 0.11.8.
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
 
-**For the encoders there are:** the bool encoder (`vbool_enc_*`; what it writes at the end is VP8's, and VP9's padding, 9.2.3, which keeps
-a frame's last byte from looking like an index, is still to do); a VP8 frame written field by field, as `tests/vp8_dec.tcyr` does it, and
-drawn whole, as the port does it (`scripts/refs/vp8_ref.py`, `Stream`); the decoder's own prediction, transform and loop filter, by which an
-encoder makes its reconstruction; H.264's encoder as the nearest model (`src/h264_enc.cyr`, `h264_me.cyr`, `h264_ftx.cyr`); and the rate
-controller that AV1 and H.264 share (`src/rc.cyr`, ADR 0004; 0.11.8). The judges are libvpx and ffmpeg: both decode what is written to
-the encoder's reconstruction. `docs/sources.md` says where the two read VP8 otherwise than the RFC's own decoder; an encoder keeps clear
-of all of it.
+**For VP9's encoder there are:** VP8's as the model, module for module, and what proved right in it:
+- **The writers first**, each the other half of a function of the decoder (`src/vp8_write.cyr`): one walk through the syntax that writes, weighs or counts,
+  by where a probability stands. Other people's streams read to records and written again are the best judge there is of them (the gate's `rewrite`), before
+  there is an encoder. VP9's counts are the decoder's own already (`VP9C_*`, 8.4), and its compressed header sends differences (6.3).
+- **The encoder over a decoder's records**, so that prediction, transforms, residue and filter are the decoder's (`src/vp8_enc.cyr`, `vp8_dec_predict`).
+- **The second encoder in Python** over the port (`scripts/refs/vp8_enc_ref.py` over `vp8_pic_ref.py`; for VP9 `vp9_pic_ref.py`): written from the stated rules, it finds
+  what no decoder can. It is slow: keep its clips small and judge them side by side.
+- The bool encoder (`vbool_enc_*`), whose bytes are held to the RFC's with carries in them; **what VP9 wants at a partition's end is still to do**: the marker bool in
+  front, and the padding (9.2.3) that keeps a frame's last byte from looking like a superframe's index.
+- `src/metric.cyr` (SAD, SATD, squared error), `dr_frame_spread` (a source in whole blocks: VP9 wants 8), and the forward 4x4 transform's way of doing four columns in
+  a word (`src/vp8_ftx.cyr`). VP9 needs forward cosine transforms of 4 to 32, sine ones of 4 to 16 and the lossless one, derived from 8.7's inverses.
+- The rate controller that AV1 and H.264 share (`src/rc.cyr`, ADR 0004) is for 0.11.8, VP8's too.
+The judges are libvpx and ffmpeg. `docs/sources.md` says where decoders read VP9 otherwise than the standard; an encoder keeps clear of all of it.
 
 **Left to the user, and open:** behind the last bool of VP9's compressed header and of every tile drishti takes nothing but zeros
 (9.2.3), stricter than libvpx and ffmpeg (0.11.1; two places, `vbool_dec_rest_is_zero`; `docs/sources.md` has the figures and the risk);
@@ -2846,7 +2857,9 @@ and VP8 cuts a segment's quantizer index before the deltas are added, as libvpx 
 step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` with `vpxenc` (made by `scripts/refs/vpx_ref.py
 build`), `build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each
 tool is**: all streams to their MD5s in seconds, every line of VP9's against libvpx, planted faults, a profile beside libvpx's, the
-cut. The reviewers' instrumented decoders are in `build/review-0110` to `-0114` (`w/HOW.txt`). A new worktree needs `ref`,
+cut. The reviewers' instrumented decoders are in `build/review-0110` to `-0115` (`w/HOW.txt`). For the encoder: `enc8.py` (one clip), `enc8all.py` (drawn clips
+against both judges), `judge8.py` (against the Python encoder), `bd8.py` (bits at equal quality, against vpxenc or another build), `variant.sh` (a build with
+other constants), `plant.sh` (one fault). A new worktree needs `ref`,
 `build/vpx-vectors`, `build/vpx-spec` and `build/vpx-tools` linked from the main checkout.
 
 **What went wrong before, so that it need not again.**
@@ -2864,6 +2877,7 @@ cut. The reviewers' instrumented decoders are in `build/review-0110` to `-0114` 
 - Speed: a time moves with what else the machine does, and a ratio of times with the cache it leaves; instructions do not
   (`insnall.py`). The compiler does not fold a product whose bit 63 is set, and gives registers to the first five locals that live to a
   loop's end.
+- A constant that theory gives is a place to begin: measure it (lambda, 0.11.5). A search's own limits need cases of their own, or a fault in them shows nowhere.
 - `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
 
 ### What the closed arcs left that still holds

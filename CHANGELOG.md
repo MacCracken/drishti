@@ -2,6 +2,26 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.5] - 2026-12-31
+
+**drishti encodes VP8.** Key frames and inter frames, at a fixed quantizer: libvpx, ffmpeg and drishti's own decoder make of every stream exactly the
+pictures that the encoder says they will.
+
+### Added
+
+- **`vp8_encoder_*`**, VP8's encoder: a picture in, a frame out, and the picture that decoders make of it. By rate and distortion it decides every
+  intra mode, 4x4 blocks with modes of their own, vectors to quarter samples from the last, the golden and the altref picture, macroblocks in
+  two, four or sixteen pieces, which macroblocks to skip, which probabilities to send, and the loop filter's level. All four versions, 1 to 8 token
+  partitions, key frames at an interval or on demand, 1 to 16383 samples a side. [`docs/api.md`](docs/api.md#encoding-vp8-srcvp8_enccyr) has it, with
+  a loop that is tested. A target bitrate comes with 0.11.8.
+- Under it: the writers (`src/vp8_write.cyr`), the forward transforms and the quantizer (`src/vp8_ftx.cyr`), the motion search (`src/vp8_me.cyr`).
+- `make conformance-vp8` has two sections more. `rewrite`: libvpx's 62 streams and 500 drawn ones, read to what their frames say and written again,
+  give libvpx the same pictures; 1,600 of the 62's 1,934 frames come out byte for byte as the other encoder wrote them. `enc`: 487 clips of every size and
+  setting through drishti's encoder, judged by libvpx, by ffmpeg and by drishti's decoder, and the small ones choice by choice by a second encoder in
+  Python over the port of the RFC (`scripts/refs/vp8_enc_ref.py`).
+- `src/metric.cyr`: `dr_sad` and `dr_satd`, which were H.264's motion search's, and `dr_sse`. `dr_frame_spread`: a picture in whole macroblocks,
+  which was its encoder's. H.264's streams are what they were.
+
 ## [0.11.4] - 2026-12-31
 
 **VP8 and VP9 are hardened, and fast enough to use.** Over all of libvpx's own streams each decoder takes less than 1.5 times the CPU time of libvpx

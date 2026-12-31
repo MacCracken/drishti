@@ -1,13 +1,13 @@
 # drishti — the API
 
 This is drishti's public surface: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1 and H.264 and to
-encode them, and to decode H.265, VP8 and VP9. A release in brackets is the one that brought what it stands behind. Every function
+encode them, to decode H.265 and VP9, and to decode and encode VP8. A release in brackets is the one that brought what it stands behind. Every function
 named here is a plain Cyrius function in `dist/drishti.cyr`. The source
-comment on each one is the full contract, and this page points at it. The seven loops below are compiled and run by
+comment on each one is the full contract, and this page points at it. The eight loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
-H.265 [decodes](#decoding-h265-srch265_deccyr), and so do [VP8](#decoding-vp8-srcvp8_deccyr) and
-[VP9](#decoding-vp9-srcvp9_deccyr); the encoders of these two come later in 0.11.x. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+H.265 [decodes](#decoding-h265-srch265_deccyr), and so do [VP8](#decoding-vp8-srcvp8_deccyr), which [encodes](#encoding-vp8-srcvp8_enccyr)
+too, and [VP9](#decoding-vp9-srcvp9_deccyr), whose encoder comes later in 0.11.x. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions
@@ -612,6 +612,58 @@ A key frame may change the size of the pictures; those that come have their own 
 (4 to 7), `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. libvpx shows a frame that ends early, zeros or other data read for what is missing,
 and calls it corrupted when it was coefficients that ended.
 
+## Encoding VP8 (`src/vp8_enc.cyr`)
+
+Since 0.11.5: a picture in, a frame out, which libvpx, ffmpeg and drishti decode to the encoder's own reconstruction, sample for sample
+(`make conformance-vp8`). At a fixed quantizer so far: rate control comes with 0.11.8.
+
+```cyrius
+var err = 0;
+var enc = vp8_encoder_new(40, VP8ENC_DECIDE_ALL, &err);  # index 40 of 0 to 127, every decision
+vp8_encoder_set_key_interval(enc, 150);
+var k = 0;                                               # pictures: an array of count DrFrames (i64)
+while (k < count) {
+    var frame_len = 0; var recon = 0;
+    var frame = vp8_encoder_encode(enc, pictures[k], &frame_len, &recon, &err);
+    if (frame == 0) { break; }                           # err says why; a failure while coding is sticky
+    write_frame(frame, frame_len);                       # frame and recon are valid until the next call
+    k = k + 1;
+}
+```
+
+`vp8_encoder_new(q, decide, &err)`: `q` is the quantizer index, 0 (the finest) to 127, `decide` what the encoder weighs, by rate and
+distortion, bits of:
+
+| bit | decision |
+|---|---|
+| `VP8ENC_DECIDE_Y` 1, `_SUB` 2, `_UV` 4 | the luma mode of an intra macroblock; B_PRED, each 4x4 block with a mode of its own; the chroma mode |
+| `VP8ENC_DECIDE_LOOP` 8 | the loop filter's level, by trying: the one that leaves the least error |
+| `VP8ENC_DECIDE_P` 16 | inter frames between the key frames: a motion search to quarter samples in up to three pictures. Without it every frame is a key frame |
+| `VP8ENC_DECIDE_SPLIT` 32 | a macroblock in two, four or sixteen pieces, each with a vector of its own (needs 16) |
+
+0 decides nothing: the plainest stream of key frames. **`VP8ENC_DECIDE_ALL` (63) decides everything.**
+
+`vp8_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture: 8 bits, 4:2:0, 1 to 16383 samples a side, every one the size of
+the first. It returns the frame's bytes, the payload of an IVF frame or of a WebM or Matroska block (drishti writes IVF:
+`dr_ivf_writer_init`, with the FourCC `VP80`), and at `*recon` (pass 0 when it is not wanted) the picture a decoder shows for it: read it, do
+not write to it, for later ones are predicted from it.
+
+| function | |
+|---|---|
+| `vp8_encoder_set_q(enc, q)` | the index from the next picture on |
+| `vp8_encoder_set_refs(enc, n)` | how many pictures a macroblock may be predicted from: 1, the last; 2, the golden one too, a new one every eight frames; 3, the default, altref too, the golden one before. Each is searched, and a decoder keeps all three anyway |
+| `vp8_encoder_set_key_interval(enc, n)`, `vp8_encoder_force_key(enc)`, `vp8_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
+| `vp8_encoder_set_partitions(enc, n)` | 1, 2, 4 or 8 token partitions, which a decoder may read side by side |
+| `vp8_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7 |
+| `vp8_encoder_set_version(enc, v)` | 0, the default, to 3: simpler filters, less work for a decoder and less of a picture. Before the first picture only |
+| `vp8_encoder_mbs(enc, k)`, `vp8_encoder_count(enc)`, `vp8_encoder_err(enc)` | the last frame's macroblocks by kind; the frames coded; the sticky error |
+
+**What it does not do** yet: a target bitrate, frames that are not shown (altref pictures out of what is to come), segments, a lookahead, scene cuts of its own
+(a new scene is an inter frame of intra macroblocks until `vp8_encoder_force_key`), threads. The colour space and how a player is to scale
+the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
+not take; a failure while a picture is coded is sticky. A frame whose first partition would be longer than its size can say (2^19 - 1
+bytes: tens of megapixels at a low index) is coded with fewer bits until it is not.
+
 ## Decoding VP9 (`src/vp9_dec.cyr`)
 
 All of it (0.11.3), in the four profiles: 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:0 and 4:4:4. Each of the 314 streams libvpx is
@@ -675,6 +727,7 @@ is stricter than libvpx and ffmpeg: nothing but zeros may stand behind the entro
 | how H.265's pictures are made | `src/h265_recon.cyr`; `src/h265_intra.cyr`, `src/h265_mv.cyr` (motion), `src/h265_inter.cyr` (prediction by it), `src/h265_itx.cyr`, `src/h265_deblock.cyr`, `src/h265_sao.cyr` |
 | the parsers of H.265's NAL units, parameter sets, slice headers and picture hashes, and of the slices' data | `src/h265_nal.cyr`, `src/h265_ps.cyr`, `src/h265_slice.cyr`, `src/h265_sei.cyr`, `src/h265_hash.cyr`; `src/h265_cu.cyr`, `src/h265_residual.cyr`, `src/h265_cabac.cyr` |
 | VP8's decoder: what a frame is, errors, memory | `src/vp8_dec.cyr`; `src/vp8.cyr` (a frame's first bytes), `src/vp8_hdr.cyr` (its header, and what lasts) |
+| VP8's encoder: the decisions, the costs, memory | `src/vp8_enc.cyr`; `src/vp8_enc_p.cyr`, `src/vp8_me.cyr` (inter frames, the search), `src/vp8_ftx.cyr` (transforms, quantizer), `src/vp8_write.cyr` (what is written) |
 | VP9's decoder: what a chunk is, errors, memory | `src/vp9_dec.cyr`; `src/vp9_hdr.cyr` (superframes, the headers, and what lasts) |
 | how VP9's pictures are made | `src/vp9_mode.cyr`, `src/vp9_mv.cyr` (modes, vectors), `src/vp9_token.cyr` (coefficients), `src/vp9_recon.cyr` (a block's samples); `src/vp9_inter.cyr`, `src/vp9_intra.cyr`, `src/vp9_itx.cyr`, `src/vp9_loop.cyr`; `src/vpx_bool.cyr` |
 | how VP8's pictures are made | `src/vp8_mode.cyr` (modes and vectors), `src/vp8_token.cyr` (coefficients), `src/vp8_recon.cyr` (transforms, prediction), `src/vp8_loop.cyr` (the filter); `src/vpx_bool.cyr` |
