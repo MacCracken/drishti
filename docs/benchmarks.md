@@ -256,3 +256,42 @@ streams. 0.10.5 took 2.24, 0.10.6 1.27.
 **By instructions**, which no load changes (`scripts/icount.py`), twelve of the streams took 445 billion with 0.10.5, 231
 with 0.10.6 and 202 with 0.10.7: 40% of 0.10.5's for 1920x1080 with B pictures, 50% at very high rates. On ordinary video inter
 prediction is the largest part still: what is left to gain there is SIMD's, which is planned for after v1.0.
+
+## VP8 and VP9 (0.11.4)
+
+Measured by [`scripts/vpx-bench.py`](../scripts/vpx-bench.py) (`make bench-vpx`), which anyone can re-run: some two minutes, with ffmpeg, libvpx as
+`scripts/refs/vpx_ref.py build` makes it, and the streams that `make conformance-vp8` and `-vp9` fetch. The program it times is
+[`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). There is no encoder yet (0.11.5 to 0.11.7).
+
+**The short version:** over all of libvpx's own test streams drishti takes 1.43 times the CPU time of libvpx without its SIMD for VP8, and 1.22 times
+for VP9, one thread each. Beside ffmpeg's decoders, which have SIMD, it takes 0.45 and 1.42 times theirs; VP8's streams are so small that much of ffmpeg's
+time is its start.
+
+| VP8 stream | bytes | pictures | drishti | libvpx, no SIMD | ffmpeg | drishti over the first | over ffmpeg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| vp80-00-comprehensive-008.ivf (1432x888) | 47,323 | 2 | 0.03 s (72/s) | 0.02 s | 0.06 s | 1.38x | 0.44x |
+| vp80-05-sharpness-1438.ivf (176x144) | 30,573 | 11 | 0.02 s (527/s) | 0.02 s | 0.05 s | 1.32x | 0.39x |
+| vp80-02-inter-1418.ivf (176x144) | 110,907 | 108 | 0.09 s (1212/s) | 0.06 s | 0.09 s | 1.38x | 0.98x |
+| vp80-00-comprehensive-014.ivf (175x143, high rate) | 196,808 | 49 | 0.04 s (1185/s) | 0.03 s | 0.06 s | 1.52x | 0.64x |
+| all 62 | 3,562,037 | 1932 | 1.86 s (1036/s) | 1.31 s | 4.18 s | 1.43x | 0.45x |
+
+| VP9 stream | bytes | pictures | drishti | libvpx, no SIMD | ffmpeg | drishti over the first | over ffmpeg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| vp90-2-00-quantizer-00.webm (352x288, the finest quantizer) | 148,198 | 2 | 0.03 s (68/s) | 0.01 s | 0.07 s | 2.22x | 0.44x |
+| vp90-2-00-quantizer-32.webm (352x288) | 17,194 | 2 | 0.01 s (176/s) | 0.01 s | 0.06 s | 1.32x | 0.19x |
+| vp90-2-09-aq2.webm (352x288, segments) | 129,312 | 100 | 0.24 s (421/s) | 0.21 s | 0.11 s | 1.16x | 2.12x |
+| vp90-2-08-tile-4x4.webm (1440x1080, sixteen tiles) | 159,992 | 5 | 0.26 s (19/s) | 0.17 s | 0.11 s | 1.55x | 2.31x |
+| vp91-2-04-yuv444.webm (4:4:4) | 16,114 | 10 | 0.04 s (235/s) | 0.04 s | 0.07 s | 1.06x | 0.62x |
+| vp92-2-20-10bit-yuv420.webm (10 bits) | 12,690 | 10 | 0.01 s (860/s) | 0.01 s | 0.06 s | 1.57x | 0.18x |
+| all 314 | 25,668,127 | 4876 | 53.25 s (92/s) | 43.55 s | 37.60 s | 1.22x | 1.42x |
+
+Measured 2026-12-31 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with libvpx 1.17.0 and ffmpeg 9.1, the least of two runs each, four streams at a time
+beside other work (a load of 6 on 16 threads). A ratio moves with that by some hundredths, up to 0.05 at a load of 25: a picture's samples are
+16 bits wide here, and what else is in the caches counts.
+
+**The bar.** `make bench-vpx` fails when drishti takes more than 1.5 times libvpx's time without SIMD over all the streams of either codec. 0.11.3 took
+about twice what 0.11.4 does. By instructions, which no load changes, it is 1.47 times libvpx's for VP8 and 1.11 for VP9.
+
+**Where it is slowest:** at very high rates, where nearly all of the time goes into reading coefficients bool by bool, and no two at once: VP9's
+`vp90-2-09-subpixel-00.ivf` takes 2.35 times libvpx's. The filters and predictions take four samples to a word already; what is left to gain there is SIMD's, which is planned
+for after v1.0.

@@ -13,9 +13,11 @@ without its SIMD, one thread, which is the bar set for them. Their memory is bou
   frame refused, read or passed over as the port of the standard has it, or libvpx where a stream is too large for the port. `joined`: files of several streams one behind the other, cut off anywhere, of changing
   sizes, depths and chroma formats, by one decoder to the published MD5s. `vpxenc`: 92 clips of VP8 and 133 of VP9 that libvpx's encoder makes there, at each of its
   speeds, in every profile and with each of its tools, judged by the port, by libvpx and by ffmpeg.
-
 - `make bench-vpx` (`scripts/vpx-bench.py`, `programs/bench-vpx.cyr`): both decoders over all of libvpx's streams against libvpx without SIMD and ffmpeg, and the bar
   they are held to: at most 1.5 times libvpx's CPU time, for each codec over all its streams.
+
+- `tests/vpx_bool.tcyr` holds the bool encoder's bytes to RFC 6386's for 800 drawn streams with 201 carries in them, which no test had made
+  before. Nothing was wrong with it.
 
 ### Changed
 

@@ -6,6 +6,37 @@
 
 ## Version
 
+**0.11.4** — cut 2026-12-31. **Both decoders are hardened and fast enough to use.** The bar, the user's: at most 1.5 times libvpx's CPU time
+without its SIMD. VP8 takes 1.43 times it over its 62 streams, VP9 1.22 over its 314; before, about 3 and 1.8 to 3. Bites, each committed as
+it landed: VP9's memory; the streams nobody judged yet; the speed; and what a fresh review found.
+- **Memory, with a proof** (ADR 0002). VP9's pictures are 11 frames at most, each less than four times the largest picture's bytes: with all
+  else less than 140 bytes a luma sample in 4:2:0. The worst a search finds is 38.5 pictures of 44. The caller's size limit counts
+  whole superblocks where a frame is all edge: one of 65,536 x 1 took 64 times what the limit let through.
+- **Streams nobody judged yet**, three sections more in both gates: the 33 that libvpx is tested to refuse without harm; 32 files of
+  several streams one behind the other, of other sizes, depths and formats, cut off anywhere; and 225 clips that libvpx's own encoder
+  makes there. All of it matched as it was: nothing had to be repaired.
+- **Behind an error** VP9 goes on at a key frame, or at an intra-only one that begins its context anew, which is each that libvpx's encoder writes.
+  libvpx goes on at any, by probabilities that lost frames may have changed. It stays so, and `docs/api.md` says it.
+- **Speed.** Most of it is four samples at a time in a word: both loop filters (between columns the samples are laid on their side
+  first, `dr_turn4`), VP8's six taps and transform, VP9's residue and intra prediction. What an edge in a flat area would be is known
+  before anything is moved. Tokens are read with the bool decoder's state in locals, and those of two and more by one function for both
+  codecs. VP9's loop filter asks each block once. A reference of another size takes two multiplications a sample, not eight.
+- **How the speed is held.** Each kernel was compared with the one it replaced over 60,000 to 1.5 million random and extreme cases before that was
+  deleted; the suites hold what is new (no lane has to do with the next; each short way comes to what the long one does); and
+  every stream still gives its published MD5s and libvpx's bools.
+- **What planted faults and a fresh review found.** Of 10,406 small faults in the changed files, and 2,542 once more in three
+  released ones, those that lived disable a shortcut or touch what nobody reads, but for two places, both noticed now: the lowest levels of
+  VP9's filter; and the bool encoder, which 0.11.5 writes with, whose carry no test had ever made (it takes 16 ones in a row). Its bytes
+  are held to the RFC's now, 201 carries among them, and to one exact number that has none; nothing was wrong. The review compared old kernels with new on 13 million edges and a million
+  blocks, and drishti with libvpx on some 2,000 streams more, without a wrong picture, and nothing was out of place in ten billion
+  checked loads and stores. What it did find: two frames of an invalid stream that nobody judged, three faults that no suite would
+  have noticed, a figure of memory that left out the records of blocks, and "two to three times" where it is about twice.
+- **Gates at the cut:** make test 103 suites, 137,943 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp9` 563 / 0 / 0,
+  `make conformance-vp8` 295 / 0 / 0 and `make conformance` 9311 / 0 / 0 / 0 on the released sources; `make conformance-h264` 1263 / 0 / 0
+  (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy from which those differ in VP8's loop filter and
+  the version; `make bench-vpx` 1.43 and 1.22; 48,000 mutants of VP8's and VP9's seeds; the changed suites
+  on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
+
 **0.11.3** — cut 2026-12-30. **VP9 decodes**: each of libvpx's 314 streams, in every profile, gives the MD5 published for every
 picture, through the function a player calls. Bites, each committed as it landed: the pictures and the decoder with what holds
 them to libvpx; what planted faults found; and what a fresh review found.
