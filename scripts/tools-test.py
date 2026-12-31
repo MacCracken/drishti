@@ -368,7 +368,7 @@ def clean_spares_the_caches(at):
             'fuzz/found-1.ivf', 'departures/cache.json', 'h264-review-093/tool.py', 'notes.log']
     made = ['drishti-smoke', 'drishti-h264-enc', 'conformance/src.yuv', 'conformance/par/c1/x', 'conformance-input.ivf',
             'conformance-out-1.yuv', 'h264-conformance/decode/x', 'h264-bd/1/x', 'h264-bench/x', 'h264-benchdecode/x',
-            'bench/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y'] + [
+            'bench/x', 'bench-vpx.x/build/bench-input.ivf', 'vp8-conformance/x', 'vp9-conformance/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y'] + [
         'h265-%s' % x for x in ('conformance/x', 'input.265', 'trace.txt', 'sums.txt', 'data.bin', 'pictures.txt', 'out.yuv', 'out2.yuv',
                               'words', 'check', 'highest', 'again')]
     for p in kept + made:
@@ -2239,6 +2239,64 @@ def bench_vector_lost(at):
     expect(len(bad) == 1 and '200 vectors' in bad[0], 'a cache of 200 vectors: %s' % bad)
     bad, out, used = told({}, [])
     expect(len(bad) == 2, 'an empty cache: %s' % bad)
+
+
+@case
+def bench_vpx_bar(at):
+    """vpx-bench.py: the bar is each codec's over all its streams; a stream that drishti gives another number of pictures of, or does not
+    decode, is no figure but an end; the least of the rounds counts (0.11.4)"""
+    b = load('vpx-bench.py')
+    b.ROOT = at
+    os.makedirs(os.path.join(at, 'build'))
+    with open(os.path.join(at, 'v'), 'wb') as f:
+        f.write(b'data')
+    v = types.SimpleNamespace(name='v', pictures=3, files=lambda: ((os.path.join(at, 'v'), []), None))
+    gate = types.SimpleNamespace(ref=types.SimpleNamespace(ivf_frames=lambda d: [d], chunks=lambda d: [d], ivf=lambda c, w, h: b''.join(c)), ivf=lambda c: b'nine' + b''.join(c))
+    seen, out = [], {'drishti': [(2.0, 0, 'pictures=3 \nSUMMARY ok'), (1.0, 0, 'pictures=3 \nSUMMARY ok')], 'vpxdec': [(1.5, 0, ''), (3.0, 0, '')], 'ffmpeg': [(5.0, 0, '')]}
+
+    def one(codec, **k):
+        left = {x: list(k.get(x, y)) for x, y in out.items()}
+
+        def timed(cmd, cwd=None):
+            who = 'drishti' if cmd[0] == b.PROG else os.path.basename(cmd[0])
+            if who == 'drishti':
+                with open(os.path.join(cwd, 'build', 'bench-input.ivf'), 'rb') as f:
+                    seen.append(f.read())
+            return left[who].pop(0)
+        b.timed = timed
+        try:
+            return b.one(v, codec, gate, 'x/vpxdec')
+        except SystemExit as e:
+            return str(e)
+    expect(one('vp8') == ('v', 4, 3, [1.0, 1.5, 5.0]) and seen[-1] == b'data', 'the sound run: %s' % (one('vp8'),))
+    expect(one('vp9')[3] == [1.0, 1.5, 5.0] and seen[-1] == b'ninedata', 'and one of VP9')
+    expect('drishti on v: exit 0' in one('vp8', drishti=[(1.0, 0, 'pictures=2 \nSUMMARY ok')]), 'a picture less')
+    expect('exit 1' in one('vp8', drishti=[(1.0, 1, 'pictures=3 \nSUMMARY decode-error')]), 'a stream that it does not decode')
+    expect('vpxdec on v' in one('vp8', vpxdec=[(1.0, 1, '')]), 'one that libvpx does not')
+    v.files = lambda: (None, 'skip: no network')
+    expect('no network' in one('vp8'), 'one that is not there')
+    expect(not [x for x in os.listdir(os.path.join(at, 'build')) if x.startswith('bench-vpx.')], 'its work directories are gone')
+    # the bar
+    vpx = types.SimpleNamespace(PLAIN=at, current=lambda path: True)
+    names = [n for n, _ in b.ROWS['vp8']]
+    time = {'t': 1.4}
+    b.load = lambda name, *path: vpx if name == 'vpx_ref' else types.SimpleNamespace(manifest=lambda: [types.SimpleNamespace(name=n) for n in names])
+    b.one = lambda x, codec, g, dec: (x.name, 10, 1, [time['t'] * (2 if x.name == names[0] else 0.5), 1.0, 1.0])
+    open(os.path.join(at, 'vpxdec'), 'w').close()
+
+    def held(t):
+        time['t'] = t
+        with contextlib.redirect_stdout(io.StringIO()) as text:
+            return b.codec_run('vp8'), text.getvalue()
+    ok, text = held(1.7)     # (one of the four at 3.4, the others at 0.85: 1.49 all together)
+    expect(ok and '1.49 times' in text and '3.40 at most (%s)' % names[0] in text, 'within the bar: %s' % text[-200:])
+    expect(not held(1.75)[0], 'and past it')
+    vpx.current = lambda path: False
+    try:
+        held(1.0)
+        expect(False, 'a libvpx of another script')
+    except SystemExit as e:
+        expect('vpx_ref.py build' in str(e), 'which says what to do')
 
 
 def held(c):

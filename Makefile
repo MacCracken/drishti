@@ -253,7 +253,8 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/h265-sums.txt build/h265-data.bin build/h265-pictures.txt build/h265-out.yuv build/h265-out2.yuv \
         build/h265-words build/h265-check build/h265-highest build/h265-again build/vp8-conformance build/vp8-input.ivf \
         build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words \
-        build/vp9-conformance build/vp9-input.ivf build/vp9-frames.txt build/vp9-poison
+        build/vp9-conformance build/vp9-input.ivf build/vp9-frames.txt build/vp9-out.yuv build/vp9-out.txt \
+        build/vp9-poison build/bench-vpx.*
 
 .PHONY: clean
 clean:
