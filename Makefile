@@ -73,7 +73,8 @@ build: check-lib-wiring
 programs: check-lib-wiring
 	@mkdir -p build
 	@fail=0; for f in programs/*.cyr tests/*.bcyr '-D H265_TRACE_BINS programs/h265-conformance.cyr' \
-		'-D VBOOL_TRACE programs/vp8-conformance.cyr' '-D VBOOL_TRACE programs/vp9-conformance.cyr'; do \
+		'-D VBOOL_TRACE programs/vp8-conformance.cyr' '-D VBOOL_TRACE programs/vp9-conformance.cyr' \
+		'-D VP9_AGAIN programs/vp9-rewrite.cyr'; do \
 		out=$$($(CYRIUS) build $$f build/drishti-program 2>&1) || { echo "$$out"; echo "programs: $$f does not build"; fail=1; }; \
 	done; [ $$fail -eq 0 ] && echo "programs: every one builds"
 
@@ -166,7 +167,8 @@ conformance-vp8:
 
 # VP9's gate (0.11.1): what is read of the 314 streams libvpx's own suite decodes, 31 MB fetched as VP8's are, of 2,000 drawn from the
 # standard's text (build/vpx-spec/vp9-spec.txt), of damaged and invalid ones, of several in one file and of 133 clips that libvpx's
-# encoder makes there, against libvpx's trace; the clips against ffmpeg too. Six minutes. Same exit codes;
+# encoder makes there, against libvpx's trace; the clips against ffmpeg too; and what libvpx makes of 949 of them once drishti's
+# writers have written them again (0.11.6). Seven minutes. Same exit codes;
 # VP9_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
 .PHONY: conformance-vp9
 conformance-vp9:

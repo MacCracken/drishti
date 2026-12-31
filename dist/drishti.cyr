@@ -72489,7 +72489,8 @@ fn h265_decoder_flush(d): i64 {
 # DECODER + ENCODER), the foundation every VP8/VP9 layer sits on.
 #
 # FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
-# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) only — it does NOT
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) and src/rc.cyr
+# (dr_rc_log2, for what a bool costs) only — it does NOT
 # use the core DrBr/DrBw bit I/O: the bool coder is an arithmetic coder
 # with its own range/value state machine, not a plain bit packer.
 #
@@ -73200,6 +73201,34 @@ fn vbool_enc_flush(e): i64 {
         i = i + 1;
     }
     return load64(e + 16);
+}
+
+# ================================================================ what an encoder weighs by, and VP9's end (0.11.6)
+
+var VBOOL_COST = 0;    # what a bool of a probability of n / 256 costs, 1/256 of a bit, 16 bits each; n 0 to 256
+
+# The table, once. DR_OK, or DR_ERR_OOM and there is none
+fn vbool_cost_table(): i64 {
+    if (VBOOL_COST != 0) { return DR_OK; }
+    var t = dr_alloc_process(520);
+    if (t == 0) { return DR_ERR_OOM; }
+    store16(t, 2048);   # (a probability of 0 / 256 leaves the bool one part of the range all the same: about 1 / 256)
+    var n = 1;
+    while (n <= 256) {   # (seven times the logarithm: its last place would else decide one of them)
+        store16(t + (n * 2), ((56 << 16) - dr_rc_log2(n * n * n * n * n * n * n) + 896) / 1792);
+        n = n + 1;
+    }
+    VBOOL_COST = t;
+    return DR_OK;
+}
+# The end of VP9's bools (exit_bool( ), 9.2.3), instead of vbool_enc_flush: 32 bools of 0 at even odds, as libvpx has
+# it, behind which every bit that means something is out, and nothing but zeros is. How many bytes there are; 0 where
+# the encoder has faulted
+fn vbool_enc_stop(e): i64 {
+    var i = 0;
+    while (i < 32) { vbool_enc_bool(e, 128, 0); i = i + 1; }
+    if (vbool_enc_err(e) != DR_OK) { return 0; }
+    return vbool_enc_bytes(e);
 }
 
 # --- vp8.cyr ---
@@ -75981,8 +76010,8 @@ fn vp8_decoder_decode(d, buf, len, out_err): i64 {
 # frame header, a macroblock's modes and vectors, its tokens. Each function is the other half of one of src/vp8_hdr.cyr,
 # src/vp8_mode.cyr and src/vp8_token.cyr, and takes the record that one fills.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/rc.cyr (dr_rc_log2),
-# src/vpx_bool.cyr (the bool encoder) and the whole of VP8's reading. Every symbol carries the vp8_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/vpx_bool.cyr
+# (the bool encoder, and what a bool costs) and the whole of VP8's reading. Every symbol carries the vp8_ prefix.
 #
 # ONE WALK, THREE USES. All goes through vp8_put, a bool and the place of its probability, and that to a Vp8Put: with a
 # bool encoder it is written; without one what it costs is added up, and where there are counters it is counted by its
@@ -76004,30 +76033,13 @@ enum Vp8Put {
     VP8W_SIZE  = 32;
 }
 
-var VP8_COST = 0;      # what a bool of a probability of n / 256 costs, 1/256 of a bit, 16 bits each; n 0 to 256
-
-# The tables of the encode lane, once. DR_OK, or DR_ERR_OOM and none is kept
-fn vp8_write_tables(): i64 {
-    if (VP8_COST != 0) { return DR_OK; }
-    var t = dr_alloc_process(520);
-    if (t == 0) { return DR_ERR_OOM; }
-    store16(t, 2048);   # (a probability of 0 / 256 leaves the bool one part of the range all the same: about 1 / 256)
-    var n = 1;
-    while (n <= 256) {   # (seven times the logarithm: its last place would else decide one of them)
-        store16(t + (n * 2), ((56 << 16) - dr_rc_log2(n * n * n * n * n * n * n) + 896) / 1792);
-        n = n + 1;
-    }
-    VP8_COST = t;
-    return DR_OK;
-}
-
 # One bool (0 or 1) by the probability at `at`, a byte
 fn vp8_put(w, at, bit): i64 {
     var e = load64(w + VP8W_ENC);
     if (e != 0) { return vbool_enc_bool(e, load8(at), bit); }
     var n = load8(at);
     if (bit != 0) { n = 256 - n; }
-    store64(w + VP8W_COST, load64(w + VP8W_COST) + load16(VP8_COST + (n * 2)));
+    store64(w + VP8W_COST, load64(w + VP8W_COST) + load16(VBOOL_COST + (n * 2)));
     var i = at - load64(w + VP8W_PROBS);
     if ((load64(w + VP8W_COUNT) != 0) && (i >= 0) && (i < VP8P_SIZE)) {
         i = load64(w + VP8W_COUNT) + (i * 8) + (bit * 4);
@@ -77191,7 +77203,7 @@ var VP8_BMODE_COST = 0;
 # The two, once. DR_OK, or DR_ERR_OOM and a later call tries again
 fn vp8_enc_tables(): i64 {
     if (VP8_LEVEL != 0) { return DR_OK; }
-    if ((vp8_tables() != DR_OK) || (vp8_write_tables() != DR_OK)) { return DR_ERR_OOM; }
+    if ((vp8_tables() != DR_OK) || (vbool_cost_table() != DR_OK)) { return DR_ERR_OOM; }
     var t = dr_alloc_process(8464);
     var b = dr_alloc_process(2024);
     if ((t == 0) || (b == 0)) { return DR_ERR_OOM; }
@@ -77230,9 +77242,9 @@ fn vp8_enc_tables(): i64 {
 }
 
 #inline
-fn vp8_cost0(p): i64 { return load16(VP8_COST + (load8(p) * 2)); }
+fn vp8_cost0(p): i64 { return load16(VBOOL_COST + (load8(p) * 2)); }
 #inline
-fn vp8_cost1(p): i64 { return load16(VP8_COST + ((256 - load8(p)) * 2)); }
+fn vp8_cost1(p): i64 { return load16(VBOOL_COST + ((256 - load8(p)) * 2)); }
 
 # What every token costs by the probabilities at p (VP8P_COEF's) in 1/256 of a bit, into c [ type 4 ][ band 8 ][ 4 ][
 # 16 ], 16 bits each: by what came before, a 0, a 1 or more, as the probabilities are; the fourth is behind a 0 of
@@ -79636,7 +79648,8 @@ enum Vp9State {
     VP9S_PROBS       = 952;    # the context this frame is read with (Vp9Probs)
     VP9S_SAVED       = 3568;   # the saved ones [ 4 ]
     VP9S_COUNTS      = 14032;  # Vp9Counts
-    VP9S_SIZE        = 27264;
+    VP9S_CTX_SAID    = 27264;  # frame_context_idx as the header has it: VP9S_CTX is 0 where that begins contexts anew
+    VP9S_SIZE        = 27272;
 }
 # A segment's features (6.2.11)
 enum Vp9Feature {
@@ -79939,6 +79952,7 @@ fn vp9_read_uncompressed(s, br): i64 {
         store64(s + VP9S_PARALLEL, dr_br_read_bit(br));
     }
     store64(s + VP9S_CTX, dr_br_read_bits(br, 2));
+    store64(s + VP9S_CTX_SAID, load64(s + VP9S_CTX));
     if (dr_br_err(br) != DR_OK) { return dr_br_err(br); }
     if ((load64(s + VP9S_INTRA) != 0) || (load64(s + VP9S_RESILIENT) != 0)) { vp9_past_independence(s); }
     vp9_read_loop_filter(s, br);
@@ -82581,6 +82595,9 @@ fn vp9_residual(t): i64 {
                     }
                     var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
                     var eob = vp9_read_tokens(t, scan, n, at, ctx, f, coefs);
+                    #ifdef VP9_AGAIN
+                    vp9_again_tokens(t, plane, scan, eob, coefs, load32(f), load32(f + 4), tx);
+                    #endif
                     var some = eob > 0;
                     vp9_set_nz(above + x, tx, some, xs - x);
                     vp9_set_nz(left + y, tx, some, ys - y);
@@ -82597,6 +82614,9 @@ fn vp9_residual(t): i64 {
         }
         plane = plane + 1;
     }
+    #ifdef VP9_AGAIN
+    vp9_again_block(t, total);
+    #endif
     return total;
 }
 
@@ -83528,6 +83548,10 @@ fn vp9_dec_frame(d, buf, len): i64 {
     if (load64(s + VP9S_INTRA) == 0) { vp9_inter_refs(t); }
     e = vp9_dec_tiles(d, p + size, buf + len);
     if (e != DR_OK) { store64(d + VP9D_FRAME, 0); return e; }
+    #ifdef VP9_AGAIN
+    e = vp9_again_frame(d);
+    if (e != DR_OK) { return e; }
+    #endif
     var f = load64(d + VP9D_FRAME);
     vp9_loop_picture(s, f, load64(t + VP9TL_GRID));
     vp9_refresh_probs(s);
@@ -83627,4 +83651,1038 @@ fn vp9_decoder_color_space(d): i64 {
 fn vp9_decoder_full_range(d): i64 {
     if (d == 0) { return 0; }
     return load64(d + VP9D_SAYS) >> 43;
+}
+
+# --- vp9_write.cyr ---
+
+# @public — drishti VP9: what the decoder reads, written (6.1 to 6.4; 0.11.6): the two headers of a frame, its tiles,
+# partitions, blocks and tokens. Each function is the other half of one of src/vp9_hdr.cyr, src/vp9_mode.cyr,
+# src/vp9_mv.cyr, src/vp9_token.cyr, src/vp9_recon.cyr and src/vp9_dec.cyr, and takes the records that one fills.
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr (the bit writer),
+# src/vpx_bool.cyr (the bool encoder, and what a bool costs) and the whole of VP9's reading. Every symbol carries the
+# vp9_ prefix.
+#
+# ONE WALK, THREE USES. All goes through vp9_put, a bool and the place of its probability, and that to a Vp9Put: with a
+# bool encoder it is written; without one what it costs is added up; and where values are counted, they go to
+# VP9S_COUNTS as the decoder counts them, for the backward adaptation (8.4) of who encodes. So what an encoder weighs,
+# what it counts and what it writes are the same bools, whatever the syntax does.
+#
+# THE LEVELS of a frame (VP9F_LEVELS) stand one behind the other as they are coded, 16 bits each: of each transform how
+# many places it has tokens for, and that many levels in the order of its scan, the last not 0. A block to skip has
+# none.
+#
+# WHAT IS CHOSEN HERE, for a value has more than one way in places: a flag that says something changes is 1 only where
+# it does; a block without coefficients is one to skip, where the size of its transform follows from that; of the ways
+# to a small block's vector the first of zero, nearest, near, new that gives it, but for its last part; a segment
+# that is what the frame before had is said by that, where the header lets it.
+#
+# WHAT MUST HOLD, and is not looked at: 8 bits a sample, profiles 0 and 1; a probability of vectors is odd; a level is
+# at most 67 + 2^14 - 1; a vector is within its range (7.4.13), and where eighths are not used (6.5.13) an even number
+# of them away from the best one.
+
+enum Vp9Put {
+    VP9W_ENC      = 0;    # the bool encoder, or 0
+    VP9W_COST     = 8;    # without one: what the bools cost, 1/256 of a bit each
+    VP9W_COUNTING = 16;   # 1 where values are counted
+    VP9W_SIZE     = 24;
+}
+# A frame as it is written
+enum Vp9Whole {
+    VP9F_STATE  = 0;     # Vp9State: what the headers say; the probabilities it is to be read by (VP9S_PROBS), said by
+    # what they are away from the saved context (VP9S_CTX); and the counts
+    VP9F_OLD    = 8;     # the state before it: of the filter's deltas and the segments' features what changed is said
+    VP9F_TILE   = 16;    # Vp9Tile, as vp9_dec_place makes it, with the frame's records in its grid
+    VP9F_LEVELS = 24;    # its levels,
+    VP9F_NEXT   = 32;    # and, while it is walked, where the next ones are
+    VP9F_SIZE   = 40;
+}
+
+# Of each tree (VP9TR_*) and value v, at [ tree + v ]: how many bools lead to it (bits 16 and on), and which, the first
+# one highest; 32 bits each. Behind them of each of the 255 differences between probabilities which value says it
+# (inv_map_table the other way), a byte each
+var VP9_WAYS = 0;
+enum Vp9Ways {
+    VP9Y_WAYS = 0;
+    VP9Y_MAP  = 384;
+    VP9Y_SIZE = 640;
+}
+# The ways from the node n of the tree at `tree` on, behind so many bools and those
+fn vp9_ways_from(out, tree, n, many, way): i64 {
+    var bit = 0;
+    while (bit < 2) {
+        var next = load8(tree + n + bit);
+        var on = (way << 1) | bit;
+        if (next < 128) { vp9_ways_from(out, tree, next, many + 1, on); }
+        else { store32(out + ((next - 128) * 4), ((many + 1) << 16) | on); }
+        bit = bit + 1;
+    }
+    return 0;
+}
+# The tables of the encode lane, once. DR_OK, or DR_ERR_OOM and there are none
+fn vp9_write_tables(): i64 {
+    if (VP9_WAYS != 0) { return DR_OK; }
+    if ((vp9_tables() != DR_OK) || (vbool_cost_table() != DR_OK)) { return DR_ERR_OOM; }
+    var t = dr_alloc_process(VP9Y_SIZE);
+    if (t == 0) { return DR_ERR_OOM; }
+    var trees = "\x00\x12\x18\x26\x2C\x30\x36\x4A\x50\x56\x5A";   # VP9TR_*, one by one
+    var i = 0;
+    while (i < 11) {
+        var tree = load8(trees + i);
+        vp9_ways_from(t + VP9Y_WAYS + (tree * 4), VP9_T + VP9T_TREES + tree, 0, 0, 0);
+        i = i + 1;
+    }
+    i = 254;
+    while (i > 0) {   # (253 stands there twice: the first of them says it)
+        i = i - 1;
+        store8(t + VP9Y_MAP + load8(VP9_T + VP9T_INV_MAP + i), i);
+    }
+    VP9_WAYS = t;
+    return DR_OK;
+}
+
+# One bool (0 or 1) by the probability at `at`, a byte; and at even odds
+fn vp9_put(w, at, bit): i64 {
+    var e = load64(w + VP9W_ENC);
+    if (e != 0) { return vbool_enc_bool(e, load8(at), bit); }
+    var n = load8(at);
+    if (bit != 0) { n = 256 - n; }
+    return store64(w + VP9W_COST, load64(w + VP9W_COST) + load16(VBOOL_COST + (n * 2)));
+}
+fn vp9_put_bit(w, bit): i64 { return vp9_put(w, "\x80", bit); }
+fn vp9_put_bits(w, v, n): i64 {
+    while (n > 0) {
+        n = n - 1;
+        vp9_put(w, "\x80", (v >> n) & 1);
+    }
+    return 0;
+}
+# n bools, each by its own probability of those at p: that many bits of v, the highest first
+fn vp9_put_each(w, p, v, n): i64 {
+    while (n > 0) {
+        n = n - 1;
+        vp9_put(w, p, (v >> n) & 1);
+        p = p + 1;
+    }
+    return 0;
+}
+# The value v of the tree `tree` (VP9TR_*) by the probabilities at p
+fn vp9_put_tree(w, tree, p, v): i64 {
+    var way = load32(VP9_WAYS + VP9Y_WAYS + ((tree + v) * 4));
+    var n = way >> 16;
+    var at = 0;
+    tree = VP9_T + VP9T_TREES + tree;
+    while (n > 0) {
+        n = n - 1;
+        var bit = (way >> n) & 1;
+        vp9_put(w, p + (at >> 1), bit);
+        at = load8(tree + at + bit);
+    }
+    return 0;
+}
+# One more of the value v of those counted at c, where they are counted
+fn vp9_put_count(w, c, v): i64 {
+    if (load64(w + VP9W_COUNTING) == 0) { return 0; }
+    return vp9_count(c, v);
+}
+# A bool, and a tree's value, that are counted
+fn vp9_put_counted(w, p, c, bit): i64 {
+    vp9_put_count(w, c, bit);
+    return vp9_put(w, p, bit);
+}
+fn vp9_put_tree_counted(w, tree, p, c, v): i64 {
+    vp9_put_count(w, c, v);
+    return vp9_put_tree(w, tree, p, v);
+}
+
+# ================================================================ the uncompressed header (6.2), by a bit writer
+
+fn vp9_write_signed(bw, v, n): i64 {
+    if (v < 0) {
+        dr_bw_put_bits(bw, 0 - v, n);
+        return dr_bw_put_bit(bw, 1);
+    }
+    dr_bw_put_bits(bw, v, n);
+    return dr_bw_put_bit(bw, 0);
+}
+# color_config( ), 6.2.2
+fn vp9_write_color(bw, s): i64 {
+    var odd = load64(s + VP9S_PROFILE);
+    dr_bw_put_bits(bw, load64(s + VP9S_COLOR), 3);
+    if (load64(s + VP9S_COLOR) != VP9_CS_RGB) {
+        dr_bw_put_bit(bw, load64(s + VP9S_RANGE));
+        if (odd != 0) { dr_bw_put_bit(bw, load64(s + VP9S_SSX)); dr_bw_put_bit(bw, load64(s + VP9S_SSY)); }
+    }
+    if (odd != 0) { dr_bw_put_bit(bw, 0); }   # reserved_zero
+    return 0;
+}
+# frame_size( ) and render_size( ), 6.2.3, 6.2.4
+fn vp9_write_size(bw, s): i64 {
+    dr_bw_put_bits(bw, load64(s + VP9S_W) - 1, 16);
+    return dr_bw_put_bits(bw, load64(s + VP9S_H) - 1, 16);
+}
+fn vp9_write_render(bw, s): i64 {
+    var other = (load64(s + VP9S_RENDER_W) != load64(s + VP9S_W)) || (load64(s + VP9S_RENDER_H) != load64(s + VP9S_H));
+    dr_bw_put_bit(bw, other);
+    if (other == 0) { return 0; }
+    dr_bw_put_bits(bw, load64(s + VP9S_RENDER_W) - 1, 16);
+    return dr_bw_put_bits(bw, load64(s + VP9S_RENDER_H) - 1, 16);
+}
+# frame_size_with_refs( ), 6.2.5: the first reference that has the frame's size says it
+fn vp9_write_size_with_refs(bw, s): i64 {
+    var i = 0;
+    var found = 0;
+    while ((i < 3) && (found == 0)) {
+        var r = vp9_slot(s, i);
+        found = (load64(r + VP9SL_W) == load64(s + VP9S_W)) && (load64(r + VP9SL_H) == load64(s + VP9S_H));
+        dr_bw_put_bit(bw, found);
+        i = i + 1;
+    }
+    if (found == 0) { vp9_write_size(bw, s); }
+    return vp9_write_render(bw, s);
+}
+fn vp9_write_sync(bw): i64 {
+    return dr_bw_put_bits(bw, (VP9_SYNC_0 << 16) | (VP9_SYNC_1 << 8) | VP9_SYNC_2, 24);
+}
+# loop_filter_params( ), 6.2.8. was: the six deltas before the frame, i64 each
+fn vp9_write_loop_filter(bw, s, was): i64 {
+    dr_bw_put_bits(bw, load64(s + VP9S_LEVEL), 6);
+    dr_bw_put_bits(bw, load64(s + VP9S_SHARP), 3);
+    dr_bw_put_bit(bw, load64(s + VP9S_DELTA));
+    if (load64(s + VP9S_DELTA) == 0) { return 0; }
+    var any = memeq(s + VP9S_REF_DELTA, was, 48) == 0;
+    dr_bw_put_bit(bw, any);
+    var i = 0;
+    while ((i < 6) && (any != 0)) {
+        var v = load64(s + VP9S_REF_DELTA + (i * 8));
+        var new = v != load64(was + (i * 8));
+        dr_bw_put_bit(bw, new);
+        if (new != 0) { vp9_write_signed(bw, v, 6); }
+        i = i + 1;
+    }
+    return 0;
+}
+# quantization_params( ), 6.2.9
+fn vp9_write_quant(bw, s): i64 {
+    dr_bw_put_bits(bw, load64(s + VP9S_Q), 8);
+    var i = 0;
+    while (i < 3) {
+        var v = load64(s + VP9S_Q_DELTA + (i * 8));
+        dr_bw_put_bit(bw, v != 0);
+        if (v != 0) { vp9_write_signed(bw, v, 4); }
+        i = i + 1;
+    }
+    return 0;
+}
+# read_prob( ), 6.2.12
+fn vp9_write_prob(bw, p): i64 {
+    dr_bw_put_bit(bw, p != 255);
+    if (p == 255) { return 0; }
+    return dr_bw_put_bits(bw, p, 8);
+}
+# segmentation_params( ), 6.2.11. any: whether the features are said: they are not what they were before the frame
+fn vp9_write_segments(bw, s, any): i64 {
+    dr_bw_put_bit(bw, load64(s + VP9S_SEG));
+    if (load64(s + VP9S_SEG) == 0) { return 0; }
+    dr_bw_put_bit(bw, load64(s + VP9S_SEG_MAP));
+    var i = 0;
+    if (load64(s + VP9S_SEG_MAP) != 0) {
+        while (i < 7) { vp9_write_prob(bw, load8(s + VP9S_SEG_TREE + i)); i = i + 1; }
+        dr_bw_put_bit(bw, load64(s + VP9S_SEG_TIME));
+        i = 0;
+        while ((i < 3) && (load64(s + VP9S_SEG_TIME) != 0)) {
+            vp9_write_prob(bw, load8(s + VP9S_SEG_PRED + i));
+            i = i + 1;
+        }
+    }
+    dr_bw_put_bit(bw, any);
+    if (any == 0) { return 0; }
+    dr_bw_put_bit(bw, load64(s + VP9S_SEG_ABS));
+    i = 0;
+    while (i < 32) {
+        var j = i & 3;
+        var has = (load8(s + VP9S_SEG_HAS + (i >> 2)) >> j) & 1;
+        dr_bw_put_bit(bw, has);
+        if (has != 0) {
+            var v = vp9_feature(s, i >> 2, j);
+            var n = (0x0268 >> (j * 4)) & 15;
+            if (j < 2) { vp9_write_signed(bw, v, n); } else { dr_bw_put_bits(bw, v, n); }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+# tile_info( ), 6.2.13, 6.2.14
+fn vp9_write_tiles_info(bw, s): i64 {
+    var wide = (load64(s + VP9S_COLS) + 7) >> 3;   # Sb64Cols
+    var n = 0;
+    while ((64 << n) < wide) { n = n + 1; }
+    var most = 1;
+    while ((wide >> most) >= 4) { most = most + 1; }
+    while (n < load64(s + VP9S_TILE_COLS)) { dr_bw_put_bit(bw, 1); n = n + 1; }
+    if (n < (most - 1)) { dr_bw_put_bit(bw, 0); }
+    n = load64(s + VP9S_TILE_ROWS);
+    dr_bw_put_bit(bw, n > 0);
+    if (n > 0) { dr_bw_put_bit(bw, n - 1); }
+    return 0;
+}
+# uncompressed_header( ), 6.2, of a frame that is not one shown again; old: the state before it
+fn vp9_write_uncompressed(bw, s, old): i64 {
+    var profile = load64(s + VP9S_PROFILE);
+    var key = load64(s + VP9S_TYPE) == VP9_KEY_FRAME;
+    var resilient = load64(s + VP9S_RESILIENT);
+    dr_bw_put_bits(bw, 2, 2);
+    dr_bw_put_bit(bw, profile);
+    dr_bw_put_bit(bw, 0);                          # (its high bit: 8 bits a sample)
+    dr_bw_put_bit(bw, 0);                          # show_existing_frame
+    dr_bw_put_bit(bw, load64(s + VP9S_TYPE));
+    dr_bw_put_bit(bw, load64(s + VP9S_SHOW));
+    dr_bw_put_bit(bw, resilient);
+    if (key != 0) {
+        vp9_write_sync(bw);
+        vp9_write_color(bw, s);
+        vp9_write_size(bw, s);
+        vp9_write_render(bw, s);
+    } else {
+        if (load64(s + VP9S_SHOW) == 0) { dr_bw_put_bit(bw, load64(s + VP9S_INTRA_ONLY)); }
+        if (resilient == 0) { dr_bw_put_bits(bw, load64(s + VP9S_RESET), 2); }
+        if (load64(s + VP9S_INTRA_ONLY) != 0) {
+            vp9_write_sync(bw);
+            if (profile > 0) { vp9_write_color(bw, s); }
+            dr_bw_put_bits(bw, load64(s + VP9S_REFRESH), 8);
+            vp9_write_size(bw, s);
+            vp9_write_render(bw, s);
+        } else {
+            dr_bw_put_bits(bw, load64(s + VP9S_REFRESH), 8);
+            var i = 0;
+            while (i < 3) {
+                dr_bw_put_bits(bw, load64(s + VP9S_INDEX + (i * 8)), 3);
+                dr_bw_put_bit(bw, load64(s + VP9S_BIAS + 8 + (i * 8)));
+                i = i + 1;
+            }
+            vp9_write_size_with_refs(bw, s);
+            dr_bw_put_bit(bw, load64(s + VP9S_HP));
+            var filter = load64(s + VP9S_FILTER);
+            dr_bw_put_bit(bw, filter == 4);
+            if (filter != 4) { dr_bw_put_bits(bw, (0x3201 >> (filter * 4)) & 15, 2); }   # (literal_to_type)
+        }
+    }
+    if (resilient == 0) {
+        dr_bw_put_bit(bw, load64(s + VP9S_REFRESH_CTX));
+        dr_bw_put_bit(bw, load64(s + VP9S_PARALLEL));
+    }
+    dr_bw_put_bits(bw, load64(s + VP9S_CTX_SAID), 2);
+    # what a frame begins with that needs nothing of the one before it (setup_past_independence( ), 7.2)
+    var was[48];   # bytes: 6 i64
+    var some = 0;
+    dr_copy(&was, old + VP9S_REF_DELTA, 48);
+    if ((load64(s + VP9S_INTRA) != 0) || (resilient != 0)) {
+        store64(&was, 1);
+        store64(&was + 8, 0);
+        store64(&was + 16, 0 - 1);
+        store64(&was + 24, 0 - 1);
+        store64(&was + 32, 0);
+        store64(&was + 40, 0);
+        some = (load64(s + VP9S_SEG_HAS) != 0) || (load64(s + VP9S_SEG_ABS) != 0);
+    } else {   # (VP9S_SEG_DATA is behind VP9S_SEG_HAS)
+        some = (load64(s + VP9S_SEG_ABS) != load64(old + VP9S_SEG_ABS))
+        || (memeq(s + VP9S_SEG_HAS, old + VP9S_SEG_HAS, 72) == 0);
+    }
+    vp9_write_loop_filter(bw, s, &was);
+    vp9_write_quant(bw, s);
+    vp9_write_segments(bw, s, some);
+    vp9_write_tiles_info(bw, s);
+    dr_bw_put_bits(bw, load64(s + VP9S_HDR_SIZE), 16);
+    return dr_bw_err(bw);
+}
+
+# ================================================================ the compressed header (6.3)
+
+# What says that a probability is v and no longer `was` (encode_term_subexp): inv_remap_prob( ), 6.3.5, the other way
+fn vp9_delta(v, was): i64 {
+    var m = was - 1;
+    var x = v - 1;
+    if ((m << 1) > 255) { m = 254 - m; x = 254 - x; }
+    if (x <= (2 * m)) { if (x >= m) { x = (x - m) << 1; } else { x = ((m - x) << 1) - 1; } }
+    return load8(VP9_WAYS + VP9Y_MAP + x);
+}
+# decode_term_subexp( ), 6.3.4, the other way
+fn vp9_write_delta(w, v): i64 {
+    vp9_put_bit(w, v > 15);
+    if (v < 16) { return vp9_put_bits(w, v, 4); }
+    vp9_put_bit(w, v > 31);
+    if (v < 32) { return vp9_put_bits(w, v - 16, 4); }
+    vp9_put_bit(w, v > 63);
+    if (v < 64) { return vp9_put_bits(w, v - 32, 5); }
+    if (v < 129) { return vp9_put_bits(w, v - 64, 7); }
+    return vp9_put_bits(w, v + 1, 8);     # (seven bits of 65 and more, then one that stands for itself)
+}
+# diff_update_prob( ), 6.3.3, of n probabilities: at p what they are, at `was` what they were
+fn vp9_write_diffs(w, p, was, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var v = load8(p + i);
+        var new = v != load8(was + i);
+        vp9_put(w, "\xFC", new);
+        if (new != 0) { vp9_write_delta(w, vp9_delta(v, load8(was + i))); }
+        i = i + 1;
+    }
+    return 0;
+}
+# update_mv_prob( ), 6.3.17, alike
+fn vp9_write_mv_probs(w, p, was, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var new = load8(p + i) != load8(was + i);
+        vp9_put(w, "\xFC", new);
+        if (new != 0) { vp9_put_bits(w, load8(p + i) >> 1, 7); }
+        i = i + 1;
+    }
+    return 0;
+}
+# read_coef_probs( ), 6.3.7: of each size those of all contexts, or none
+fn vp9_write_coef_probs(w, p, was, most): i64 {
+    var size = 0;
+    while (size <= most) {
+        var any = memeq(p, was, 576) == 0;
+        vp9_put_bit(w, any);
+        var i = 0;
+        while ((i < 144) && (any != 0)) {
+            if ((i % 36) == 3) { i = i + 3; }
+            vp9_write_diffs(w, p + (i * 4), was + (i * 4), 3);
+            i = i + 1;
+        }
+        p = p + 576;
+        was = was + 576;
+        size = size + 1;
+    }
+    return 0;
+}
+# frame_reference_mode( ), 6.3.12
+fn vp9_write_reference_mode(w, s): i64 {
+    var last = load64(s + VP9S_BIAS + 8);
+    if ((load64(s + VP9S_BIAS + 16) == last) && (load64(s + VP9S_BIAS + 24) == last)) { return 0; }
+    var mode = load64(s + VP9S_REF_MODE);
+    vp9_put_bit(w, mode > 0);
+    if (mode == 0) { return 0; }
+    return vp9_put_bit(w, mode - 1);
+}
+# compressed_header( ), 6.3: what VP9S_PROBS are, by the saved context that the frame begins from
+fn vp9_write_compressed(w, s): i64 {
+    var p = s + VP9S_PROBS;
+    var was = s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE);
+    var mode = load64(s + VP9S_TX_MODE);
+    if (load64(s + VP9S_LOSSLESS) == 0) {
+        vp9_put_bits(w, mode - (mode == 4), 2);
+        if (mode >= 3) { vp9_put_bit(w, mode - 3); }
+    }
+    if (mode == 4) {
+        vp9_write_diffs(w, p + VP9P_TX8, was + VP9P_TX8, 12);
+        mode = 3;
+    }
+    vp9_write_coef_probs(w, p + VP9P_COEF, was + VP9P_COEF, mode);
+    vp9_write_diffs(w, p + VP9P_SKIP, was + VP9P_SKIP, 3);
+    if (load64(s + VP9S_INTRA) != 0) { return 0; }
+    vp9_write_diffs(w, p + VP9P_INTER_MODE, was + VP9P_INTER_MODE, 21);
+    if (load64(s + VP9S_FILTER) == 4) { vp9_write_diffs(w, p + VP9P_FILTER, was + VP9P_FILTER, 8); }
+    vp9_write_diffs(w, p + VP9P_IS_INTER, was + VP9P_IS_INTER, 4);
+    vp9_write_reference_mode(w, s);
+    mode = load64(s + VP9S_REF_MODE);
+    if (mode == 2) { vp9_write_diffs(w, p + VP9P_COMP_MODE, was + VP9P_COMP_MODE, 5); }
+    if (mode != 1) { vp9_write_diffs(w, p + VP9P_SINGLE_REF, was + VP9P_SINGLE_REF, 10); }
+    if (mode != 0) { vp9_write_diffs(w, p + VP9P_COMP_REF, was + VP9P_COMP_REF, 5); }
+    vp9_write_diffs(w, p + VP9P_YMODE, was + VP9P_YMODE, 36);
+    vp9_write_diffs(w, p + VP9P_PART, was + VP9P_PART, 48);
+    vp9_write_mv_probs(w, p + VP9P_MV_JOINT, was + VP9P_MV_JOINT, 3);
+    p = p + VP9P_MV;
+    was = was + VP9P_MV;
+    vp9_write_mv_probs(w, p, was, VP9PV_CLASS0_FR);
+    vp9_write_mv_probs(w, p + VP9PV_SIZE, was + VP9PV_SIZE, VP9PV_CLASS0_FR);
+    vp9_write_mv_probs(w, p + VP9PV_CLASS0_FR, was + VP9PV_CLASS0_FR, 9);
+    vp9_write_mv_probs(w, p + VP9PV_SIZE + VP9PV_CLASS0_FR, was + VP9PV_SIZE + VP9PV_CLASS0_FR, 9);
+    if (load64(s + VP9S_HP) != 0) {
+        vp9_write_mv_probs(w, p + VP9PV_CLASS0_HP, was + VP9PV_CLASS0_HP, 2);
+        vp9_write_mv_probs(w, p + VP9PV_SIZE + VP9PV_CLASS0_HP, was + VP9PV_SIZE + VP9PV_CLASS0_HP, 2);
+    }
+    return 0;
+}
+
+# ================================================================ what a block says (6.4.5 to 6.4.20)
+
+# intra_segment_id( ), 6.4.7, and inter_segment_id( ), 6.4.12
+fn vp9_write_segment(w, t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if ((load64(s + VP9S_SEG) == 0) || (load64(s + VP9S_SEG_MAP) == 0)) { return 0; }
+    var id = load8(m + VP9MI_SEGMENT);
+    if ((load64(s + VP9S_INTRA) == 0) && (load64(s + VP9S_SEG_TIME) != 0)) {
+        var size = load64(t + VP9TL_SIZE);
+        var above = load64(t + VP9TL_ABOVE_PRED) + load64(t + VP9TL_COL);
+        var left = t + VP9TL_LEFT_PRED + (load64(t + VP9TL_ROW) & 7);
+        var same = vp9_kept_segment(t) == id;
+        vp9_put(w, s + VP9S_SEG_PRED + load8(left) + load8(above), same);
+        dr_fill(above, same, vp9_wide8(size));
+        dr_fill(left, same, vp9_high8(size));
+        if (same != 0) { return 0; }
+    }
+    return vp9_put_tree(w, VP9TR_SEGMENT, s + VP9S_SEG_TREE, id);
+}
+# read_skip( ), 6.4.8
+fn vp9_write_skip(w, t, m, skip): i64 {
+    if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) { return 0; }
+    var s = load64(t + VP9TL_STATE);
+    var ctx = 0;
+    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
+    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    return vp9_put_counted(w, s + VP9S_PROBS + VP9P_SKIP + ctx, s + VP9S_COUNTS + VP9C_SKIP + (ctx * 8), skip);
+}
+# The largest transform of a block of `size` (max_txsize_lookup), and the one it has where it does not say one
+fn vp9_most_tx(size): i64 {
+    if (size > 8) { return 3; }
+    return size / 3;
+}
+fn vp9_unsaid_tx(s, size): i64 {
+    var most = vp9_most_tx(size);
+    if (load64(s + VP9S_TX_MODE) < most) { return load64(s + VP9S_TX_MODE); }
+    return most;
+}
+# read_tx_size( ), 6.4.10
+fn vp9_write_tx_size(w, t, m, select): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var most = vp9_most_tx(load64(t + VP9TL_SIZE));
+    if ((select == 0) || (load64(s + VP9S_TX_MODE) < 4) || (most == 0)) { return 0; }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = most;
+    var l = most;
+    if (up != 0) { if (load8(up + VP9MI_SKIP) == 0) { a = load8(up + VP9MI_TX); } }
+    if (left != 0) { if (load8(left + VP9MI_SKIP) == 0) { l = load8(left + VP9MI_TX); } }
+    if (left == 0) { l = a; }
+    if (up == 0) { a = l; }
+    var ctx = (a + l) > most;
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    var tx = load8(m + VP9MI_TX);
+    if (most == 1) { return vp9_put_counted(w, p + VP9P_TX8 + ctx, c + VP9C_TX8 + (ctx * 8), tx); }
+    if (most == 2) {
+        return vp9_put_tree_counted(w, VP9TR_TX16, p + VP9P_TX16 + (ctx * 2), c + VP9C_TX16 + (ctx * 12), tx);
+    }
+    return vp9_put_tree_counted(w, VP9TR_TX32, p + VP9P_TX32 + (ctx * 3), c + VP9C_TX32 + (ctx * 16), tx);
+}
+# by which nine probabilities the mode of the 4x4 at x, y (0 or 1) of the block m is coded in an intra frame: by the
+# modes above and on the left (default_intra_mode)
+fn vp9_kf_odds(t, m, x, y): i64 {
+    var sub = m + VP9MI_SUB;
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = 0;
+    var l = 0;
+    if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
+    if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
+    return VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9);
+}
+# The modes of an intra block's 4x4, and its chroma's
+fn vp9_write_intra_modes(w, t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var size = load64(t + VP9TL_SIZE);
+    var intra = load64(s + VP9S_INTRA);
+    var group = vp9_most_tx(size);            # (size_group_lookup is the same numbers)
+    var p = s + VP9S_PROBS + VP9P_YMODE + (group * 9);
+    var c = s + VP9S_COUNTS + VP9C_YMODE + (group * 40);
+    var across = 1 + (size > 1);
+    var down = 1 + ((size == 1) || (size > 2));
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            var mode = load8(m + VP9MI_SUB + (y * 2) + x);
+            if (intra != 0) { vp9_put_tree(w, VP9TR_INTRA_MODE, vp9_kf_odds(t, m, x, y), mode); }
+            else { vp9_put_tree_counted(w, VP9TR_INTRA_MODE, p, c, mode); }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    var by = load8(m + VP9MI_MODE);
+    var uv = load8(m + VP9MI_UVMODE);
+    if (intra != 0) { return vp9_put_tree(w, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_UVMODE + (by * 9), uv); }
+    return vp9_put_tree_counted(w, VP9TR_INTRA_MODE, s + VP9S_PROBS + VP9P_UVMODE + (by * 9),
+      s + VP9S_COUNTS + VP9C_UVMODE + (by * 40), uv);
+}
+# read_ref_frames( ), 6.4.17
+fn vp9_write_refs(w, t, m): i64 {
+    if (vp9_has_feature(t, m, VP9SF_REF) != 0) { return 0; }
+    var s = load64(t + VP9TL_STATE);
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var p = s + VP9S_PROBS;
+    var c = s + VP9S_COUNTS;
+    var two = load8(m + VP9MI_REF + 1) != 0;
+    var ctx = 0;
+    if (load64(s + VP9S_REF_MODE) == 2) {
+        ctx = vp9_ctx_comp_mode(up, left, load64(s + VP9S_FIXED));
+        vp9_put_counted(w, p + VP9P_COMP_MODE + ctx, c + VP9C_COMP_MODE + (ctx * 8), two);
+    }
+    if (two != 0) {
+        var other = load8(m + VP9MI_REF + 1 - load64(s + VP9S_BIAS + (load64(s + VP9S_FIXED) * 8)));
+        ctx = vp9_ctx_comp_ref(up, left, s);
+        return vp9_put_counted(w, p + VP9P_COMP_REF + ctx, c + VP9C_COMP_REF + (ctx * 8),
+          other != load64(s + VP9S_VAR));
+    }
+    var ref = load8(m + VP9MI_REF);
+    ctx = vp9_ctx_single_ref(up, left);
+    vp9_put_counted(w, p + VP9P_SINGLE_REF + (ctx * 2), c + VP9C_SINGLE_REF + (ctx * 16), ref > 1);
+    if (ref == 1) { return 0; }
+    ctx = vp9_ctx_golden(up, left);
+    return vp9_put_counted(w, p + VP9P_SINGLE_REF + (ctx * 2) + 1, c + VP9C_SINGLE_REF + (ctx * 16) + 8, ref - 2);
+}
+# inter_mode: 10 NEARESTMV to 13 NEWMV
+fn vp9_write_inter_mode(w, t, ctx, mode): i64 {
+    var s = load64(t + VP9TL_STATE);
+    return vp9_put_tree_counted(w, VP9TR_INTER_MODE, s + VP9S_PROBS + VP9P_INTER_MODE + (ctx * 3),
+      s + VP9S_COUNTS + VP9C_INTER_MODE + (ctx * 16), mode - 10);
+}
+# interp_filter
+fn vp9_write_filter(w, t, m): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_FILTER) != 4) { return 0; }
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = 3;
+    var l = 3;
+    if (up != 0) { if (load8(up + VP9MI_REF) != 0) { a = load8(up + VP9MI_FILTER); } }
+    if (left != 0) { if (load8(left + VP9MI_REF) != 0) { l = load8(left + VP9MI_FILTER); } }
+    var ctx = 3;
+    if ((l == a) || (a == 3)) { ctx = l; } elif (l == 3) { ctx = a; }
+    return vp9_put_tree_counted(w, VP9TR_FILTER, s + VP9S_PROBS + VP9P_FILTER + (ctx * 2),
+      s + VP9S_COUNTS + VP9C_FILTER + (ctx * 12), load8(m + VP9MI_FILTER));
+}
+# read_mv_component( ), 6.4.20: v, not 0, of the row's part (comp 0) or the column's; hp: UseHp
+fn vp9_write_mv_part(w, t, comp, hp, v): i64 {
+    var p = load64(t + VP9TL_STATE) + VP9S_PROBS + VP9P_MV + (comp * VP9PV_SIZE);
+    var c = load64(t + VP9TL_STATE) + VP9S_COUNTS + VP9C_MV + (comp * VP9CV_SIZE);
+    vp9_put_counted(w, p + VP9PV_SIGN, c + VP9CV_SIGN, v < 0);
+    if (v < 0) { v = 0 - v; }
+    v = v - 1;
+    var class = 0;
+    while ((16 << class) <= v) { class = class + 1; }
+    vp9_put_tree_counted(w, VP9TR_MV_CLASS, p + VP9PV_CLASS, c + VP9CV_CLASS, class);
+    var d = v >> 3;                           # (bit `class` of it is the class's own, and is not said)
+    var fr = (v >> 1) & 3;
+    if (class == 0) {
+        vp9_put_counted(w, p + VP9PV_CLASS0, c + VP9CV_CLASS0, d);
+        vp9_put_tree_counted(w, VP9TR_MV_FR, p + VP9PV_CLASS0_FR + (d * 3), c + VP9CV_CLASS0_FR + (d * 16), fr);
+        vp9_put_count(w, c + VP9CV_CLASS0_HP, v & 1);
+        if (hp != 0) { vp9_put(w, p + VP9PV_CLASS0_HP, v & 1); }
+        return 0;
+    }
+    var i = 0;
+    while (i < class) {
+        vp9_put_counted(w, p + VP9PV_BITS + i, c + VP9CV_BITS + (i * 8), (d >> i) & 1);
+        i = i + 1;
+    }
+    vp9_put_tree_counted(w, VP9TR_MV_FR, p + VP9PV_FR, c + VP9CV_FR, fr);
+    vp9_put_count(w, c + VP9CV_HP, v & 1);
+    if (hp != 0) { vp9_put(w, p + VP9PV_HP, v & 1); }
+    return 0;
+}
+# read_mv( ), 6.4.19: the vector v by what it is away from `best`
+fn vp9_write_mv(w, t, v, best): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var hp = (load64(s + VP9S_HP) != 0) && (vp9_mv_small(best) != 0);
+    var row = vp9_mv_row(v) - vp9_mv_row(best);
+    var col = vp9_mv_col(v) - vp9_mv_col(best);
+    vp9_put_tree_counted(w, VP9TR_MV_JOINT, s + VP9S_PROBS + VP9P_MV_JOINT, s + VP9S_COUNTS + VP9C_MV_JOINT,
+      (2 * (row != 0)) + (col != 0));
+    if (row != 0) { vp9_write_mv_part(w, t, 0, hp, row); }
+    if (col != 0) { vp9_write_mv_part(w, t, 1, hp, col); }
+    return 0;
+}
+# The first mode by which the part `block` of a small block comes to its vectors, both of them `pair`
+fn vp9_sub_mode(t, block, two, pair): i64 {
+    if (pair == 0) { return 12; }             # ZEROMV
+    var mode = 10;
+    while (mode < 12) {                       # NEARESTMV, NEARMV
+        var v = vp9_sub_mv(t, block, 0, mode - 10);
+        if (two != 0) { v = v | (vp9_sub_mv(t, block, 1, mode - 10) << 32); }
+        if (v == pair) { return mode; }
+        mode = mode + 1;
+    }
+    return 13;
+}
+# The vectors of a small block, for each of its 4x4 or its halves. The last one's mode is the block's own: the loop
+# filter asks for it (8.8.1), and so do the blocks behind it
+fn vp9_write_sub_mvs(w, t, m, ctx, two): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    var mvs = m + VP9MI_MVS;
+    var across = 1 + (size == 2);
+    var down = 1 + (size == 1);
+    var y = 0;
+    while (y < 2) {
+        var x = 0;
+        while (x < 2) {
+            var block = (y * 2) + x;
+            var pair = load64(mvs + (block * 8));
+            var mode = load8(m + VP9MI_MODE);
+            if (((x + across) < 2) || ((y + down) < 2)) { mode = vp9_sub_mode(t, block, two, pair); }
+            vp9_write_inter_mode(w, t, ctx, mode);
+            var list = 0;
+            while ((list <= two) && (mode == 13)) {
+                var found[16];   # bytes: 2 i64
+                vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1, &found);
+                vp9_write_mv(w, t, (pair >> (list * 32)) & 0xFFFFFFFF, vp9_best_mv(t, load64(&found)));
+                list = list + 1;
+            }
+            x = x + across;
+        }
+        y = y + down;
+    }
+    return 0;
+}
+# inter_block_mode_info( ), 6.4.16
+fn vp9_write_inter_info(w, t, m): i64 {
+    var size = load64(t + VP9TL_SIZE);
+    vp9_write_refs(w, t, m);
+    var two = load8(m + VP9MI_REF + 1) != 0;
+    var ctx = vp9_mode_context(t);
+    var mode = load8(m + VP9MI_MODE);
+    if ((size >= 3) && (vp9_has_feature(t, m, VP9SF_SKIP) == 0)) { vp9_write_inter_mode(w, t, ctx, mode); }
+    vp9_write_filter(w, t, m);
+    if (size < 3) { return vp9_write_sub_mvs(w, t, m, ctx, two); }
+    var list = 0;
+    while ((list <= two) && (mode == 13)) {
+        var found[16];   # bytes: 2 i64
+        vp9_find_mvs(t, load8(m + VP9MI_REF + list), 0 - 1, 1, &found);
+        vp9_write_mv(w, t, load32(m + VP9MI_MVS + (list * 4)), vp9_best_mv(t, load64(&found)));
+        list = list + 1;
+    }
+    return 0;
+}
+# mode_info( ), 6.4.5, 6.4.6, 6.4.11, of the block in t. 1 when it says that it is to be skipped, 0 when it has tokens,
+# if only those that say that there are no coefficients
+fn vp9_write_mode_info(w, t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    var size = load64(t + VP9TL_SIZE);
+    vp9_write_segment(w, t, m);
+    var inter = load8(m + VP9MI_REF) != 0;
+    var skip = load8(m + VP9MI_SKIP);
+    if ((inter != 0) && (size >= 3) && (vp9_has_feature(t, m, VP9SF_SKIP) == 0)) {
+        skip = skip & (load8(m + VP9MI_TX) == vp9_unsaid_tx(s, size));
+    }
+    vp9_write_skip(w, t, m, skip);
+    if (load64(s + VP9S_INTRA) != 0) {
+        vp9_write_tx_size(w, t, m, 1);
+        vp9_write_intra_modes(w, t, m);
+        return skip;
+    }
+    if (vp9_has_feature(t, m, VP9SF_REF) == 0) {
+        var ctx = vp9_ctx_is_inter(load64(t + VP9TL_UP), load64(t + VP9TL_LEFT));
+        vp9_put_counted(w, s + VP9S_PROBS + VP9P_IS_INTER + ctx, s + VP9S_COUNTS + VP9C_IS_INTER + (ctx * 8), inter);
+    }
+    vp9_write_tx_size(w, t, m, (skip == 0) || (inter == 0));
+    if (inter != 0) { vp9_write_inter_info(w, t, m); } else { vp9_write_intra_modes(w, t, m); }
+    return skip;
+}
+
+# ================================================================ tokens (6.4.24 to 6.4.26)
+
+# A token of two and more behind its first bools: which it is, then what it is above the least of its kind. p: the
+# eight probabilities of its tree (VP9T_PARETO); a: the level without its sign
+fn vp9_write_large(w, p, a): i64 {
+    vp9_put(w, p, a > 4);
+    if (a < 5) {
+        vp9_put(w, p + 1, a > 2);
+        if (a > 2) { vp9_put(w, p + 2, a == 4); }
+        return 0;
+    }
+    vp9_put(w, p + 3, a > 10);
+    if (a < 11) {
+        vp9_put(w, p + 4, a > 6);
+        if (a < 7) { return vp9_put(w, "\x9F", a - 5); }                                    # cat1_prob
+        return vp9_put_each(w, "\xA5\x91", a - 7, 2);
+    }
+    vp9_put(w, p + 5, a > 34);
+    if (a < 35) {
+        vp9_put(w, p + 6, a > 18);
+        if (a < 19) { return vp9_put_each(w, "\xAD\x94\x8C", a - 11, 3); }
+        return vp9_put_each(w, "\xB0\x9B\x8C\x87", a - 19, 4);
+    }
+    vp9_put(w, p + 7, a > 66);
+    if (a < 67) { return vp9_put_each(w, "\xB4\x9D\x8D\x86\x82", a - 35, 5); }
+    return vp9_put_each(w, "\xFE\xFE\xFE\xFC\xF9\xF3\xE6\xC4\xB1\x99\x8C\x85\x82\x81", a - 67, 14);   # cat6_prob
+}
+# tokens( ), 6.4.24: the levels at lev, `eob` of them in the order of the scan; scan, last, at and ctx as
+# vp9_read_tokens has them
+fn vp9_write_tokens(w, t, scan, last, at, ctx, lev, eob): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var probs = s + VP9S_PROBS + VP9P_COEF + (at * 4);
+    var mores = s + VP9S_COUNTS + VP9C_MORE + (at * 4) - probs;
+    var counts = s + VP9S_COUNTS + VP9C_TOKEN + (at * 16);
+    var cache = load64(t + VP9TL_CACHE);
+    var p = probs + (ctx * 4);
+    var ends = 1;                             # whether it could end here: not behind a 0
+    var c = 0;
+    while (c < last) {
+        var place = load64(scan + (c * 8));
+        if (c > 0) {
+            p = load8(cache + ((place >> 16) & 65535)) + load8(cache + ((place >> 32) & 65535)) + 1;
+            p = probs + (((place >> 48) * 24) + ((p >> 1) * 4));
+        }
+        var q = counts + ((p - probs) * 4);
+        if (ends != 0) {
+            vp9_put_count(w, p + mores, 0);
+            vp9_put(w, p, c < eob);
+            if (c >= eob) { return vp9_put_count(w, q, 3); }
+        }
+        var v = (load16(lev + (c * 2)) ^ 32768) - 32768;
+        var a = v;
+        if (v < 0) { a = 0 - v; }
+        vp9_put_count(w, q, (a > 0) + (a > 1));
+        vp9_put(w, p + 1, a > 0);
+        if (a > 0) {
+            vp9_put(w, p + 2, a > 1);
+            if (a > 1) { vp9_write_large(w, VP9_T + VP9T_PARETO + (load8(p + 2) * 8), a); }
+            vp9_put_bit(w, v < 0);
+        }
+        store8(cache + (place & 65535), (a > 0) + (a > 1) + (a > 2) + (a > 4) + (a > 10));
+        ends = a > 0;
+        c = c + 1;
+    }
+    return 0;
+}
+# residual( ), 6.4.21: the tokens of the block in t, of the frame f; none: it is one to skip in its record, and has no
+# levels, but could not say so
+fn vp9_write_residual(w, f, t, none): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var m = load64(t + VP9TL_MI);
+    var size = load64(t + VP9TL_SIZE);
+    var inter = load8(m + VP9MI_REF) != 0;
+    var tx = load8(m + VP9MI_TX);
+    var lossless = load64(s + VP9S_LOSSLESS);
+    var plane = 0;
+    while (plane < 3) {
+        var ssx = 0;
+        var ssy = 0;
+        if (plane > 0) { ssx = load64(s + VP9S_SSX); ssy = load64(s + VP9S_SSY); }
+        if (plane == 1) { tx = vp9_uv_tx(size, tx, ssx, ssy); }
+        var x0 = (load64(t + VP9TL_COL) * 2) >> ssx;
+        var y0 = (load64(t + VP9TL_ROW) * 2) >> ssy;
+        var above = load64(t + VP9TL_ABOVE_NZ + (plane * 8)) + x0;
+        var left = t + VP9TL_LEFT_NZ + (plane * 16) + (y0 & 15);
+        var step = 1 << tx;
+        var at = ((tx * 4) + ((plane > 0) * 2) + inter) * 36;
+        var xs = dr_clip3(0, (vp9_wide8(size) * 2) >> ssx, ((load64(s + VP9S_COLS) * 2) >> ssx) - x0);
+        var ys = dr_clip3(0, (vp9_high8(size) * 2) >> ssy, ((load64(s + VP9S_ROWS) * 2) >> ssy) - y0);
+        var scan = vp9_scan(tx, 0);
+        var by_mode = (plane == 0) && (inter == 0) && (tx < 3) && (lossless == 0);
+        var y = 0;
+        while (y < ys) {
+            var x = 0;
+            while (x < xs) {
+                if (by_mode != 0) {
+                    var mode = load8(m + VP9MI_SUB);
+                    if (tx == 0) { mode = load8(m + VP9MI_SUB + ((y & 1) * 2) + (x & 1)); }
+                    scan = vp9_scan(tx, (0x0120 >> (((VP9_TX_TYPES >> (mode * 4)) & 3) * 4)) & 3);
+                }
+                var ctx = vp9_any_nz(above + x, tx) + vp9_any_nz(left + y, tx);
+                var eob = 0;
+                var lev = load64(f + VP9F_NEXT);
+                if (none == 0) {
+                    eob = load16(lev);
+                    lev = lev + 2;
+                    store64(f + VP9F_NEXT, lev + (eob * 2));
+                }
+                vp9_write_tokens(w, t, scan, 16 << (tx * 2), at, ctx, lev, eob);
+                vp9_set_nz(above + x, tx, eob > 0, xs - x);
+                vp9_set_nz(left + y, tx, eob > 0, ys - y);
+                x = x + step;
+            }
+            y = y + step;
+        }
+        plane = plane + 1;
+    }
+    return 0;
+}
+
+# ================================================================ the frame (6.1, 6.4)
+
+# decode_block( ), 6.4.4: the block at r, c of the frame f
+fn vp9_write_block(w, f, r, c): i64 {
+    var t = load64(f + VP9F_TILE);
+    var s = load64(f + VP9F_STATE);
+    var cols = load64(s + VP9S_COLS);
+    var grid = load64(t + VP9TL_GRID) + (((r * cols) + c) * 8);
+    var m = load64(grid);
+    var size = load8(m + VP9MI_SIZE);
+    store64(t + VP9TL_ROW, r);
+    store64(t + VP9TL_COL, c);
+    store64(t + VP9TL_SIZE, size);
+    store64(t + VP9TL_MI, m);
+    store64(t + VP9TL_UP, 0);
+    store64(t + VP9TL_LEFT, 0);
+    if (r > 0) { store64(t + VP9TL_UP, load64(grid - (cols * 8))); }
+    if (c > load64(t + VP9TL_COL0)) { store64(t + VP9TL_LEFT, load64(grid - 8)); }
+    if (vp9_write_mode_info(w, t) == 0) { return vp9_write_residual(w, f, t, load8(m + VP9MI_SKIP)); }
+    var plane = 0;
+    while (plane < 3) {   # (nothing to skip has a token; what lies outside the frame has none either)
+        var ssx = (plane > 0) && (load64(s + VP9S_SSX) != 0);
+        var ssy = (plane > 0) && (load64(s + VP9S_SSY) != 0);
+        dr_fill(load64(t + VP9TL_ABOVE_NZ + (plane * 8)) + ((c * 2) >> ssx), 0, (vp9_wide8(size) * 2) >> ssx);
+        dr_fill(t + VP9TL_LEFT_NZ + (plane * 16) + (((r * 2) >> ssy) & 15), 0, (vp9_high8(size) * 2) >> ssy);
+        plane = plane + 1;
+    }
+    return 0;
+}
+# decode_partition( ), 6.4.3: the square at r, c of 1 << log 8x8 a side
+fn vp9_write_partition(w, f, r, c, log): i64 {
+    var t = load64(f + VP9F_TILE);
+    var s = load64(f + VP9F_STATE);
+    var rows = load64(s + VP9S_ROWS);
+    var cols = load64(s + VP9S_COLS);
+    if ((r >= rows) || (c >= cols)) { return 0; }
+    var half = (1 << log) >> 1;
+    var above = load64(t + VP9TL_ABOVE_PART) + c;
+    var left = t + VP9TL_LEFT_PART + (r & 7);
+    var ctx = (log * 4) + (((load8(left) >> (3 - log)) & 1) * 2) + ((load8(above) >> (3 - log)) & 1);
+    var p = s + VP9S_PROBS + VP9P_PART + (ctx * 3);
+    if (load64(s + VP9S_INTRA) != 0) { p = VP9_T + VP9T_KF_PART + (ctx * 3); }
+    # 0 PARTITION_NONE, 1 _HORZ, 2 _VERT, 3 _SPLIT: by how large the first block is
+    var how = 3 + (log * 3) - load8(load64(load64(t + VP9TL_GRID) + (((r * cols) + c) * 8)) + VP9MI_SIZE);
+    if (how > 3) { how = 3; }
+    var has_rows = (r + half) < rows;
+    var has_cols = (c + half) < cols;
+    if ((has_rows != 0) && (has_cols != 0)) { vp9_put_tree(w, VP9TR_PARTITION, p, how); }
+    elif (has_cols != 0) { vp9_put(w, p + 1, how == 3); }
+    elif (has_rows != 0) { vp9_put(w, p + 2, how == 3); }
+    vp9_put_count(w, s + VP9S_COUNTS + VP9C_PART + (ctx * 16), how);
+    if ((how == 3) && (log > 0)) {
+        vp9_write_partition(w, f, r, c, log - 1);
+        vp9_write_partition(w, f, r, c + half, log - 1);
+        vp9_write_partition(w, f, r + half, c, log - 1);
+        return vp9_write_partition(w, f, r + half, c + half, log - 1);
+    }
+    vp9_write_block(w, f, r, c);
+    if (log > 0) {
+        if ((how == 1) && (has_rows != 0)) { vp9_write_block(w, f, r + half, c); }
+        if ((how == 2) && (has_cols != 0)) { vp9_write_block(w, f, r, c + half); }
+    }
+    dr_fill(above, 15 >> (log + 1 - (how >> 1)), 1 << log);
+    dr_fill(left, 15 >> (log + 1 - (how & 1)), 1 << log);
+    return 0;
+}
+# decode_tile( ), 6.4.2: the tile in row i and column k of them
+fn vp9_write_tile(w, f, i, k): i64 {
+    var t = load64(f + VP9F_TILE);
+    var s = load64(f + VP9F_STATE);
+    var r = vp9_tile_offset(i, load64(s + VP9S_ROWS), load64(s + VP9S_TILE_ROWS));
+    var end = vp9_tile_offset(i + 1, load64(s + VP9S_ROWS), load64(s + VP9S_TILE_ROWS));
+    store64(t + VP9TL_COL0, vp9_tile_offset(k, load64(s + VP9S_COLS), load64(s + VP9S_TILE_COLS)));
+    store64(t + VP9TL_COL1, vp9_tile_offset(k + 1, load64(s + VP9S_COLS), load64(s + VP9S_TILE_COLS)));
+    while (r < end) {
+        dr_fill(t + VP9TL_LEFT_NZ, 0, 64);   # clear_left_context( )
+        var c = load64(t + VP9TL_COL0);
+        while (c < load64(t + VP9TL_COL1)) {
+            vp9_write_partition(w, f, r, c, 3);
+            c = c + 8;
+        }
+        r = r + 8;
+    }
+    return 0;
+}
+# Before the tiles of the frame f are walked
+fn vp9_write_begin(f): i64 {
+    var s = load64(f + VP9F_STATE);
+    store64(f + VP9F_NEXT, load64(f + VP9F_LEVELS));
+    # clear_above_context( ): all five of them, which stand together (vp9_dec_place)
+    return dr_fill(load64(load64(f + VP9F_TILE) + VP9TL_ABOVE_NZ), 0, ((load64(s + VP9S_COLS) + 7) & (0 - 8)) * 8);
+}
+# How often each value of the frame f is read, into VP9S_COUNTS, for 8.4 and for the choice of the probabilities. What
+# all its tiles cost by those there are, 1/256 of a bit
+fn vp9_count_frame(f): i64 {
+    var s = load64(f + VP9F_STATE);
+    var w[24];   # bytes: VP9W_SIZE
+    store64(&w + VP9W_ENC, 0);
+    store64(&w + VP9W_COST, 0);
+    store64(&w + VP9W_COUNTING, 1);
+    dr_fill(s + VP9S_COUNTS, 0, VP9C_SIZE);
+    vp9_write_begin(f);
+    var log = load64(s + VP9S_TILE_COLS);
+    var i = 0;
+    while (i < (1 << (log + load64(s + VP9S_TILE_ROWS)))) {
+        vp9_write_tile(&w, f, i >> log, i & ((1 << log) - 1));
+        i = i + 1;
+    }
+    return load64(&w + VP9W_COST);
+}
+# A bool encoder whose marker (9.2.1) is out, into w. DR_OK, DR_ERR_OOM
+fn vp9_write_start(w): i64 {
+    store64(w + VP9W_COUNTING, 0);
+    store64(w + VP9W_ENC, vbool_enc_init(1024));
+    if (load64(w + VP9W_ENC) == 0) { return DR_ERR_OOM; }
+    return vbool_enc_bool(load64(w + VP9W_ENC), 128, 0);
+}
+# tile_size, 6.4: 32 bits, the highest byte first
+fn vp9_put_size(p, size): i64 {
+    store8(p, size >> 24);
+    store8(p + 1, (size >> 16) & 255);
+    store8(p + 2, (size >> 8) & 255);
+    return store8(p + 3, size & 255);
+}
+# frame( ), 6.1: the bytes of the frame f, *out_len of them, from dr_alloc. 0 with *out_err: DR_ERR_OOM;
+# DR_ERR_OVERSIZE where a tile is longer than the bool encoder writes. (The compressed header has 16 bits for its size,
+# and all it can say takes less than 6,000 bytes.)
+fn vp9_write_frame(f, out_len, out_err): i64 {
+    var s = load64(f + VP9F_STATE);
+    var log = load64(s + VP9S_TILE_COLS);
+    var n = 1 << (log + load64(s + VP9S_TILE_ROWS));
+    var w[24];   # bytes: VP9W_SIZE
+    store64(out_len, 0);
+    store64(out_err, DR_ERR_OOM);
+    var tiles = dr_alloc(n * 8);
+    if (tiles == 0) { return 0; }
+    if (vp9_write_start(&w) != DR_OK) { return 0; }
+    var head = load64(&w + VP9W_ENC);
+    vp9_write_compressed(&w, s);
+    var first = vbool_enc_stop(head);
+    if (first == 0) { store64(out_err, vbool_enc_err(head)); return 0; }
+    store64(s + VP9S_HDR_SIZE, first);
+    vp9_write_begin(f);
+    var all = first;
+    var i = 0;
+    var e = 0;
+    while (i < n) {
+        if (vp9_write_start(&w) != DR_OK) { return 0; }
+        e = load64(&w + VP9W_ENC);
+        store64(tiles + (i * 8), e);
+        vp9_write_tile(&w, f, i >> log, i & ((1 << log) - 1));
+        if (vbool_enc_stop(e) == 0) { store64(out_err, vbool_enc_err(e)); return 0; }
+        all = all + 4 + vbool_enc_bytes(e);
+        i = i + 1;
+    }
+    var bw = dr_bw_init(64);
+    if (bw == 0) { return 0; }
+    vp9_write_uncompressed(bw, s, load64(f + VP9F_OLD));
+    var len = dr_bw_flush(bw);                # trailing_bits( ), 6.1.1: zeros to the byte's end
+    if (len == 0) { return 0; }
+    var out = dr_alloc(len + all + 1);
+    if (out == 0) { return 0; }
+    dr_copy(out, dr_bw_buf(bw), len);
+    dr_copy(out + len, vbool_enc_buf(head), first);
+    len = len + first;
+    i = 0;
+    while (i < n) {
+        e = load64(tiles + (i * 8));
+        var size = vbool_enc_bytes(e);
+        if (i < (n - 1)) {
+            vp9_put_size(out + len, size);
+            len = len + 4;
+        }
+        dr_copy(out + len, vbool_enc_buf(e), size);
+        len = len + size;
+        i = i + 1;
+    }
+    # a last byte that looks like the end of a superframe's index (Annex B) is not the last one
+    if ((load8(out + len - 1) & 0xE0) == 0xC0) { store8(out + len, 0); len = len + 1; }
+    store64(out_len, len);
+    store64(out_err, DR_OK);
+    return out;
 }

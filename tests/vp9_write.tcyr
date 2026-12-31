@@ -1,0 +1,430 @@
+# tests/vp9_write.tcyr — VP9's writers (src/vp9_write.cyr; 0.11.6), each held to the reader whose other half it is.
+#
+# The streams are those of tests/vp9/drawn.cyr, small ones that a port of the standard drew and that have nearly all
+# in them that it can say (tests/vp9.tcyr); here those of 8 bits a sample. Each frame is read to what it says and
+# written again (tests/vp9/again.cyr), and a second decoder reads what comes out: it makes the same picture, counts
+# what the writers counted, and keeps the contexts that they keep. So are the streams of tests/vp9/seeds. libvpx is
+# held to the same over its own streams by the gate (scripts/conformance-vp9.py, `rewrite`).
+#define VP9_AGAIN
+
+include "src/main.cyr"
+include "tests/vp9/again.cyr"
+include "tests/vp9/drawn.cyr"
+
+var Other = 0;    # the decoder of what is written
+var S_Buf = 0;    # the stream's bytes
+var S_Len = 0;
+var Streams = 0;
+var Frames = 0;
+var Bad = 0;      # frames that are another behind the writers, by what is
+var Off = 0;      # frames that take more or less than they were weighed
+var Swept = 0;    # 1 when a frame was written while allocations fail, and said so each time
+var R_Spare = 0;  # a state
+var Marks = 0;    # frames that end in a byte of 0 for its sake that is before it (Annex B)
+var Tiled = 0;    # frames of more than one tile
+
+fn digit(c): i64 {
+    if (c > 96) { return c - 87; }
+    return c - 48;
+}
+fn vd_part(hex: cstring): i64 {
+    var n = strlen(hex);
+    var i = 0;
+    while (i < n) {
+        store8(S_Buf + S_Len, (digit(load8(hex + i)) << 4) | digit(load8(hex + i + 1)));
+        S_Len = S_Len + 1;
+        i = i + 2;
+    }
+    return 0;
+}
+fn same_picture(a, b): i64 {
+    var c = 0;
+    while (c < 3) {
+        var w = dr_frame_plane_width(a, c);
+        var h = dr_frame_plane_height(a, c);
+        if ((dr_frame_plane_width(b, c) != w) || (dr_frame_plane_height(b, c) != h)) { return 0; }
+        var y = 0;
+        while (y < h) {
+            if (memeq(dr_frame_plane_ptr(a, c) + (y * dr_frame_plane_stride(a, c) * 2),
+                dr_frame_plane_ptr(b, c) + (y * dr_frame_plane_stride(b, c) * 2), w * 2) == 0) { return 0; }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return 1;
+}
+# one frame through both
+fn frame(buf, len): i64 {
+    var e = r_frame(buf, len);
+    if (e != DR_OK) { Bad = Bad + 1; return e; }
+    var s = load64(Other + VP9D_STATE);
+    if (vp9_dec_read(Other, R_Out, R_Len) != DR_OK) { Bad = Bad + 1000; return vp9_decoder_err(Other); }
+    if (same_picture(vp9_dec_picture(R_Dec), vp9_dec_picture(Other)) == 0) { Bad = Bad + 1000000; }
+    Frames = Frames + 1;
+    if (load64(s + VP9S_EXISTING) != 0) { return DR_OK; }
+    if (memeq(s + VP9S_COUNTS, R_State + VP9S_COUNTS, VP9C_SIZE) == 0) { Bad = Bad + 1000000000; }
+    if (memeq(s + VP9S_SAVED, R_State + VP9S_SAVED, 4 * VP9P_SIZE) == 0) { Bad = Bad + 1000000000000; }
+    # and what the headers said is what they say: all of it but how long the second is
+    dr_copy(R_Spare, R_State, VP9S_SIZE);
+    store64(R_Spare + VP9S_HDR_SIZE, load64(s + VP9S_HDR_SIZE));
+    if (memeq(s, R_Spare, VP9S_LAST_TYPE) == 0) { Bad = Bad + 1000000000000000; }
+    if (load64(s + VP9S_CTX_SAID) != load64(R_State + VP9S_CTX_SAID)) { Bad = Bad + 1; }
+    if ((load8(R_Out + R_Len - 1) & 0xE0) == 0xC0) { Bad = Bad + 1; }
+    if ((load8(R_Out + R_Len - 1) == 0) && ((load8(R_Out + R_Len - 2) & 0xE0) == 0xC0)) { Marks = Marks + 1; }
+    # the tiles' bytes, behind the headers and the sizes: what they were weighed, and for each a bool more before it,
+    # the 31 or 32 shifts that end it, of which 24 are never out, and what fills its last byte: 1 to 2 1/8 bytes; and
+    # the byte behind them all, where there is one
+    var n = 1 << (load64(s + VP9S_TILE_COLS) + load64(s + VP9S_TILE_ROWS));
+    Tiled = Tiled + (n > 1);
+    dr_copy(R_Spare, load64(R_Whole + VP9F_OLD), VP9S_SIZE);
+    var br = dr_br_init(R_Out, R_Len);
+    vp9_read_uncompressed(R_Spare, br);
+    var bytes = R_Len - ((dr_br_bit_pos(br) + 7) >> 3) - load64(R_Spare + VP9S_HDR_SIZE) - (4 * (n - 1));
+    var more = (bytes * 2048) - R_Cost;
+    # (the coder rounds: a bool of a probability of 1 in 256 takes between seven bits and eight, and is weighed as
+    # eight)
+    var room = 256 + (R_Cost >> 6);
+    if ((Swept == 0) && (bytes > (n * 1100))) { oom(); }
+    if (R_Cost <= 0) { Off = Off + 1; }
+    if ((more < ((n * 2048) - room)) || (more > ((n * 4352) + 2048 + room))) { Off = Off + 1; }
+    return DR_OK;
+}
+
+fn vd_stream(seed, frames, x, spare): i64 {
+    var err = 0;
+    var bytes = S_Len;
+    var r = dr_ivf_reader_init(S_Buf, bytes, &err);
+    S_Len = 0;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    var parts[128];   # bytes: 8 pairs of i64
+    var i = 0;
+    var n = 0;
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        n = vp9_superframe(p, size, &parts, &err);
+        i = 0;
+        while (i < n) {   # (6.2: behind the marker the profile's low bit, then its high one: more than 8 bits)
+            if ((load8(p + load64(&parts + (i * 16))) & 0x10) != 0) { return 0; }
+            i = i + 1;
+        }
+    }
+    r = dr_ivf_reader_init(S_Buf, bytes, &err);
+    r_reset();
+    vp9_decoder_reset(Other);
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) {
+        n = vp9_superframe(p, size, &parts, &err);
+        i = 0;
+        while (i < n) {
+            if (frame(p + load64(&parts + (i * 16)), load64(&parts + (i * 16) + 8)) != DR_OK) { return 0; }
+            i = i + 1;
+        }
+    }
+    Streams = Streams + 1;
+    return 0;
+}
+
+# the streams of tests/vp9/seeds, most of them vpxenc's; those of more than 8 bits are passed over
+fn seeds() {
+    var names = "altref columns features inter intra-only key-frames lossless profile-1 profile-2 profile-3 " +
+        "resilient rows scaled segments shown-again turning ";
+    var path[64];    # bytes
+    var from = 0;
+    var i = 0;
+    while (load8(names + i) != 0) {
+        if (load8(names + i) == 32) {
+            dr_copy(&path, "tests/vp9/seeds/", 16);
+            dr_copy(&path + 16, names + from, i - from);
+            dr_copy(&path + 16 + i - from, ".ivf", 5);
+            S_Len = file_read_all(&path, S_Buf, 1 << 20);
+            vd_stream(0, 0, 0, 0);
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# every probability by every other one: what vp9_write_diffs says is what vp9_diff_probs reads
+fn differences() {
+    test_group("a probability by what it was");
+    var w[24];       # bytes: VP9W_SIZE
+    var d[64];       # bytes: VBOOL_SIZE
+    var was[256];    # bytes
+    var new[256];
+    var wrong = 0;
+    var none = 0;
+    var i = 0;
+    while (i < 256) { store8(&new + i, i); i = i + 1; }
+    var from = 1;
+    while (from < 256) {
+        dr_fill(&was, from, 256);
+        vp9_write_start(&w);
+        vp9_write_diffs(&w, &new + 1, &was + 1, 255);
+        var n = vbool_enc_stop(load64(&w + VP9W_ENC));
+        vbool_dec_start(&d, vbool_enc_buf(load64(&w + VP9W_ENC)), n);
+        vbool_dec_bool(&d, 128);
+        vp9_diff_probs(&d, &was + 1, 255);
+        i = 1;
+        while (i < 256) { if (load8(&was + i) != i) { wrong = wrong + 1; } i = i + 1; }
+        if (vbool_dec_rest_is_zero(&d) == 0) { none = none + 1; }
+        from = from + 1;
+    }
+    assert_eq(wrong, 0, "each comes to be what it is to be");
+    assert_eq(none, 0, "...and no bool is left");
+    return 0;
+}
+# every level of two and more, as tokens have them
+fn levels() {
+    test_group("levels");
+    var w[24];       # bytes: VP9W_SIZE
+    var d[64];       # bytes: VBOOL_SIZE
+    vp9_write_start(&w);
+    var a = 2;
+    while (a < 16451) { vp9_write_large(&w, VP9_T + VP9T_PARETO + ((1 + (a % 255)) * 8), a); a = a + 1; }
+    var n = vbool_enc_stop(load64(&w + VP9W_ENC));
+    vbool_dec_start(&d, vbool_enc_buf(load64(&w + VP9W_ENC)), n);
+    vbool_dec_bool(&d, 128);
+    var wrong = 0;
+    a = 2;
+    while (a < 16451) {
+        var got = vbool_dec_large(&d, VP9_T + VP9T_PARETO + ((1 + (a % 255)) * 8),
+          254 | (254 << 8) | (254 << 16) | (252 << 24) | (249 << 32) | (243 << 40), 6, 0);
+        if (got != a) { wrong = wrong + 1; }
+        a = a + 1;
+    }
+    assert_eq(wrong, 0, "2 to 16450, each read as it was written");
+    assert_eq(vbool_dec_rest_is_zero(&d), 1, "...and no bool is left");
+    return 0;
+}
+# The first frame that has a tile of more than 1024 bytes, whose encoder has to grow, with every probability that its
+# compressed header can change another, so that this one grows too: written while one allocation after the other fails
+fn oom_op(a): i64 {
+    var err = 0;
+    var len = 5;
+    if ((vp9_write_frame(R_Whole, &len, &err) == 0) && (len != 0)) { return 0 - 1; }
+    return err;
+}
+fn oom(): i64 {
+    var s = R_State;
+    dr_copy(R_Spare, s, VP9S_SIZE);
+    var i = 0;
+    while (i < VP9P_YMODE) {
+        var was = s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE) + i;
+        if ((i & 3) != 3) { store8(was, 1 + ((load8(s + VP9S_PROBS + i) + 99) % 255)); }
+        i = i + 1;
+    }
+    store64(load64(R_Whole + VP9F_TILE) + VP9TL_STATE, s);
+    var n = 0;
+    Swept = dr_alloc_sweep(&oom_op, 0, &n) == 0;
+    store64(load64(R_Whole + VP9F_TILE) + VP9TL_STATE, load64(R_Dec + VP9D_STATE));
+    if ((load64(s + VP9S_HDR_SIZE) < 1025) || (n < 9)) { Swept = 0; }
+    dr_copy(s, R_Spare, VP9S_SIZE);
+    return 0;
+}
+
+# ---- headers: how many bits they take, counted by hand, and that they are read as they were written
+
+var H_State = 0;
+var H_Old = 0;
+# the header of H_State behind H_Old: its bits; 0 - 1 where it is read otherwise
+fn bits(): i64 {
+    var bw = dr_bw_init(64);
+    if (vp9_write_uncompressed(bw, H_State, H_Old) != DR_OK) { return 0 - 2; }
+    var n = dr_bw_bit_pos(bw);
+    dr_copy(R_Spare, H_Old, VP9S_SIZE);
+    if (vp9_read_uncompressed(R_Spare, dr_br_init(dr_bw_buf(bw), dr_bw_bytes(bw))) != DR_OK) { return 0 - 3; }
+    if (memeq(R_Spare + VP9S_LEVEL, H_State + VP9S_LEVEL, VP9S_COLS - VP9S_LEVEL) == 0) { return 0 - 1; }
+    if (memeq(R_Spare, H_State, VP9S_INTRA) == 0) { return 0 - 4; }
+    return n;
+}
+# What the second header costs where nothing changed, 1/256 of a bit: `flags` that say so, each by 252 of 256 (6 of
+# them), and so many bits at even odds
+fn costs_flags(flags, bits): i64 {
+    var w[24];       # bytes: VP9W_SIZE
+    store64(&w + VP9W_ENC, 0);
+    store64(&w + VP9W_COST, 0);
+    vp9_write_compressed(&w, H_State);
+    return load64(&w + VP9W_COST) == ((flags * 6) + (bits * 256));
+}
+fn second() {
+    var s = H_State;
+    store64(s + VP9S_CTX, 1);
+    dr_fill(s + VP9S_PROBS, 77, VP9P_SIZE);
+    dr_fill(s + VP9S_SAVED, 5, 4 * VP9P_SIZE);
+    dr_fill(s + VP9S_SAVED + VP9P_SIZE, 77, VP9P_SIZE);
+    store64(s + VP9S_INTRA, 1);
+    store64(s + VP9S_TX_MODE, 4);
+    assert_eq(costs_flags(12 + 3, 3 + 4), 1, "an intra frame that says each transform size: 12 flags, 3 of skip");
+    store64(s + VP9S_TX_MODE, 1);
+    assert_eq(costs_flags(3, 2 + 2), 1, "one of 8x8 at the most: two sizes");
+    store64(s + VP9S_LOSSLESS, 1);
+    store64(s + VP9S_TX_MODE, 0);
+    assert_eq(costs_flags(3, 1), 1, "a lossless one: one size, and nothing says so");
+    store64(s + VP9S_INTRA, 0);
+    # inter modes 21, is_inter 4, one reference 10, modes 36, partitions 48, joints 3, and twice 22 and 9 of vectors
+    var most = 3 + 21 + 4 + 36 + 48 + 3 + 44 + 18;
+    assert_eq(costs_flags(most + 10 + 8, 1), 1, "an inter frame with a filter for each block: 8");
+    store64(s + VP9S_FILTER, 0);
+    store64(s + VP9S_HP, 1);
+    assert_eq(costs_flags(most + 10 + 4, 1), 1, "with one filter, and eighths: 4");
+    store64(s + VP9S_BIAS + 24, 1);
+    assert_eq(costs_flags(most + 10 + 4, 2), 1, "one that could have two references, and has not");
+    store64(s + VP9S_REF_MODE, 1);
+    assert_eq(costs_flags(most + 5 + 4, 3), 1, "two for each block: 5 for which");
+    store64(s + VP9S_REF_MODE, 2);
+    assert_eq(costs_flags(most + 20 + 4, 3), 1, "each block says: 5 more for how many");
+    store64(s + VP9S_REF_MODE, 0);
+    store64(s + VP9S_BIAS + 24, 0);
+    return 0;
+}
+fn headers() {
+    test_group("what the first header says, and does not");
+    H_State = alloc(VP9S_SIZE);
+    H_Old = alloc(VP9S_SIZE);
+    var s = vp9_state_init(H_State);
+    store64(s + VP9S_TYPE, VP9_NON_KEY_FRAME);
+    store64(s + VP9S_SHOW, 1);
+    store64(s + VP9S_DEPTH, 8);
+    store64(s + VP9S_SSX, 1);
+    store64(s + VP9S_SSY, 1);
+    store64(s + VP9S_W, 200);
+    store64(s + VP9S_H, 100);
+    store64(s + VP9S_RENDER_W, 200);
+    store64(s + VP9S_RENDER_H, 100);
+    store64(s + VP9S_COLS, 25);
+    store64(s + VP9S_ROWS, 13);
+    store64(s + VP9S_FILTER, 4);
+    store64(s + VP9S_REFRESH, 1);
+    store64(s + VP9S_LEVEL, 9);
+    store64(s + VP9S_DELTA, 1);
+    store64(s + VP9S_Q, 77);
+    store64(s + VP9S_HDR_SIZE, 300);
+    store64(s + VP9S_INDEX + 8, 1);
+    store64(s + VP9S_INDEX + 16, 2);
+    var i = 0;
+    while (i < 6) { store64(s + VP9S_REF_DELTA + (i * 8), i - 10); i = i + 1; }
+    i = 0;
+    while (i < 3) {   # three references of the frame's size
+        var r = s + VP9S_SLOTS + (i * VP9SL_SIZE);
+        store64(r + VP9SL_FRAME, 1);
+        store64(r + VP9SL_W, 200);
+        store64(r + VP9SL_H, 100);
+        store64(r + VP9SL_FORMAT, vp9_format(s));
+        i = i + 1;
+    }
+    dr_copy(H_Old, s, VP9S_SIZE);
+    # 8 up to error_resilient_mode, 2 reset, 8 refresh, 12 references, 1 found, 1 render, 1 hp, 1 filter, 2 + 2
+    # contexts, 11 loop filter, 11 quantizer, 1 segments, 1 tile rows, 16 the size
+    assert_eq(bits(), 78, "nothing changed: 78 bits");
+    store64(s + VP9S_REF_DELTA + 24, 5);
+    store64(s + VP9S_MODE_DELTA + 8, 0 - 63);
+    assert_eq(bits(), 78 + 6 + 14, "two deltas: six flags, and twice seven bits");
+    dr_copy(s + VP9S_REF_DELTA, H_Old + VP9S_REF_DELTA, 48);
+    store64(H_Old + VP9S_SLOTS + VP9SL_H, 101);
+    store64(s + VP9S_SLOTS + VP9SL_H, 101);
+    assert_eq(bits(), 79, "the size of the second reference");
+    store64(H_Old + VP9S_SLOTS + VP9SL_SIZE + VP9SL_W, 201);
+    store64(s + VP9S_SLOTS + VP9SL_SIZE + VP9SL_W, 201);
+    store64(H_Old + VP9S_SLOTS + (2 * VP9SL_SIZE) + VP9SL_W, 201);
+    store64(s + VP9S_SLOTS + (2 * VP9SL_SIZE) + VP9SL_W, 201);
+    assert_eq(bits(), 77 + 3 + 32, "of none of them");
+    store64(s + VP9S_RENDER_H, 90);
+    assert_eq(bits(), 77 + 3 + 64, "and shown in another");
+    store64(s + VP9S_RENDER_H, 100);
+    # segments, 3 bits of flags more; then what is said of them
+    store64(s + VP9S_SEG, 1);
+    assert_eq(bits(), 112 + 2, "segments as they were");
+    store8(s + VP9S_SEG_HAS + 7, 1);
+    store16(s + VP9S_SEG_DATA + 56, 0 - 200);
+    assert_eq(bits(), 112 + 2 + 1 + 32 + 9, "one has an index");
+    dr_copy(H_Old + VP9S_SEG_HAS, s + VP9S_SEG_HAS, 72);
+    assert_eq(bits(), 112 + 2, "...and had it before");
+    store64(s + VP9S_SEG_ABS, 1);
+    store16(s + VP9S_SEG_DATA + 56, 200);
+    assert_eq(bits(), 112 + 2 + 1 + 32 + 9, "now by itself");
+    dr_copy(H_Old + VP9S_SEG_ABS, s + VP9S_SEG_ABS, 8);
+    dr_copy(H_Old + VP9S_SEG_DATA, s + VP9S_SEG_DATA, 64);
+    assert_eq(bits(), 112 + 2, "...as it was before");
+    # error resilient: the deltas and the features begin anew, whatever they were
+    store64(s + VP9S_RESILIENT, 1);
+    store64(s + VP9S_PARALLEL, 1);
+    assert_eq(bits(), 112 - 4 + 2 + 1 + 32 + 9 + 6 + 42, "a frame for itself: the features and the deltas again");
+    dr_fill(s + VP9S_SEG_HAS, 0, 72);
+    store64(s + VP9S_SEG_ABS, 0);
+    store64(s + VP9S_REF_DELTA, 1);
+    store64(s + VP9S_REF_DELTA + 8, 0);
+    store64(s + VP9S_REF_DELTA + 16, 0 - 1);
+    store64(s + VP9S_REF_DELTA + 24, 0 - 1);
+    store64(s + VP9S_MODE_DELTA, 0);
+    store64(s + VP9S_MODE_DELTA + 8, 0);
+    assert_eq(bits(), 112 - 4 + 2, "...but where they are what one begins with");
+    store64(s + VP9S_SEG_ABS, 1);
+    assert_eq(bits(), 112 - 4 + 2 + 1 + 32, "...and how they count");
+    second();
+    # tiles: every number of them that a width allows
+    var wrong = 0;
+    var some = 0;
+    var cols = 1;
+    var next = 2;     # a power of two
+    while (cols <= 8192) {
+        store64(s + VP9S_COLS, cols);
+        var n = 0;
+        while (n < 21) {
+            store64(s + VP9S_TILE_COLS, n / 3);
+            store64(s + VP9S_TILE_ROWS, n % 3);
+            var sb = (cols + 7) >> 3;
+            if (((64 << (n / 3)) >= sb) && ((n < 3) || ((sb >> (n / 3)) >= 4))) {
+                var bw = dr_bw_init(64);
+                vp9_write_tiles_info(bw, s);
+                dr_copy(R_Spare, s, VP9S_SIZE);
+                var br = dr_br_init(dr_bw_buf(bw), 16);
+                var e = vp9_read_tiles(R_Spare, br);
+                if ((e != DR_OK) || (memeq(R_Spare + VP9S_TILE_COLS, s + VP9S_TILE_COLS, 16) == 0)
+                  || (dr_br_bit_pos(br) != dr_bw_bit_pos(bw))) { wrong = wrong + 1; }
+                some = some + 1;
+            }
+            n = n + 1;
+        }
+        # (by a quarter up; and what lies around each power of two, where the least and the most number of tiles turn)
+        if ((cols & (cols - 1)) == 0) { cols = cols + 1; }
+        elif (next > (cols + 1 + (cols >> 2))) { cols = cols + 1 + (cols >> 2); }
+        else { cols = next; next = next * 2; }
+    }
+    assert_eq(wrong, 0, "tiles are read as they were written, up to 65,536 samples across");
+    assert_gt(some, 200, "...in many ways");
+    var p[8];         # bytes: 4 of them
+    vp9_put_size(&p, 0x81020384);
+    assert_eq(load32(&p), 0x84030281, "a tile's size");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    S_Buf = alloc(1 << 20);
+    R_Spare = alloc(VP9S_SIZE);
+    assert_eq(vp9_write_tables(), DR_OK, "the tables");
+    assert_eq(r_begin(1 << 22), DR_OK, "room");
+    Other = vp9_decoder_new();
+    R_Used = arena_allocator(1 << 21);
+    alloc_push(R_Used);
+    dr_fill(alloc(1 << 20), 0xA5, 1 << 20);
+    alloc_pop();
+    arena_reset(allocator_state(R_Used));
+    differences();
+    levels();
+    test_group("streams written again");
+    vd_streams();
+    seeds();
+    assert_eq(Bad, 0, "each frame is read, to the same picture, counts and contexts");
+    assert_eq(Off, 0, "...of as many bytes as its tiles were weighed, but for one in 64");
+    assert_eq((Streams * 1000000) + (Frames * 1000) + Tiled, 142685287, "streams, frames, and those of several tiles");
+    assert_eq(R_Alike, 476, "frames whose every value is said as it was");
+    assert_eq(Marks, 81, "frames whose last byte would have looked like an index's");
+    assert_eq(Swept, 1, "one of them while one allocation after the other fails: each time DR_ERR_OOM");
+    headers();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

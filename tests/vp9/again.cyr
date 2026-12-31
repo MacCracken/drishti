@@ -1,0 +1,158 @@
+# tests/vp9/again.cyr — a VP9 stream's frames read to what they say (Vp9Whole) and written again by src/vp9_write.cyr:
+# for programs/vp9-rewrite.cyr, which the gate gives other encoders' streams, and tests/vp9_write.tcyr. The includer
+# defines VP9_AGAIN before src/main.cyr: with it drishti's decoder hands over each transform's tokens, each block's end,
+# and each frame before anything is made of it that the writer must not see.
+#
+# TWO CHAINS OF PROBABILITIES. The writer comes to some vectors by another mode than the stream did, and counts decide
+# what the next frame's probabilities begin from (8.4). So who reads the new stream has other saved contexts than who
+# reads the old one; those are kept here (R_State), as an encoder keeps them, and each frame's probabilities, which are
+# the old stream's, are said by them. Not every one can be: a header has no way to change some of them (r_settle).
+
+var R_Dec = 0;       # the decoder
+var R_Whole = 0;     # the Vp9Whole
+var R_Room = 0;      # the bytes there are for a frame's levels
+var R_Block = 0;     # where those of the block that is read begin,
+var R_Next = 0;      # and where the next ones go
+var R_State = 0;     # the state of who reads what is written
+var R_Out = 0;       # the frame written last, its bytes, and how many of the frames were counted as the decoder does
+var R_Len = 0;
+var R_Alike = 0;
+var R_Cost = 0;      # what its tiles cost, as they were weighed
+var R_Full = 0;      # 1 when the levels had no room
+var R_Used = 0;      # an arena's allocator whose memory is full of garbage, or 0: each frame is written there too
+
+# A transform's tokens: its coefficients, which have their factors (8.6.2), to levels again
+fn vp9_again_tokens(t, plane, scan, eob, coefs, dc, ac, tx): i64 {
+    if (t != load64(R_Dec + VP9D_TILE)) { return 0; }   # (another decoder than ours)
+    if ((R_Next + 2 + (eob * 2)) > (load64(R_Whole + VP9F_LEVELS) + R_Room)) { R_Full = 1; return 0; }
+    store16(R_Next, eob);
+    R_Next = R_Next + 2;
+    var factor = dc;
+    var c = 0;
+    while (c < eob) {
+        var v = (load32(coefs + ((load64(scan + (c * 8)) & 65535) * 4)) ^ 0x80000000) - 0x80000000;
+        var a = v;
+        if (v < 0) { a = 0 - v; }
+        if (tx == 3) { a = (2 * a) + 1; }   # (half of what it was, rounded down)
+        a = a / factor;
+        if (v < 0) { a = 0 - a; }
+        store16(R_Next, a);
+        R_Next = R_Next + 2;
+        factor = ac;
+        c = c + 1;
+    }
+    return 0;
+}
+# A block's end: one that comes out as skipped has no levels
+fn vp9_again_block(t, total): i64 {
+    if (t != load64(R_Dec + VP9D_TILE)) { return 0; }
+    if ((total == 0) && (load64(t + VP9TL_SIZE) >= 3) && (load8(load64(t + VP9TL_MI) + VP9MI_REF) != 0)) {
+        R_Next = R_Block;
+    }
+    R_Block = R_Next;
+    return 0;
+}
+# The n probabilities from `at` on as they are in the saved context
+fn r_as_saved(s, at, n): i64 {
+    return dr_copy(s + VP9S_PROBS + at, s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE) + at, n);
+}
+# The probabilities of the state s made such that its compressed header can say them by the saved ones (6.3): what the
+# frame says nothing of stays, and one of vectors changes to an odd number
+fn r_settle(s): i64 {
+    var mode = load64(s + VP9S_TX_MODE);
+    if (mode < 4) { r_as_saved(s, VP9P_TX8, 12); }
+    if (mode < 3) { r_as_saved(s, VP9P_COEF + (576 * (mode + 1)), 576 * (3 - mode)); }
+    if (load64(s + VP9S_INTRA) != 0) {
+        r_as_saved(s, VP9P_YMODE, VP9P_TX8 - VP9P_YMODE);
+        return r_as_saved(s, VP9P_MV_JOINT, VP9P_SIZE - VP9P_MV_JOINT);
+    }
+    r_as_saved(s, VP9P_UVMODE, 90);
+    if (load64(s + VP9S_FILTER) != 4) { r_as_saved(s, VP9P_FILTER, 8); }
+    mode = load64(s + VP9S_REF_MODE);
+    if (mode != 2) { r_as_saved(s, VP9P_COMP_MODE, 5); }
+    if (mode == 1) { r_as_saved(s, VP9P_SINGLE_REF, 10); }
+    if (mode == 0) { r_as_saved(s, VP9P_COMP_REF, 5); }
+    if (load64(s + VP9S_HP) == 0) {
+        r_as_saved(s, VP9P_MV + VP9PV_CLASS0_HP, 2);
+        r_as_saved(s, VP9P_MV + VP9PV_SIZE + VP9PV_CLASS0_HP, 2);
+    }
+    var p = s + VP9S_PROBS;
+    var was = s + VP9S_SAVED + (load64(s + VP9S_CTX) * VP9P_SIZE);
+    var i = VP9P_MV_JOINT;
+    while (i < VP9P_SIZE) {
+        if (load8(p + i) != load8(was + i)) { store8(p + i, load8(p + i) | 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+# A frame whose tiles are read: written again
+fn vp9_again_frame(d): i64 {
+    var err = 0;
+    if (d != R_Dec) { return DR_OK; }
+    if (R_Full != 0) { return DR_ERR_OVERSIZE; }
+    var s = load64(d + VP9D_STATE);
+    var t = load64(d + VP9D_TILE);
+    # his saved contexts, begun anew where the frame says so; all else as the header has it
+    dr_copy(R_State, s, VP9S_SAVED);
+    if ((load64(s + VP9S_INTRA) != 0) || (load64(s + VP9S_RESILIENT) != 0)) {
+        store64(R_State + VP9S_CTX, load64(s + VP9S_CTX_SAID));
+        vp9_past_independence(R_State);
+        dr_copy(R_State, s, VP9S_SAVED);
+    }
+    store64(R_State + VP9S_CTX_SAID, load64(s + VP9S_CTX_SAID));
+    r_settle(R_State);
+    store64(t + VP9TL_STATE, R_State);
+    store64(R_Whole + VP9F_TILE, t);
+    R_Cost = vp9_count_frame(R_Whole);
+    R_Alike = R_Alike + memeq(R_State + VP9S_COUNTS, s + VP9S_COUNTS, VP9C_SIZE);
+    R_Out = vp9_write_frame(R_Whole, &R_Len, &err);
+    var next = dr_alloc(16);                  # (what is given out next lies behind it, or it had too little room)
+    if ((next >= R_Out) && (next < (R_Out + R_Len))) { return DR_ERR_BOUNDS; }
+    if ((R_Used != 0) && (err == DR_OK)) {
+        var len = 0;
+        var scope = dr_alloc_scope(0);
+        alloc_push(R_Used);
+        var out = vp9_write_frame(R_Whole, &len, &err);
+        if ((out == 0) || (len != R_Len)) { err = DR_ERR_BOUNDS; }
+        elif (memeq(out, R_Out, len) == 0) { err = DR_ERR_BOUNDS; }
+        alloc_pop();
+        arena_reset(allocator_state(R_Used));
+        dr_alloc_scope(scope);
+    }
+    vp9_refresh_probs(R_State);
+    store64(t + VP9TL_STATE, s);
+    return err;
+}
+# One frame through the decoder: what is wrong with it. R_Out, R_Len: the frame again
+fn r_frame(buf, len): i64 {
+    var s = load64(R_Dec + VP9D_STATE);
+    dr_copy(load64(R_Whole + VP9F_OLD), s, VP9S_SIZE);
+    R_Block = load64(R_Whole + VP9F_LEVELS);
+    R_Next = R_Block;
+    R_Out = 0;
+    var e = vp9_dec_read(R_Dec, buf, len);
+    if ((e == DR_OK) && (R_Out == 0)) {   # (one that shows another again: as it was)
+        R_Out = buf;
+        R_Len = len;
+        R_Alike = R_Alike + 1;
+    }
+    return e;
+}
+# What they need, once; room: the bytes for a frame's levels. DR_OK, or DR_ERR_OOM
+fn r_begin(room): i64 {
+    R_Dec = vp9_decoder_new();
+    if ((R_Dec == 0) || (vp9_write_tables() != DR_OK)) { return DR_ERR_OOM; }
+    R_Whole = alloc(VP9F_SIZE);
+    dr_fill(R_Whole, 0, VP9F_SIZE);
+    store64(R_Whole + VP9F_OLD, alloc(VP9S_SIZE));
+    R_State = alloc(VP9S_SIZE);
+    store64(R_Whole + VP9F_STATE, vp9_state_init(R_State));
+    store64(R_Whole + VP9F_LEVELS, alloc(room));
+    R_Room = room;
+    return DR_OK;
+}
+# Another stream
+fn r_reset(): i64 {
+    vp9_state_init(R_State);
+    return vp9_decoder_reset(R_Dec);
+}

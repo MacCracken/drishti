@@ -2445,7 +2445,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (114 `[lib]` modules, in `[lib]` dependency order)
+## Source (115 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2563,8 +2563,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_recon.cyr` | `vp9_` | a block: an inter one predicted, then transform by transform an intra one predicted, the coefficients read, their residue added (6.4.21, 8.6.2; 0.11.2) |
 | `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2), four places of an edge at a time, and what it asks of a block, once for each (0.11.4) |
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
+| `src/vp9_write.cyr` | `vp9_` (`Vp9Put`, `Vp9Whole`) | what the decoder reads, written (0.11.6): both headers, tiles, partitions, blocks and tokens of a frame; the same walk weighs them and counts them as the decoder does |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 114 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 115 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2873,6 +2874,18 @@ quantizer. Nothing is half done. **The next release is 0.11.6: VP9 key frames th
 - The bar for decoding speed, at most 1.5 times libvpx's CPU time without its SIMD, is held by `make bench-vpx`. How good the encoders must
   be is set with the user at 0.11.8.
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
+
+**Bite 1 of 0.11.6 is done** (2026-12-31, branch `vpx-0.11.6`): `src/vp9_write.cyr` writes all that the decoder reads, inter frames too, 8 bits a
+sample. It is held by other people's streams: read to records and written again (`programs/vp9-rewrite.cyr`, `tests/vp9/again.cyr`), libvpx makes the same
+pictures of the 306 and of 643 drawn ones (the gate's `rewrite`). Next: the forward transforms and the quantizer; then key frames, with
+a search for partitions, transform sizes and modes. What an encoder needs to know that writes with it:
+- A frame's records are the decoder's (`Vp9Tile`'s grid, `Vp9Mi`); its levels stand one behind the other as they are coded, in the order of the scan.
+- `vp9_count_frame` counts as the decoder does and says what the tiles cost; then the probabilities are chosen, the frame written, and
+  `vp9_refresh_probs` called on the encoder's own state: whoever reads the stream has those contexts, and no others.
+- A header cannot say every change: one of vectors only to an odd number, those of chroma modes never, those of what the frame does not use neither
+  (`r_settle` in `tests/vp9/again.cyr`).
+- A block that is to be skipped has the transform size that is not said for it; else it has to say "no coefficients" for each transform
+  (`vp9_write_mode_info`). The mode of a small block's last part counts for the loop filter.
 
 **For VP9's encoder there are:** VP8's as the model, module for module, and what proved right in it:
 - **The writers first**, each the other half of a function of the decoder (`src/vp8_write.cyr`): one walk through the syntax that writes, weighs or counts,

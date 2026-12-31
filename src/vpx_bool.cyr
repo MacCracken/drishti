@@ -2,7 +2,8 @@
 # DECODER + ENCODER), the foundation every VP8/VP9 layer sits on.
 #
 # FLAT module (no includes) — wired in src/main.cyr (and cyrius.cyml
-# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) only — it does NOT
+# [lib]). Depends on src/drishti.cyr (DR_ERR_* codes) and src/rc.cyr
+# (dr_rc_log2, for what a bool costs) only — it does NOT
 # use the core DrBr/DrBw bit I/O: the bool coder is an arithmetic coder
 # with its own range/value state machine, not a plain bit packer.
 #
@@ -713,4 +714,32 @@ fn vbool_enc_flush(e): i64 {
         i = i + 1;
     }
     return load64(e + 16);
+}
+
+# ================================================================ what an encoder weighs by, and VP9's end (0.11.6)
+
+var VBOOL_COST = 0;    # what a bool of a probability of n / 256 costs, 1/256 of a bit, 16 bits each; n 0 to 256
+
+# The table, once. DR_OK, or DR_ERR_OOM and there is none
+fn vbool_cost_table(): i64 {
+    if (VBOOL_COST != 0) { return DR_OK; }
+    var t = dr_alloc_process(520);
+    if (t == 0) { return DR_ERR_OOM; }
+    store16(t, 2048);   # (a probability of 0 / 256 leaves the bool one part of the range all the same: about 1 / 256)
+    var n = 1;
+    while (n <= 256) {   # (seven times the logarithm: its last place would else decide one of them)
+        store16(t + (n * 2), ((56 << 16) - dr_rc_log2(n * n * n * n * n * n * n) + 896) / 1792);
+        n = n + 1;
+    }
+    VBOOL_COST = t;
+    return DR_OK;
+}
+# The end of VP9's bools (exit_bool( ), 9.2.3), instead of vbool_enc_flush: 32 bools of 0 at even odds, as libvpx has
+# it, behind which every bit that means something is out, and nothing but zeros is. How many bytes there are; 0 where
+# the encoder has faulted
+fn vbool_enc_stop(e): i64 {
+    var i = 0;
+    while (i < 32) { vbool_enc_bool(e, 128, 0); i = i + 1; }
+    if (vbool_enc_err(e) != DR_OK) { return 0; }
+    return vbool_enc_bytes(e);
 }

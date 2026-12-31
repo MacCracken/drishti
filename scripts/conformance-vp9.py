@@ -31,6 +31,10 @@ SECTIONS:
            format: one decoder goes through each file, every picture a player gets has the MD5 published for it, and every line is libvpx's.
   vpxenc   clips of ffmpeg's sources encoded here by libvpx's own encoder: each of its speeds, every profile, each of its tools. The lines are the port's
            and libvpx's, and a player's pictures ffmpeg's. A clip whose stream has not what it is there for is none.
+  rewrite  the 306 streams of the 314 that have 8 bits a sample, and what of 1,000 drawn ones has, read to what their frames say and written again by
+           drishti's writers (src/vp9_write.cyr): libvpx reads as many frames in what comes out, and makes the same picture of each, shown or not. A
+           value may be said another way than it was, and then the probabilities adapt another way (8.4): a count that is wrong in the writers would
+           leave the next frame unreadable. One case more: how many frames are the very bytes they were, no fewer than when the figure was written.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -40,7 +44,7 @@ a stream, no libvpx, no text of the standard). VP9_CONF_ALLOW_SKIP=1 accepts a p
 
 ENVIRONMENT:
   VP9_CONF_ONLY      a regex: run only the cases whose name matches
-  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged,large,invalid,joined,vpxenc (default all)
+  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged,large,invalid,joined,vpxenc,rewrite (default all)
   VP9_CONF_JOBS      parallel cases (default: the CPU count)
   VP9_CONF_KEEP=1    keep the work directories (build/vp9-conformance/)
 """
@@ -77,12 +81,16 @@ vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp9-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133}
+PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp9-rewrite')
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
 LONG = 200       # pictures: a stream of more is a long one
 JOINED = 20      # files of several streams
+REDRAWN = 20     # cases of random streams that are written again; those of 8 bits,
+EIGHT = 643      # and how many of them there are
+SAME = 907       # frames that come out of drishti's writers as the bytes they were: no fewer
 MOST = 1 << 20   # luma samples of an invalid stream's frames, for the port to read it
 THINGS = 2179    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
@@ -549,9 +557,73 @@ def vpxenc_case(v, wd):
     return True, '%d frames, %d pictures, %d bytes' % (len(mine), len(theirs), len(stream))
 
 
-RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case, 'vpxenc': vpxenc_case}
+def rewritten(wd, stream):
+    """the IVF file's bytes through the rewrite driver: (where the new one is, its frames, how many of them have the same bytes), or (None, what went wrong)"""
+    build = os.path.join(wd, 'build')
+    shutil.rmtree(build, ignore_errors=True)
+    os.makedirs(build)
+    with open(os.path.join(build, 'vp9-input.ivf'), 'wb') as f:
+        f.write(stream)
+    r = subprocess.run([PROG_AGAIN], cwd=wd, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    m = re.fullmatch(r'SUMMARY frames=(\d+) same=(\d+) alike=\d+ error=0', r.stdout.strip())
+    if r.returncode or not m:
+        return None, 'the rewrite driver ended with exit %d: %s' % (r.returncode, r.stdout.strip()[-200:])
+    return (os.path.join(build, 'vp9-again.ivf'), int(m[1]), int(m[2])), None
+
+
+def eight(stream):
+    """whether every frame of the IVF file's bytes has 8 bits a sample (profiles 0 and 1)"""
+    return all(f[0] >> 4 & 1 == 0 for chunk in ref.chunks(stream) for f in ref.superframe(chunk))   # (frame_marker, then the profile's low bit and its high one)
+
+
+def rewrite_case(v, wd):
+    """a stream of the manifest, or `v.seeds` drawn ones: what libvpx makes of it before and behind drishti's writers"""
+    if hasattr(v, 'seeds'):
+        tables, streams = ref.Tables(), []
+        for seed in v.seeds:
+            stream = ref.drawn(seed, tables, False)[0]
+            if eight(stream):
+                streams.append(('seed %d' % seed, stream))
+    else:
+        files, why = v.files()
+        if files is None:
+            return why
+        with open(files[0], 'rb') as f:
+            streams = [(v.name, ivf(list(ref.chunks(f.read()))))]
+    frames = same = 0
+    for name, stream in streams:
+        got, why = rewritten(wd, stream)
+        if got is None:
+            return '%s: %s' % (name, why)
+        before, behind = (traced(wd, x) for x in (os.path.join(wd, 'build', 'vp9-input.ivf'), got[0]))
+        if before[1] or not before[0]:
+            return '%s: libvpx does not decode it' % name
+        before, behind = ([x for x in lines if x[0] in 'FXp'] + ['exit %d' % code] for lines, code in (before, behind))
+        bad = gate8.first_difference(behind, before)
+        if bad:
+            return '%s: behind the writers and before them, %s' % (name, bad)
+        n = sum(x[0] in 'FX' for x in before)
+        if n != got[1]:
+            return '%s: %d frames written, libvpx has %d' % (name, got[1], n)
+        frames, same = frames + n, same + got[2]
+    return True, '%d frames of %d streams, %d of them the same bytes' % (frames, len(streams), same)
+
+
+def the_same(results):
+    """whether the frames that are the same bytes are as many as there were, and the drawn streams"""
+    got = [(r[1].startswith('drawn-'), re.fullmatch(r'\d+ frames of (\d+) streams, (\d+) of them the same bytes', r[3])) for r in results if r[0] == 'rewrite']
+    if not all(m for _, m in got):
+        return 'rewrite', 'rewrite-all', 'REGRESSED', 'not all of them were judged'
+    n, drawn = sum(int(m[2]) for d, m in got if not d), sum(int(m[1]) for d, m in got if d)
+    right = n >= SAME and drawn == EIGHT
+    return 'rewrite', 'rewrite-all', 'MATCHED' if right else 'REGRESSED', '%d frames of the 306 are the same bytes, %d drawn streams%s' % (
+        n, drawn, '' if right else ', not %d and %d' % (SAME, EIGHT))
+
+
+RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case, 'vpxenc': vpxenc_case,
+       'rewrite': rewrite_case}
 NEED = {'tables': ('text',), 'bools': ('libvpx',), 'random': ('libvpx', 'text'), 'damaged': ('libvpx', 'text'), 'large': ('libvpx', 'text'), 'invalid': ('libvpx', 'text'),
-        'joined': ('libvpx', 'text'), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'text')}
+        'joined': ('libvpx', 'text'), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'text'), 'rewrite': ('libvpx', 'text')}
 
 
 def case(v, sec):
@@ -578,7 +650,7 @@ def case(v, sec):
 def weight(v, sec):
     """how long a case takes, about, beside the others: a stream by its bytes, a case of the port's by what one of those is worth"""
     at = os.path.join(gate8.VDIR, v.name)
-    if sec == 'bools':
+    if sec in ('bools', 'rewrite') and hasattr(v, 'pictures'):
         return (os.path.getsize(at) if os.path.exists(at) else 0) + (v.pictures > LONG) * 10000000
     if sec == 'vpxenc':
         w, h = map(int, v.size.split('x'))
@@ -593,12 +665,13 @@ def main():
         print('vp9 conformance: no section %s (there are %s)' % (', '.join(unknown), ', '.join(CASES)))
         return 1
     only = os.environ.get('VP9_CONF_ONLY', '')
-    if os.path.exists(PROG):   # (a build that says it is done and writes nothing must not leave the last one's)
-        os.remove(PROG)
-    b = subprocess.run(['cyrius', 'build', '-D', 'VBOOL_TRACE', 'programs/vp9-conformance.cyr', PROG], cwd=ROOT, capture_output=True, text=True)
-    if b.returncode != 0 or not os.path.exists(PROG):
-        print('vp9 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
-        return 1
+    for prog, source, define in ((PROG, 'vp9-conformance', 'VBOOL_TRACE'), (PROG_AGAIN, 'vp9-rewrite', 'VP9_AGAIN')):
+        if os.path.exists(prog):   # (a build that says it is done and writes nothing must not leave the last one's)
+            os.remove(prog)
+        b = subprocess.run(['cyrius', 'build', '-D', define, 'programs/%s.cyr' % source, prog], cwd=ROOT, capture_output=True, text=True)
+        if b.returncode != 0 or not os.path.exists(prog):
+            print('vp9 conformance: driver build FAILED\n' + b.stdout[-2000:] + b.stderr[-2000:])
+            return 1
     if os.path.exists(os.path.join(vpx.TRACED, 'vpxdec')) and not vpx.current(vpx.TRACED):
         print('vp9 conformance: ref/libvpx-trace is not what scripts/refs/vpx_ref.py makes now: run `scripts/refs/vpx_ref.py build`')
         return 1
@@ -606,7 +679,8 @@ def main():
     of = {'tables': [gate8.Whole('spec')], 'bools': manifest(), 'random': draws,
           'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [gate8.Seeds('large', k, LARGE) for k in range(CASES['large'] - 1)],
-          'invalid': gate8.invalid('vp9'), 'joined': [gate8.Joined(k) for k in range(JOINED)], 'vpxenc': clips()}
+          'invalid': gate8.invalid('vp9'), 'joined': [gate8.Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
+          'rewrite': [v for v in manifest() if v.name.startswith(('vp90', 'vp91'))] + [gate8.Seeds('drawn', k, SEEDS) for k in range(REDRAWN)]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
     for v in draws + of['large']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
@@ -619,6 +693,9 @@ def main():
         if sec in sections and re.search(only, sec + '-all'):
             ran = [r for r in results if r[0] == sec]
             results.append((sec, sec + '-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else variety(of[sec]))
+    if 'rewrite' in sections and re.search(only, 'rewrite-all'):
+        ran = [r for r in results if r[0] == 'rewrite']
+        results.append(('rewrite', 'rewrite-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else the_same(ran))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP9_CONF_ONLY=' + only + (', ' + partial if partial else '')

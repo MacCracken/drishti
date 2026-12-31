@@ -1732,6 +1732,51 @@ def gate_vp8_command(at):
 
 
 @case
+def gate_vp9_rewrite(at):
+    """conformance-vp9.py's `rewrite`: a stream behind drishti's writers has every picture it had before them, by libvpx, and no fewer frames
+    with the very bytes than there were; and drawn streams of more than 8 bits are passed over"""
+    g = load('conformance-vp9.py')
+    g.WORK, g.PROG_AGAIN, g.vpx.TRACED, g.ref.SPEC = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'text')
+    os.makedirs(g.vpx.TRACED)
+    plain, deep = g.ivf([b'\x82one', b'\x86two']), g.ivf([b'\x82one', b'\x92two'])
+    for name, b in ((os.path.join(g.vpx.TRACED, 'vpxdec'), b''), (g.ref.SPEC, b''), (os.path.join(at, 'v'), plain)):
+        with open(name, 'wb') as f:
+            f.write(b)
+    expect(g.eight(plain) and not g.eight(deep), 'profile 2 has more than 8 bits')
+    good = ['F 0 1 1 0 3 1', 'b 0 9 9 0a', 'm 1 2', 'p 1 1 1', 'X 1 0', 'p 1 1 1']
+    v = types.SimpleNamespace(name='v', pictures=2, files=lambda: ((os.path.join(at, 'v'), []), None))
+    says = {'before': (good, 0), 'behind': (good, 0)}
+    g.traced = lambda wd, stream: says['behind' if stream.endswith('vp9-again.ivf') else 'before']
+
+    def told(summary='SUMMARY frames=2 same=1 alike=2 error=0', code=0, v=v, **lines):
+        says.update({'before': (good, 0), 'behind': (good, 0)}, **lines)
+        with open(g.PROG_AGAIN, 'w') as f:
+            f.write("#!/bin/sh\n[ -e build/vp9-input.ivf ] || exit 9\necho '%s'\nexit %d\n" % (summary, code))
+        os.chmod(g.PROG_AGAIN, 0o755)
+        return g.case(v, 'rewrite')
+    expect(told()[2:] == ('MATCHED', '2 frames of 1 streams, 1 of them the same bytes'), 'the sound one: %s' % (told(),))
+    expect(told(behind=(good[:1] + ['b 0 8 8 0b', 'm 1 3'] + good[3:], 0))[2] == 'MATCHED', 'other bools may say the same')
+    for what, k, why in (('another picture', dict(behind=(good[:3] + ['p 1 2 1'] + good[4:], 0)), 'line 2'), ('another hidden from who plays it', dict(behind=(['F 0 1 0 0 3 1'] + good[1:], 0)), 'line 1'),
+                         ('a frame less', dict(behind=(good[:4], 0)), 'behind the writers'), ('one that libvpx cannot read', dict(behind=(good, 1)), 'exit 1'),
+                         ('one that it never could', dict(before=(good, 1)), 'does not decode'), ('one of which it says nothing', dict(before=([], 0)), 'does not decode'),
+                         ('a driver that stops', dict(summary='SUMMARY frames=2 same=1 alike=2 error=1'), 'exit 0'), ('one that fails', dict(code=1), 'exit 1'),
+                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 alike=1 error=0'), '1 frames written')):
+        got = told(**k)
+        expect(got[2] == 'REGRESSED' and why in got[3], '%s: %s' % (what, got))
+    g.ref.Tables, g.ref.drawn = lambda: None, lambda seed, tables, large: (deep if seed == 4 else plain,)
+    drawn = g.gate8.Seeds('drawn', 1, 3)
+    expect(told(v=drawn)[1:] == ('drawn-1', 'MATCHED', '4 frames of 2 streams, 2 of them the same bytes'), 'two of three drawn ones: %s' % (told(v=drawn),))
+    g.SAME, g.EIGHT = 3, 5
+    whole = lambda *n: [('rewrite', 'v%d' % i, 'MATCHED', '9 frames of 1 streams, %d of them the same bytes' % x) for i, x in enumerate(n)] + [('rewrite', 'drawn-0', 'MATCHED', '9 frames of 5 streams, 9 of them the same bytes')]
+    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == 'REGRESSED', 'as many as there were')
+    g.EIGHT = 6
+    expect(g.the_same(whole(1, 2))[2] == 'REGRESSED', 'a drawn stream less')
+    expect(g.the_same(whole(5) + [('rewrite', 'v9', 'REGRESSED', 'line 3')])[2] == 'REGRESSED', 'one that was not judged')
+    os.remove(os.path.join(g.vpx.TRACED, 'vpxdec'))
+    expect(told()[2] == 'SKIPPED', 'without libvpx')
+
+
+@case
 def gate_vp9(at):
     """conformance-vp9.py: a stream matches when each of its lines is libvpx's and a player's pictures have the MD5s, in both kinds of memory; a
     drawn one when both have the port's; and of a damaged one no more and no less is refused than the port says, and libvpx says so too but where it is known not to"""
@@ -1921,7 +1966,7 @@ def gate_vp9_command(at):
             open(how[-1], 'w').close()
         return types.SimpleNamespace(returncode=built['code'], stdout='', stderr='')
     g.subprocess = types.SimpleNamespace(run=run, DEVNULL=0)
-    g.manifest = lambda: [types.SimpleNamespace(name='v%d' % n, pictures=n) for n in range(314)]
+    g.manifest = lambda: [types.SimpleNamespace(name='vp9%d-%d' % (2 * (n > 305), n), pictures=n) for n in range(314)]   # (8 of more than 8 bits)
     g.case = lambda v, sec: (sec, v.name, 'MATCHED', '')
     g.lib.run = lambda jobs, n: [f(*a) for f, a in jobs]
     had = []
@@ -1930,6 +1975,7 @@ def gate_vp9_command(at):
         had.append(len(cases))
         return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
+    g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}
@@ -1944,7 +1990,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety']:
+    for sec in list(g.CASES) + ['variety', 'the same']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
@@ -1955,7 +2001,7 @@ def gate_vp9_command(at):
         g.CASES[sec] = n
     expect(main(VP9_CONF_SECTIONS='bolls') == 1, 'a section that there is not')
     expect(main(VP9_CONF_ONLY='nothing-has-this-name') != 0, 'no case at all')
-    expect(main(VP9_CONF_ONLY='^v1$') == 0, 'one alone')
+    expect(main(VP9_CONF_ONLY='^vp90-1$') == 0, 'one alone')
     os.makedirs(g.vpx.TRACED)
     open(os.path.join(g.vpx.TRACED, 'vpxdec'), 'w').close()
     expect(main() == 1, 'a libvpx that nobody vouches for')
