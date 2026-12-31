@@ -479,6 +479,11 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **ffmpeg** is no judge of an intra-only frame whose `frame_context_idx` is not 0 and which does not begin all contexts
   anew: it gives other pictures than libvpx, where the standard (6.2 sets the index to 0), libvpx and drishti agree. With
   that index 0 its pictures were libvpx's for 632 of 632 drawn streams (0.11.1's review).
+- **VP9's encoder** (0.11.6). The standard has the decoder's half alone; what an encoder does is its own. The forward transforms are derived from the
+  inverse ones of 8.7 (`scripts/refs/vp9_fwd_ref.py --check`), the cost of a choice is squared error and bits, the weight between them measured
+  (`src/vp9_enc.cyr`). libvpx's encoder was run, to compare with, and not read. An encoder keeps clear of what decoders read in different
+  ways: every value inside a transform has the 16 bits it needs (8.6.2; `vp9_fits`), behind the bools of each part there are zeros alone
+  (9.2.3), and a last byte that would look like the end of a superframe's index has a zero behind it (Annex B).
 - **ffmpeg**, of VP9 so far: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the profile's
   bit split. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
   through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

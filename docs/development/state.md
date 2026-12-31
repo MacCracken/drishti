@@ -6,6 +6,28 @@
 
 ## Version
 
+**0.11.6** — cut 2026-12-31. **drishti emits VP9 key frames that others decode**, and what they make of them is the encoder's own
+reconstruction. Bites, each committed as it landed: the writers; the forward transforms and the quantizer; the encoder. **The outcome
+holds.** Key frames alone, profile 0, at a fixed quantizer: pictures predicted from others are 0.11.7's, rate control 0.11.8's.
+- **The writers** (`src/vp9_write.cyr`) are the decoder's parse the other way, inter frames too. libvpx's 306 streams of 8 bits and 643
+  drawn ones, read to records and written again, give libvpx the same pictures (the gate's `rewrite`). An encoder has to keep the chain
+  of saved contexts of who reads it, for counts decide them (8.4).
+- **The forward transforms** (`src/vp9_ftx.cyr`) are the port's inverse ones, recorded and run from the last step to the first, two
+  lines at a time in a word. **What no decoder checks**: every value inside an inverse transform has 16 bits (8.6.2), and where it
+  needs more libvpx's C, its SIMD and ffmpeg each show something else. No value within a line is more than the root of 2 times the
+  most that comes out of it, so looking at what the rows and the columns gave is enough (`vp9_fits`). Black and white noise by a
+  coarse step does need more; such a transform is not used.
+- **The encoder** (`src/vp9_enc.cyr`) decides over a decoder's records. Each square is tried whole, in four and in halves, each
+  block with the modes that seem best by transformed differences, from the largest transform down until one brings nothing better.
+  Levels stand in coded order on a stack, so a choice that wins is moved down and nothing is walked twice.
+- **How choices are held**: a second encoder in Python over the port of the standard (`scripts/refs/vp9_enc_ref.py`), which decides
+  the whole picture again; every block, coefficient, probability and filter level that the port reads has to be its own. The two
+  agreed at the first run.
+- **A first look at how good it is** (`build/vpx-tools/bd9.py`, luma, three pictures of each of five clips at four fixed quantizers):
+  2.0% fewer bits than `vpxenc --good --cpu-used=0` with every frame a key frame; on one of them (`mobile`, index 100) it took 2.3
+  times vpxenc's CPU time without SIMD. All modes and sizes weighed in full (`VP9ENC_DECIDE_FULL`) save 0.6% more and take twice the time. The third
+  probability of a token answers for all larger levels too, which is worth 0.3%. The comparison that counts, and the bar, are 0.11.8's.
+
 **0.11.5** — cut 2026-12-31. **drishti emits VP8 that others decode**, key frames and inter frames, and what they make of it is
 the encoder's own reconstruction. Bites, each committed as it landed: the writers with key frames; the pictures predicted from
 others; what planted faults and a fresh review found. **The outcome holds.** At a fixed quantizer so far: rate control, and the
@@ -2445,7 +2467,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (116 `[lib]` modules, in `[lib]` dependency order)
+## Source (117 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2455,7 +2477,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/trace.cyr` | core `dr_` (`dr_tr_*`) | the syntax trace (0.10.0, H.264's until then): every element a parser reads, as "position name value" lines, for the gates to hold to JM's and HM's |
 | `src/ivf.cyr` | core `dr_ivf_` | IVF read / write (AV01 / VP80 / VP90) |
 | `src/frame.cyr` | core `dr_frame_` | shared YUV planar frame (DrFrame): 1 or 3 planes of 16-bit samples, subsampling, border, `dr_clip1`, `dr_frame_block_inside`; the frame pool the decoder's memory bound draws on |
-| `src/metric.cyr` | `dr_` | how far two blocks of samples are apart (0.11.5; the first two were H.264's until then): the sum of absolute differences, of transformed ones, the squared error; for encoders of 8-bit video |
+| `src/metric.cyr` | `dr_` | how far two blocks of samples are apart, and a square root (0.11.5; the first two were H.264's until then): the sum of absolute differences, of transformed ones, the squared error; for encoders of 8-bit video |
 | `src/rc.cyr` | `dr_` (`dr_rc_*`) | the rate controller every encoder shares (0.9.7; AV1's own from 0.8.10): the reservoir plan over a family's fitted rate curves (ADR 0004), the trial, the follower, CBR's buffer, CQ's floor, a format's own limit on a picture's bits, the recode |
 | `src/av1_obu.cyr` | `av1_` | OBU header parse, iterator walk and header write (5.3.1–5.3.3); trailing-bits / byte-alignment checks (5.3.4 / 5.3.5); the `drop_obu` operating-point test |
 | `src/av1_seq.cyr` | `av1_` | `sequence_header_obu` (5.5.1–5.5.5) → Av1Seq, every field; `choose_operating_point` |
@@ -2565,8 +2587,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 | `src/vp9_write.cyr` | `vp9_` (`Vp9Put`, `Vp9Whole`) | what the decoder reads, written (0.11.6): both headers, tiles, partitions, blocks and tokens of a frame; the same walk weighs them and counts them as the decoder does |
 | `src/vp9_ftx.cyr` | `vp9_` (`Vp9Quant`) | the forward transforms, derived from the standard's inverse ones (`scripts/refs/vp9_fwd_ref.py`), the quantizer, and whether a decoder has room for what comes of it (`vp9_fits`; 0.11.6) |
+| `src/vp9_enc.cyr` | `vp9_` (`vp9_encoder_*`) | the encoder (0.11.6): a picture in, a key frame out; how a superblock is divided, transform sizes and modes, what tokens cost, the probabilities worth sending, the filter's level |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 116 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 117 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates

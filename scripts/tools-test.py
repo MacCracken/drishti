@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import random
 import re
@@ -1948,6 +1949,137 @@ def gate_vp9(at):
 
 
 @case
+def gate_vp9_enc(at):
+    """conformance-vp9.py's `enc`: drishti's stream matches when its own decoder, libvpx, ffmpeg and, of a small one, the judge of its choices all
+    hold with it; and what no clip had has not been judged"""
+    g = load('conformance-vp9.py')
+    g.WORK, g.PROG_ENC, g.vpx.TRACED, g.ref.SPEC = at, 'encoder', os.path.join(at, 'traced'), os.path.join(at, 'text')
+    os.makedirs(g.vpx.TRACED)
+    for name in (os.path.join(g.vpx.TRACED, 'vpxdec'), g.ref.SPEC):
+        open(name, 'w').close()
+    there = {'ffmpeg'}
+    g.shutil = types.SimpleNamespace(which=lambda tool: tool if tool in there else None, rmtree=shutil.rmtree)
+    g.ref.Tables = lambda: None
+    pics = [b'abcdefg', b'ABCDEFG']   # 3x1: a row of three, and two of one
+    sums = [hashlib.md5(x).hexdigest() for x in pics]
+    now = {}
+
+    def run(how, cwd=None, **k):
+        if how[0] == 'ffmpeg':
+            with open(how[-1], 'wb') as f:
+                f.write(b'.' * now['source'])
+            return types.SimpleNamespace(returncode=now['ffmpeg'], stdout='', stderr='')
+        with open(os.path.join(cwd, 'build', 'vp9-enc.cfg')) as f:
+            now['cfg'] = f.read()
+        for name, data in (('.ivf', b'stream'), ('-recon.yuv', now['recon'])):
+            with open(os.path.join(cwd, 'build', 'vp9-enc' + name), 'wb') as f:
+                f.write(data)
+        return types.SimpleNamespace(returncode=now['code'], stdout=now['says'], stderr='')
+    g.subprocess = types.SimpleNamespace(run=run, DEVNULL=0)
+    g.driven = lambda wd, stream: ((now['lines'], '', list(enumerate(now['decoded']))), None) if stream == b'stream' else (None, 'another stream')
+    g.traced = lambda wd, stream: (now['libvpx'], now['exit'])
+    g.by_ffmpeg = lambda stream: now['shown']
+
+    def judge(stream, yuv, sets, recon, tables):
+        now['asked'] = sets, recon
+        if now['choice']:
+            raise g.choices.Wrong(now['choice'])
+        return 40
+
+    def headers(stream, w, h, sets, tables):
+        now['held'] = stream, w, h, sets
+        if now['header']:
+            raise g.choices.Wrong(now['header'])
+        return now['frames']
+    g.choices.judge, g.choices.headers = judge, headers
+    v = g.gate8.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=25, tiles=2)] * 3)
+    says = 'SUMMARY frames=2 bytes=6 blocks=%s sse_y=1 sse_u=1 sse_v=1 largest=100 taken=%d\n'
+    most = 22 * 4096 + 1000 + (1 << 20)
+
+    def told(v=v, **k):
+        now.clear()
+        now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, lines=['F', 'p'], libvpx=['F', 'p'], exit=0, shown=sums, choice=None, asked=None, header=None, frames=2,
+                        says=says % (','.join(['40'] * 18), most)), **k)
+        return g.case(v, 'enc')[2:]
+    expect(told() == ('MATCHED', '3 clips, 120 blocks judged'), 'the sound one: %s' % (told(),))
+    expect(now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 tiles=2\n' and now['asked'] == (dict(q=7, decide=25, tiles=2), b''.join(pics)) and now['held'][1:3] == (3, 1), 'what is asked: %s' % now)
+    expect(g.everything([v])[2] == 'REGRESSED', 'fewer blocks judged than there are to be')
+    with open(os.path.join(at, 'had-own-0')) as f:
+        had = json.load(f)
+    expect(had == dict({str(k): 120 for k in range(18)}, judged=120), 'what it had: %s' % had)
+    for k in [None] + list(had):
+        with open(os.path.join(at, 'had-own-0'), 'w') as f:
+            json.dump(dict({x: 100 for x in had}, judged=2000) if k is None else dict({x: 100 for x in had}, judged=2000, **{k: 99}) if k != 'judged' else dict({x: 100 for x in had}, judged=1999), f)
+        expect(g.everything([v])[2] == ('MATCHED' if k is None else 'REGRESSED'), 'too few of %s: %s' % (k, g.everything([v])))
+    os.remove(os.path.join(at, 'had-own-0'))
+    expect(g.everything([v])[2] == 'REGRESSED', 'a case that was not judged')
+    for what, k in (('no clip', dict(ffmpeg=1)), ('a clip cut short', dict(source=13)), ('a driver that fails', dict(code=1)), ('another count of frames', dict(says=says.replace('frames=2', 'frames=1') % ('1', 1))),
+                    ('nothing said', dict(says='')), ('too much memory', dict(says=says % ('1', most + 1))), ('a picture that is another one', dict(decoded=[sums[0], sums[0]])),
+                    ('a picture less', dict(decoded=sums[:1])), ('a reconstruction less', dict(recon=pics[0], decoded=sums[:1], shown=sums[:1])), ('another line of libvpx', dict(libvpx=['F', 'q'])),
+                    ('a line less', dict(libvpx=['F'])), ('libvpx refusing it', dict(exit=1)), ('ffmpeg with another picture', dict(shown=[sums[1], sums[0]])), ('ffmpeg with one less', dict(shown=sums[:1])),
+                    ('a choice that is wrong', dict(choice='it chose badly')), ('a header that is wrong', dict(header='a setting is ignored')), ('frames that nobody asked for', dict(frames=3))):
+        expect(told(**k)[0] == 'REGRESSED', '%s: %s' % (what, told(**k)))
+    large = g.gate8.Owns('own-1', [g.Own('testsrc2=s=80x66', 80, 66, 1, q=7)])
+    now.clear()
+    expect(not large.clips[0].judged() and g.Own('x', 80, 65, 1).judged() and not g.Own('x', 80, 65, 1, decide=127).judged(), 'which are judged')
+    there.clear()
+    expect(told()[0] == 'SKIPPED', 'without ffmpeg')
+
+
+@case
+def gate_vp9_headers(at):
+    """vp9_enc_ref.py's `headers`: a stream whose every frame says what was asked for passes, and one with any field otherwise does not"""
+    g = load('refs/vp9_enc_ref.py')
+    said = []
+
+    class Stream:   # (what the frames say is `said`; the port reads them otherwise)
+        def __init__(self, tables):
+            pass
+
+        def uncompressed_header(self, bits):
+            vars(self).update(said[bits])
+    g.ref.Stream, g.ref.Bits, g.ref.Tables, g.frames = Stream, lambda data: data, lambda: None, lambda stream: stream
+    sets = dict(q=250, qstep=3, sharp=5, level=9, tiles=6, rows=1)
+    whole = dict(frame_type=0, show=1, profile=0, w=1000, h=17, render=[1000, 17], resilient=0, color_space=0, color_range=0, depth=8, ssx=1, ssy=1, refresh=255, refresh_context=1, parallel=0,
+                 context=0, sharp=5, delta=0, q_delta=[0] * 3, segments=0, tile_rows=1, tile_cols=2, cols=125)   # (16 superblocks: four tiles)
+
+    def right():
+        """three frames as the settings want them: the index goes on by three, and begins again behind 255; at 0 there is no filter"""
+        said[:] = [dict(whole, q=(250 + 3 * i) % 256, level=9 if i != 2 else 0 if (250 + 3 * i) % 256 == 0 else 9) for i in range(3)]
+        return range(3)
+
+    def told(**k):
+        try:
+            return g.headers(range(len(said)), 1000, 17, dict(sets, **k), 'tables')
+        except g.Wrong as x:
+            return str(x)
+    right()
+    expect(said[2]['q'] == 0 and said[2]['level'] == 0 and told() == 3, 'the sound one: %s' % told())
+    for i in range(3):
+        for x in ('frame_type', 'show', 'profile', 'w', 'h', 'render', 'resilient', 'color_space', 'color_range', 'depth', 'ssx', 'ssy', 'refresh', 'refresh_context', 'parallel', 'context', 'sharp', 'delta',
+                  'q', 'q_delta', 'segments', 'tile_rows', 'tile_cols', 'level'):
+            right()
+            was = said[i][x]
+            said[i][x] = [1] + was[1:] if isinstance(was, list) else was ^ 1
+            expect(str(told()).startswith('frame %d, its header: %s is ' % (i, x)), '%s of frame %d: %s' % (x, i, told()))
+    right()
+    for x, v in (('q', 249), ('qstep', 4), ('sharp', 0), ('level', 0), ('tiles', 1), ('rows', 2)):
+        expect('its header' in str(told(**{x: v})), 'another %s' % x)
+    expect(told(tiles=2) == 3 and told(tiles=3) == 3, 'as many tiles as there may be')
+    expect(told(level=-1) == 3, "a level that is the encoder's")
+    expect('level is 9 and not 46' in str(told(level=-1, decide=31)), 'and one that is three sixteenths of the index')
+    for cols, n in ((8, 0), (56, 0), (57, 1), (64, 1), (120, 1), (121, 2), (512, 4), (513, 4), (8192, 6)):   # (6.2.14: 256 samples wide at least, 4096 at most)
+        right()
+        for f in said:
+            f.update(cols=cols, tile_cols=n)
+        expect(told() == 3, '%d columns of 8x8 in 2^%d tiles: %s' % (cols, n, told()))
+    right()
+    for f in said:
+        f.update(cols=8192, tile_cols=4)
+    expect(told(tiles=0) == 3, 'no fewer than there have to be')
+
+
+@case
 def gate_vp9_command(at):
     """conformance-vp9.py from the command line: a driver that did not build, a libvpx of another script, a part that is not all of it"""
     t = Tree(at, 'scripts')
@@ -1976,6 +2108,7 @@ def gate_vp9_command(at):
         return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
+    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 48 else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}
@@ -1990,7 +2123,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

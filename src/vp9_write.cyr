@@ -28,7 +28,9 @@ enum Vp9Put {
     VP9W_ENC      = 0;    # the bool encoder, or 0
     VP9W_COST     = 8;    # without one: what the bools cost, 1/256 of a bit each
     VP9W_COUNTING = 16;   # 1 where values are counted
-    VP9W_SIZE     = 24;
+    VP9W_LARGE    = 24;   # and there where the bools behind a token of two and more are counted, too, or 0: by
+    # coef_probs' contexts and the eight probabilities of vp9_write_large [ 576 ][ 8 ][ 2 ], 32 bits each
+    VP9W_SIZE     = 32;
 }
 # A frame as it is written
 enum Vp9Whole {
@@ -753,6 +755,20 @@ fn vp9_write_large(w, p, a): i64 {
     if (a < 67) { return vp9_put_each(w, "\xB4\x9D\x8D\x86\x82", a - 35, 5); }
     return vp9_put_each(w, "\xFE\xFE\xFE\xFC\xF9\xF3\xE6\xC4\xB1\x99\x8C\x85\x82\x81", a - 67, 14);   # cat6_prob
 }
+# The same bools counted at c [ 8 ][ 2 ], 32 bits each
+fn vp9_count_large(c, a): i64 {
+    vp9_count(c, a > 4);
+    if (a < 5) {
+        vp9_count(c + 8, a > 2);
+        if (a > 2) { vp9_count(c + 16, a == 4); }
+        return 0;
+    }
+    vp9_count(c + 24, a > 10);
+    if (a < 11) { return vp9_count(c + 32, a > 6); }
+    vp9_count(c + 40, a > 34);
+    if (a < 35) { return vp9_count(c + 48, a > 18); }
+    return vp9_count(c + 56, a > 66);
+}
 # tokens( ), 6.4.24: the levels at lev, `eob` of them in the order of the scan; scan, last, at and ctx as
 # vp9_read_tokens has them
 fn vp9_write_tokens(w, t, scan, last, at, ctx, lev, eob): i64 {
@@ -783,7 +799,10 @@ fn vp9_write_tokens(w, t, scan, last, at, ctx, lev, eob): i64 {
         vp9_put(w, p + 1, a > 0);
         if (a > 0) {
             vp9_put(w, p + 2, a > 1);
-            if (a > 1) { vp9_write_large(w, VP9_T + VP9T_PARETO + (load8(p + 2) * 8), a); }
+            if (a > 1) {
+                vp9_write_large(w, VP9_T + VP9T_PARETO + (load8(p + 2) * 8), a);
+                if (load64(w + VP9W_LARGE) != 0) { vp9_count_large(load64(w + VP9W_LARGE) + ((p - s - VP9S_PROBS) * 16), a); }
+            }
             vp9_put_bit(w, v < 0);
         }
         store8(cache + (place & 65535), (a > 0) + (a > 1) + (a > 2) + (a > 4) + (a > 10));
@@ -939,13 +958,15 @@ fn vp9_write_begin(f): i64 {
     return dr_fill(load64(load64(f + VP9F_TILE) + VP9TL_ABOVE_NZ), 0, ((load64(s + VP9S_COLS) + 7) & (0 - 8)) * 8);
 }
 # How often each value of the frame f is read, into VP9S_COUNTS, for 8.4 and for the choice of the probabilities. What
-# all its tiles cost by those there are, 1/256 of a bit
-fn vp9_count_frame(f): i64 {
+# all its tiles cost by those there are, 1/256 of a bit. large: VP9W_LARGE's 36,864 bytes, or 0
+fn vp9_count_frame(f, large): i64 {
     var s = load64(f + VP9F_STATE);
-    var w[24];   # bytes: VP9W_SIZE
+    var w[32];   # bytes: VP9W_SIZE
     store64(&w + VP9W_ENC, 0);
     store64(&w + VP9W_COST, 0);
     store64(&w + VP9W_COUNTING, 1);
+    store64(&w + VP9W_LARGE, large);
+    if (large != 0) { dr_fill(large, 0, 36864); }
     dr_fill(s + VP9S_COUNTS, 0, VP9C_SIZE);
     vp9_write_begin(f);
     var log = load64(s + VP9S_TILE_COLS);
@@ -959,6 +980,7 @@ fn vp9_count_frame(f): i64 {
 # A bool encoder whose marker (9.2.1) is out, into w. DR_OK, DR_ERR_OOM
 fn vp9_write_start(w): i64 {
     store64(w + VP9W_COUNTING, 0);
+    store64(w + VP9W_LARGE, 0);
     store64(w + VP9W_ENC, vbool_enc_init(1024));
     if (load64(w + VP9W_ENC) == 0) { return DR_ERR_OOM; }
     return vbool_enc_bool(load64(w + VP9W_ENC), 128, 0);
@@ -977,7 +999,7 @@ fn vp9_write_frame(f, out_len, out_err): i64 {
     var s = load64(f + VP9F_STATE);
     var log = load64(s + VP9S_TILE_COLS);
     var n = 1 << (log + load64(s + VP9S_TILE_ROWS));
-    var w[24];   # bytes: VP9W_SIZE
+    var w[32];   # bytes: VP9W_SIZE
     store64(out_len, 0);
     store64(out_err, DR_ERR_OOM);
     var tiles = dr_alloc(n * 8);

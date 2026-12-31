@@ -11,9 +11,9 @@ repo, codec families as flat modules behind a single distlib bundle.
 | **AV1** | decode + encode | dav1d + rav1e | 44 × `src/av1_*.cyr` — **closed at 0.8.11, audited and optimized at 0.8.12.** **`make conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped** over both lanes. Decode: every gated frame bit-exact against libaom's `aomdec` (its lightfield decoder for tile lists), with dav1d as a tie-break. Encode: every picture and clip drishti codes decodes in `aomdec` and dav1d to exactly drishti's reconstruction |
 | **H.264/AVC** | decode + encode | openh264 | 18 × `src/h264_*.cyr` — **Closed at 0.9.7, audited and optimized at 0.9.8. Decode: Constrained Baseline, Main and High bit-exact to JM. Encode: Constrained Baseline key frames and P pictures, 21.8% fewer bits than openh264's, to a target bitrate within the level's limits.** **`make conformance-h264` 1263 matched / 0 regressed / 0 skipped**: every JVT conformance vector's headers held to its own trace and to ffmpeg's; the CAVLC and CABAC slices (I, P and B) symbol by symbol to JM's decoder traces; every progressive vector's reference marking and both lists to a spec-literal port and to ffmpeg; all 102 in-scope streams bit-exact to JM's output, every other vector refused with its reason; 59 x264 / openh264 encodes where two decoders agree; 600 invalid streams held to ffmpeg; every header and CAVLC I and P slice of the corpus written back bit for bit; 205 streams of drishti's encoder, 96 geometries and 49 with a target among them, decoded to its reconstruction by ffmpeg, openh264 and drishti; its compression measured against openh264's |
 | **H.265/HEVC** | decode only | libde265 | 17 × `src/h265_*.cyr` — **Closed and audited at 0.10.7. Main and Main 10 decode**: all 147 conformance streams of version 1 come out to their published MD5, and the reference decoder reads every bin and vector of their 51,189 slice segments and makes every picture, as constructed, deblocked and offset, the same (`make conformance-h265`). Hardened, and as fast as libde265 is without SIMD |
-| **VP8/VP9** | decode + encode | libvpx | 13 × `src/vp8*.cyr`, `src/vpx_bool.cyr`, 13 × `src/vp9*.cyr` — **VP8 decodes since 0.11.0**: all of RFC 6386, each of the 62 streams libvpx is tested with to the MD5 published for every picture, and every bool the one libvpx reads (`make conformance-vp8`). **VP9 decodes since 0.11.3**, all four profiles, each of its 314 streams to the published MD5s and bool by bool as libvpx reads it (`make conformance-vp9`). **VP8 encodes since 0.11.5**; VP9's encoder is to come in 0.11.x |
+| **VP8/VP9** | decode + encode | libvpx | 13 × `src/vp8*.cyr`, `src/vpx_bool.cyr`, 16 × `src/vp9*.cyr` — **VP8 decodes since 0.11.0**: all of RFC 6386, each of the 62 streams libvpx is tested with to the MD5 published for every picture, and every bool the one libvpx reads (`make conformance-vp8`). **VP9 decodes since 0.11.3**, all four profiles, each of its 314 streams to the published MD5s and bool by bool as libvpx reads it (`make conformance-vp9`). **VP8 encodes since 0.11.5, VP9 key frames since 0.11.6**; VP9's pictures predicted from others come with 0.11.7 |
 
-The API a consumer calls, AV1, H.264 and VP8, decode and encode, and the decoders of H.265 and VP9: [`docs/api.md`](docs/api.md). How fast it is:
+The API a consumer calls, AV1, H.264, VP8 and VP9, decode and encode, and H.265's decoder: [`docs/api.md`](docs/api.md). How fast it is:
 [`docs/benchmarks.md`](docs/benchmarks.md). Per-module surface:
 [`docs/development/state.md`](docs/development/state.md).
 
@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' distances and rate controller.
 
-## Status — 0.11.5: AV1, H.264 and H.265 closed and audited, VP8 and VP9 decode, VP8 encodes
+## Status — 0.11.6: AV1, H.264 and H.265 closed and audited, VP8 and VP9 decode, VP8 encodes, VP9 encodes key frames
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -114,19 +114,23 @@ coded data, which others do not ask for: of the bits of small streams 90 in 100 
 would be. Its memory has a bound with a proof (0.11.4, [ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)), and 133 clips
 of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 
+**VP9, encode.** Since 0.11.6, key frames in profile 0 at a fixed quantizer, 0 losing nothing: superblocks divided from 64x64 down to 4x4, transforms
+of every size, every intra mode, tiles, each choice by rate and distortion (`vp9_encoder_*`). libvpx, ffmpeg and drishti decode what it writes to its own
+reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves.
+
 **Gates at 0.11.5:** `make test` 108 suites, 138,531 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 420 matched / 0 regressed / 0
 skipped; `make conformance-vp9` 563 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.41 times libvpx's CPU time without SIMD for VP8
 and 1.19 for VP9, of the 1.5 there may be.
 
-What is not done of the last family: VP9's encoder, and rate control for both.
+What is not done of the last family: VP9's pictures predicted from others when it encodes, and rate control for both.
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes), a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes; 0.11.6: VP9 encodes key frames), a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 

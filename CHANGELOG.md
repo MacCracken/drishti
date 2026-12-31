@@ -2,6 +2,26 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.6] - 2026-12-31
+
+**drishti encodes VP9's key frames.** Profile 0, each picture by itself, at a fixed quantizer: libvpx, ffmpeg and drishti's own decoder make of every
+stream exactly the pictures that the encoder says they will. Pictures predicted from others come with 0.11.7.
+
+### Added
+
+- **`vp9_encoder_*`**, VP9's encoder: a picture in, a frame out, and the picture that decoders make of it. By rate and distortion it decides how each
+  superblock is divided, from 64x64 down to 4x4, the size of every block's transforms, the modes of luma and chroma, which probabilities
+  to send and the loop filter's level. Quantizer index 0 loses nothing. Tiles across and down, 1 to 65,536 samples a side.
+  [`docs/api.md`](docs/api.md#encoding-vp9-srcvp9_enccyr) has it, with a loop that is tested. A target bitrate comes with 0.11.8.
+- Under it: the writers (`src/vp9_write.cyr`: everything the decoder reads, inter frames too), the forward transforms and the quantizer
+  (`src/vp9_ftx.cyr`). The standard gives every value inside a transform 16 bits and leaves it to the encoder that they are enough: `vp9_fits` says so, and
+  a transform that would need more is not used.
+- `make conformance-vp9` has two sections more. `rewrite`: libvpx's 306 streams of 8 bits and 643 drawn ones, read to what their frames say and written
+  again, give libvpx the same pictures. `enc`: 488 clips of every size and setting through drishti's encoder, judged by libvpx, by ffmpeg and by drishti's
+  decoder, and the small ones choice by choice by a second encoder in Python over the port of the standard (`scripts/refs/vp9_enc_ref.py`). Every
+  frame's header is held to the settings that were asked for.
+- `dr_root` in `src/metric.cyr`, which was VP8's encoder's. VP8's streams are what they were.
+
 ## [0.11.5] - 2026-12-31
 
 **drishti encodes VP8.** Key frames and inter frames, at a fixed quantizer: libvpx, ffmpeg and drishti's own decoder make of every stream exactly the
