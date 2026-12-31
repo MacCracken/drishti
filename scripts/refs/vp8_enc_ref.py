@@ -186,6 +186,7 @@ class Judge(pic.Pictures):
         super().__init__(tables)
         self.decide, self.many, self.weighed, self.level_from = decide, refs, 0, None
         self.said, self.hints, self.filtered_once, self.kinds, self.clamped, self.taken = (128, 32, 224, 128), {}, {}, [0] * 7, 0, 0
+        self.sent = self.both = self.bare_subs = 0   # whether new probabilities of luma's modes (1) and chroma's (2) were sent; frames with golden and altref; B_PRED without tokens
 
     # ---- what a block costs
 
@@ -542,6 +543,7 @@ class Judge(pic.Pictures):
         for k, one in enumerate((not m.ref and m.y != ref.B_PRED, m.y == ref.B_PRED, m.skip, m.ref and m.y != ref.SPLIT, m.y == ref.SPLIT, m.ref == 2, m.ref == 3)):
             self.kinds[k] += bool(one)
         self.whom[m.ref] += 1
+        self.bare_subs += bool(not self.key and m.y == ref.B_PRED and m.skip)
         self.mvs_now[x, y] = m.mv
         if not self.key:
             self.modes(m, x, y, best)
@@ -627,9 +629,11 @@ class Judge(pic.Pictures):
             if (s.p_intra, s.p_last, s.p_gf) != want:
                 raise Wrong('the probabilities of who a macroblock is from are %s, not %s' % ((s.p_intra, s.p_last, s.p_gf), want))
             self.said = (s.p_skip,) + want
+            self.both += bool(n[2] and n[3])
             for name, old, new, counts in (('luma modes', self.yp, s.ymode, self.mode_counts[0]), ('chroma modes', self.uvp, s.uvmode, self.mode_counts[1])):
                 best = [self.odds(*c) if sum(c) else o for c, o in zip(counts, old)]
                 less = sum(n0 * (COST[o] - COST[x]) + n1 * (COST[256 - o] - COST[256 - x]) - 2048 for (n0, n1), o, x in zip(counts, old, best))
+                self.sent |= (new != old) << (name == 'chroma modes')
                 if new != (best if less > 0 else old):
                     raise Wrong('the probabilities of %s are %s and were %s: %s' % (name, new, old, best))
             for i, ((n0, n1), old, new, flag) in enumerate(zip(self.mode_counts[2], self.mvp, s.mvp, s.t.mv_update)):
@@ -714,7 +718,7 @@ def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3, to
     if recon is not None and len(recon) != n * size:
         raise Wrong('%d frames, and %d bytes of pictures' % (n, len(recon)))
     if told is not None:
-        told += g.kinds + [g.clamped, g.taken]
+        told += g.kinds + [g.clamped, g.taken, g.sent, g.both, g.bare_subs]
     return g.weighed
 
 
@@ -742,6 +746,9 @@ def sample(seed, p, kind, k, x, y, w):
         return mix(x, y, s + 7 * k) if mix(y, x, s) & 3 == 0 else 0
     if kind == 7:     # two pictures that come and go: what golden and altref are for
         return min(mix(x >> 1, y >> 1, s + 50 * (k in (10, 11, 14, 15, 16, 17))) + (mix(x, y, s + 7 * k) & 1), 255)
+    if kind == 10:    # ...and the right half of them another one than the left at the end: golden is for this half, altref for that
+        scene = (k in (10, 11, 14, 15, 16, 17)) if 2 * x < (w + 1 >> (p > 0)) else {16: 1, 17: 2, 18: 1}.get(k, 0)
+        return min(mix(x >> 1, y >> 1, s + 50 * scene) + (mix(x, y, s + 7 * k) & 1), 255)
     # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples; 5: every other piece of 8 samples a side (4 of
     # chroma) the other way, with a little noise; 6: by whole samples, many of them
     dx, dy = seed % 23 - 11, seed % 17 - 8
@@ -827,6 +834,9 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 
     (41, 64, 80, 8, 5, 30, 0, 31, -1, 0, 1, 0, 0, 0, 1), (43, 64, 64, 8, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 1),
     # two rows, or two columns: a neighbour's vector that leads further out than this macroblock's may, and is clamped (16.3); and chosen (9)
     (44, 64, 32, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (45, 32, 64, 8, 6, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (47, 80, 32, 8, 6, 60, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    # modes that pay for their probabilities, B_PRED without a token, no filter, one reference where golden would be new, golden beside altref
+    (53, 96, 80, 9, 4, 70, 0, 21, -1, 0, 1, 0, 0, 0, 1), (54, 64, 64, 9, 5, 90, 0, 22, -1, 0, 1, 0, 0, 0, 1), (55, 48, 48, 4, 3, 80, 0, 63, 0, 0, 1, 0, 0, 0, 1),
+    (56, 32, 32, 4, 10, 60, 0, 63, -1, 0, 1, 0, 0, 0, 1), (57, 32, 32, 10, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3),
     (51, 80, 48, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1), (52, 48, 80, 9, 8, 50, 0, 31, -1, 0, 1, 0, 0, 0, 1),
 ]
 
@@ -887,6 +897,8 @@ def pinned(c):
         judge(stream, yuv, c[7], c[8], recon, refs=c[14], told=told)
         if c[0] in (44, 45, 47) and not told[7]:
             return None, '%s: no vector was clamped in it' % (c,)
+        if c[0] == 53 and told[9] != 3 or c[0] == 57 and not told[10] or c[0] == 54 and not told[11]:
+            return None, '%s: it has not what it is there for: %s' % (c, told)
         if c[0] in (51, 52) and not told[8]:
             return None, '%s: no clamped vector was chosen in it' % (c,)
     except Wrong as x:
