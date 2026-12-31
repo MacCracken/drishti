@@ -612,7 +612,7 @@ def chosen(t, before, tx_mode, count, large):
     return p
 
 
-def filtered(e, s, level, planes=(0,)):
+def filtered(e, s, level, planes):
     """the decided picture through the port's loop filter at a level: those planes"""
     f, had = pic.Picture(s), s.level
     f.planes = [[list(r) for r in p] if k in planes else p for k, p in enumerate(e.rec)]
@@ -629,12 +629,12 @@ def filtered(e, s, level, planes=(0,)):
 
 
 def search(e, s):
-    """the level of the loop filter that the encoder finds"""
+    """the level of the loop filter that the encoder finds: by the error of all three planes"""
     def behind(at):
         if not 0 <= at <= 63:
             return MOST
-        rows = filtered(e, s, at)[0]
-        return sse([r[:e.cols * 8] for r in rows[:e.rows * 8]], [r[:e.cols * 8] for r in e.src[0][:e.rows * 8]])
+        planes = filtered(e, s, at, (0, 1, 2))
+        return sum(sse([r[:e.cols * n] for r in p[:e.rows * n]], [r[:e.cols * n] for r in o[:e.rows * n]]) for p, o, n in zip(planes, e.src, (8, 4, 4)))
     level = e.q * 3 >> 4
     best = behind(level)
     for step in (16, 8, 4, 2, 1):
@@ -804,6 +804,9 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES
     # where a small mistake shows: in what dividing a square costs, in what lies beside it, and over the frame's edges
     (105, 69, 26, 0, 2, 120, 0, 63, -1, 0, 0, 0, -1), (131, 104, 72, 2, 2, 60, 0, 63, -1, 0, 0, 0, -1), (158, 104, 56, 0, 2, 240, 0, 63, -1, 0, 0, 0, -1), (161, 40, 72, 4, 1, 120, 0, 63, -1, 0, 0, 0, -1),
     (184, 112, 56, 6, 1, 120, 0, 63, -1, 0, 0, 0, -1), (196, 88, 56, 6, 1, 210, 0, 63, -1, 0, 0, 0, -1), (391, 72, 56, 0, 2, 180, 0, 63, -1, 0, 0, 0, -1),
+    # squares that are divided because the frame ends, down to small blocks; all sizes and modes weighed; chroma that a decoder may have no room for
+    (116, 72, 72, 5, 2, 90, 0, 62, -1, 0, 0, 0, -1), (123, 24, 64, 0, 1, 60, 0, 127, -1, 0, 0, 0, -1), (302, 128, 64, 5, 1, 255, 0, 4, -1, 0, 0, 0, -1),
+    (215, 88, 40, 4, 1, 150, 0, 1, -1, 0, 0, 0, -1),   # (its last byte would look like the end of a superframe's index)
     # tiles beside one another, as many as there may be, and rows of them, some with nothing in them
     (44, 456, 8, 4, 1, 100, 0, 63, -1, 0, 6, 0, -1), (45, 520, 16, 0, 1, 130, 0, 1, -1, 0, 1, 1, -1), (46, 24, 24, 0, 1, 90, 0, 63, -1, 0, 3, 2, -1),
     (53, 448, 8, 0, 1, 140, 0, 1, -1, 0, 6, 0, -1),   # (one superblock less than two tiles want)

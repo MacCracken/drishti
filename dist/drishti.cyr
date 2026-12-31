@@ -85422,7 +85422,8 @@ fn vp9_fits(got, log, type, w): i64 {
 # A SQUARE of 64, 32, 16 or 8 samples (vp9_enc_square) is tried whole, in four, as two halves one above the other and
 # as two beside one another, each from the same neighbours; the best one's samples, records and contexts are kept, its
 # levels too, which stand in coded order on a stack (VP9E_NEXT): what is tried stands behind what is best so far. What
-# is tried stops where it costs more than that already, which changes nothing.
+# is tried stops as soon as it costs as much as that. Now and then this gives up a block that would have come out
+# without a coefficient, and cheaper than it seemed; to go on instead takes 7% more time and saves less than 0.1%.
 #
 # A TRANSFORM whose numbers have no room in a decoder (vp9_fits), or whose levels cost more than they mend, has none.
 #
@@ -86505,18 +86506,30 @@ fn vp9_enc_filter(e, f, level): i64 {
     while (i < n) { vp9_loop_says(t, load64(load64(t + VP9TL_GRID) + (i * 8))); i = i + 1; }
     return vp9_loop_picture(s, f, load64(t + VP9TL_GRID));
 }
-# The squared error of luma behind the loop filter at the level `at`, tried on a copy; none for a level there is not
+# The squared error behind the loop filter at the level `at`, tried on a copy; none for a level there is not
 fn vp9_enc_behind(e, at): i64 {
     if ((at < 0) || (at > 63)) { return VP9ENC_MOST; }
     var s = load64(e + VP9E_STATE);
     var src = load64(e + VP9E_SRC);
     var try = load64(e + VP9E_TRY);
     var f = load64(load64(e + VP9E_DEC) + VP9D_FRAME);
-    dr_copy(dr_frame_plane_ptr(try, 0), dr_frame_plane_ptr(f, 0),
-      dr_frame_plane_stride(f, 0) * dr_frame_plane_alloc_h(f, 0) * 2);
+    var c = 0;
+    while (c < 3) {
+        dr_copy(dr_frame_plane_ptr(try, c), dr_frame_plane_ptr(f, c),
+          dr_frame_plane_stride(f, c) * dr_frame_plane_alloc_h(f, c) * 2);
+        c = c + 1;
+    }
     vp9_enc_filter(e, try, at);
-    return dr_sse(dr_frame_plane_ptr(try, 0), dr_frame_plane_stride(try, 0) * 2, dr_frame_plane_ptr(src, 0),
-      dr_frame_plane_stride(src, 0) * 2, load64(s + VP9S_COLS) * 8, load64(s + VP9S_ROWS) * 8);
+    var sum = 0;
+    var n = 8;
+    c = 0;
+    while (c < 3) {
+        sum = sum + dr_sse(dr_frame_plane_ptr(try, c), dr_frame_plane_stride(try, c) * 2, dr_frame_plane_ptr(src, c),
+          dr_frame_plane_stride(src, c) * 2, load64(s + VP9S_COLS) * n, load64(s + VP9S_ROWS) * n);
+        n = 4;
+        c = c + 1;
+    }
+    return sum;
 }
 # The level of the loop filter, looked for by that error from three sixteenths of the quantizer index on: sixteen up and
 # down, then eight, four, two and one around the best so far (which is as good as trying them all)
@@ -86688,8 +86701,9 @@ fn vp9_encoder_set_q(e, q): i64 {
     return DR_OK;
 }
 # How many tiles a frame has (6.2.14), as powers of two: 2^cols across, 0 to 6, of which there are as many as the
-# picture's width has room for, each 256 samples wide at least, and needs, 4096 at most; and 2^rows down, 0 to 2. A
-# decoder may read those that are beside one another at the same time
+# picture's width has room for, four superblocks each at least, the last of which the picture's edge may cut, and needs,
+# 4096 samples each at most; and 2^rows down, 0 to 2. A decoder may read those that are beside one another at the same
+# time
 fn vp9_encoder_set_tiles(e, cols, rows): i64 {
     if ((e == 0) || (cols < 0) || (cols > 6) || (rows < 0) || (rows > 2)) { return DR_ERR_BOUNDS; }
     store64(e + VP9E_COLS, cols);

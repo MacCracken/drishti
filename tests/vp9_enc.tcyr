@@ -517,11 +517,14 @@ fn defaults() {
     var same = 0;
     var len = 0;
     var k = 0;
+    var a = 0;
+    var b = 0;
+    var n = 0;
     while (k < 3) {
         picture(src, 36, 4, k);
-        var a = vp9_encoder_encode(one, src, &len, 0, &err);
-        var n = len;
-        var b = vp9_encoder_encode(two, src, &len, 0, &err);
+        a = vp9_encoder_encode(one, src, &len, 0, &err);
+        n = len;
+        b = vp9_encoder_encode(two, src, &len, 0, &err);
         if (n == len) { same = same + memeq(a, b, n); }
         k = k + 1;
     }
@@ -533,6 +536,39 @@ fn defaults() {
     vp9_encoder_encode(one, src, &len, 0, &err);
     var got = (load64(s + VP9S_TILE_ROWS) == 2) + (load64(s + VP9S_LEVEL) == 21) + (load64(s + VP9S_SHARP) == 5);
     assert_eq(got + (load64(s + VP9S_Q) == 177) + (load64(s + VP9S_TILE_COLS) == 0), 5, "as asked for, and may be");
+    # ...and back: the level is the encoder's choice again, and there are fewer tiles again
+    vp9_encoder_set_tiles(one, 0, 0);
+    vp9_encoder_set_loop_filter(one, 0 - 1, 0);
+    vp9_encoder_set_q(one, 80);
+    a = vp9_encoder_encode(one, src, &len, 0, &err);
+    n = len;
+    b = vp9_encoder_encode(two, src, &len, 0, &err);
+    assert_eq(n, len, "as if nothing had been asked for");
+    assert_eq(memeq(a, b, n), 1, "...to the byte");
+    var wide = dr_frame_new(1024, 8, 3, 1, 1, 8, 0, &err);
+    dr_frame_fill(wide, 0, 90);
+    var three = vp9_encoder_new(80, 0, &err);
+    got = 0;
+    k = 0;
+    while (k < 5) {
+        vp9_encoder_set_tiles(three, load8("\x02\x00\x01\x06\x00" + k), 0);
+        vp9_encoder_encode(three, wide, &len, 0, &err);
+        got = (got * 10) + load64(load64(three + VP9E_STATE) + VP9S_TILE_COLS);
+        k = k + 1;
+    }
+    assert_eq(got, 20120, "tiles more and fewer, picture by picture");
+    # a picture that is refused leaves no trace
+    assert_eq(vp9_encoder_encode(three, src, &len, 0, &err) + len, 0, "one of another size");
+    dr_frame_set(wide, 0, 3, 3, 300);
+    assert_eq(vp9_encoder_encode(three, wide, &len, 0, &err) + len, 0, "and one with a sample past 255");
+    dr_frame_set(wide, 0, 3, 3, 90);
+    a = vp9_encoder_encode(three, wide, &len, 0, &err);
+    assert_neq(a, 0, "the next is coded");
+    n = len;
+    var fresh = vp9_encoder_new(80, 0, &err);
+    b = vp9_encoder_encode(fresh, wide, &len, 0, &err);
+    assert_eq((n == len) && memeq(a, b, n), 1, "as by an encoder that has seen nothing");
+    assert_eq(vp9_encoder_count(three), 6, "and the refused are not counted");
     # every bit that is not asked for leaves its choice alone
     var e = vp9_encoder_new(80, 0, &err);
     vp9_encoder_encode(e, src, &len, 0, &err);
@@ -588,13 +624,28 @@ fn outside() {
 fn beyond() {
     test_group("the filter's levels");
     var err = 0;
-    var src = dr_frame_new(32, 32, 3, 1, 1, 8, 0, &err);
+    var src = dr_frame_new(40, 40, 3, 1, 1, 8, 0, &err);
     picture(src, 5, 4, 0);
     var e = vp9_encoder_new(120, VP9ENC_DECIDE_ALL, &err);
     var len = 0;
-    vp9_encoder_encode(e, src, &len, 0, &err);
-    assert_gt(VP9ENC_MOST, vp9_enc_behind(e, 0), "0 leaves an error");
-    assert_gt(VP9ENC_MOST, vp9_enc_behind(e, 63), "63 does");
+    var rec = 0;
+    vp9_encoder_encode(e, src, &len, &rec, &err);
+    # what the levels are tried on is a frame's reconstruction: at level 0 it stays as it is
+    var sum = 0;
+    var c = 0;
+    while (c < 3) {
+        var w = dr_frame_plane_width(src, c);
+        var i = 0;
+        while (i < (w * w)) {
+            var d = dr_frame_get(src, c, i % w, i / w) - dr_frame_get(rec, c, i % w, i / w);
+            sum = sum + (d * d);
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    assert_gt(sum, 0, "a picture is not without loss,");
+    assert_eq(vp9_enc_behind(e, 0), sum, "...and 0 leaves the error of its three planes");
+    assert_gt(VP9ENC_MOST, vp9_enc_behind(e, 63), "63 leaves one");
     assert_eq(vp9_enc_behind(e, 0 - 1), VP9ENC_MOST, "-1 does not");
     assert_eq(vp9_enc_behind(e, 64), VP9ENC_MOST, "nor 64");
     return 0;
@@ -631,6 +682,10 @@ fn memory() {
     var frame = vp9_encoder_encode(e, loud, &len, &rec, &err);
     vp9_decoder_reset(Dec);
     assert_eq(seen(7, vp9_decoder_decode(Dec, frame, len, &err)), seen(7, rec), "64 superblocks of noise");
+    # the tables are the process's: another encoder has the same
+    var tables = VP9_LEVEL;
+    vp9_encoder_new(1, 0, &err);
+    assert_eq(VP9_LEVEL, tables, "tables are made once");
     var al = arena_allocator(1 << 23);
     alloc_push(al);
     dr_fill(alloc(1 << 22), 0xA5, 1 << 22);
@@ -706,7 +761,12 @@ fn main() {
     assert_eq(vp9_enc_tables(), DR_OK, "the tables");
     costs();
     test_group("clips, each choice judged");
+    dr_alloc_set_guard(1);                    # (a red zone behind every block, looked at when all are coded)
     var n = ve_clips();
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing is written past the end of a block of memory");
+    assert_gt(Dr_Guard_Num, 500, "...of which there were some");
+    dr_alloc_set_guard(0);
     assert_eq(Clips, n, "as many as there are");
     assert_eq(States, Frames, "and behind each frame the encoder has what a decoder has");
     ranks();

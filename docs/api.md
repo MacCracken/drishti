@@ -735,7 +735,7 @@ while (k < count) {
 | `VP9ENC_DECIDE_PART` 1, `_SUB` 2 | how each square of 64 samples is divided, down to 8x8; and these into 8x4, 4x8 or 4x4, each part with a mode of its own |
 | `VP9ENC_DECIDE_TX` 4 | the size of each block's transforms, 32x32 to 4x4 |
 | `VP9ENC_DECIDE_Y` 8, `_UV` 16 | the mode of luma, and of chroma, of ten |
-| `VP9ENC_DECIDE_LOOP` 32 | the loop filter's level, by trying levels from three sixteenths of the index on, towards less error |
+| `VP9ENC_DECIDE_LOOP` 32 | the loop filter's level, by trying levels from three sixteenths of the index on, towards less error of all three planes |
 | `VP9ENC_DECIDE_FULL` 64 | not in `_ALL`: weigh every mode with every transform size, not only those that seem worth it. Twice the time for some 0.6% of the bits |
 
 0 decides nothing: blocks as large as they can be, the plainest stream there is. **`VP9ENC_DECIDE_ALL` (63) decides everything.**
@@ -748,13 +748,14 @@ not write to it.
 | function | |
 |---|---|
 | `vp9_encoder_set_q(enc, q)` | the index from the next picture on |
-| `vp9_encoder_set_tiles(enc, cols, rows)` | 2^cols tiles across (0 to 6), which a decoder may read side by side, and 2^rows down (0 to 2). There are as many across as the width has room for, 256 samples each at least, and needs, 4096 each at most |
+| `vp9_encoder_set_tiles(enc, cols, rows)` | 2^cols tiles across (0 to 6), which a decoder may read side by side, and 2^rows down (0 to 2). There are as many across as the width has room for, four superblocks each at least (256 samples, but for what the picture's edge cuts off the last), and needs, 4096 samples each at most |
 | `vp9_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7. At index 0 there is no filter |
 | `vp9_encoder_blocks(enc, k)`, `vp9_encoder_count(enc)`, `vp9_encoder_err(enc)` | the last frame's blocks: k 0 to 12 those of a size (4x4, 4x8, 8x4, 8x8 ... 64x64), 13 to 16 those with transforms of 4, 8, 16, 32, 17 those without a coefficient; the frames coded; the sticky error |
 
 **What it does not do** yet: pictures predicted from others, a target bitrate, segments, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
 space is written as unknown. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
-not take; a failure while a picture is coded is sticky.
+not take: another depth, format or size than it should have, a sample above 255. A first picture of more than 2^28 samples is
+`DR_ERR_OVERSIZE` and stops it, as every failure while a picture is coded does.
 
 ## Where the contracts live
 

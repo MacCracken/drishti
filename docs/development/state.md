@@ -27,6 +27,15 @@ holds.** Key frames alone, profile 0, at a fixed quantizer: pictures predicted f
   2.0% fewer bits than `vpxenc --good --cpu-used=0` with every frame a key frame; on one of them (`mobile`, index 100) it took 2.3
   times vpxenc's CPU time without SIMD. All modes and sizes weighed in full (`VP9ENC_DECIDE_FULL`) save 0.6% more and take twice the time. The third
   probability of a token answers for all larger levels too, which is worth 0.3%. The comparison that counts, and the bar, are 0.11.8's.
+- **What planted faults and a fresh review found.** Of 3,257 small faults in the encoder 347 lived at first. Small clips never have
+  enough of anything for a transform size's probability to be worth sending, so that choice is tested by itself, with drawn counts,
+  against the Python one; clips for the rest were sought fault by fault. What still lives changes nothing that can be seen, and code
+  that did nothing is gone. The review coded 28,600 pictures of its own, 12,651 of them by an encoder that decides at random, and found no
+  stream that a decoder reads differently and no memory touched that was not its own. What it did find: the filter's level was
+  chosen by luma alone, which smeared chroma where luma was flat; no test noticed `vp9_fits` left out for chroma, a setting that could
+  not be taken back, a refusal that stopped the encoder, or a buffer two kilobytes short (the clips run with red zones now, VP8's
+  too); and three sentences were untrue. All of it is repaired, and each of its 52 faults of meaning that changes anything is red.
+GATES
 
 **0.11.5** — cut 2026-12-31. **drishti emits VP8 that others decode**, key frames and inter frames, and what they make of it is
 the encoder's own reconstruction. Bites, each committed as it landed: the writers with key frames; the pictures predicted from
@@ -2911,7 +2920,8 @@ encoder (`scripts/refs/vp9_enc_ref.py`) the same. What to know:
   `VP9S_RESET`, `VP9S_REFRESH`, `VP9S_INDEX`, `VP9S_BIAS`, `VP9S_FILTER`, `VP9S_HP`, `VP9S_REF_MODE` ...), and `VP9F_OLD` a state of its own: it is the encoder's now.
 - Behind each frame the encoder's state is a decoder's, all of it but the pictures' addresses: `tests/vp9_enc.tcyr` compares them (`state`). Keep that.
 - The filter's level is looked for from this frame's index alone, sixteen up and down first: as good as trying all 64 over the five clips.
-- **Measured and left aside** (BD-rate over five clips, instructions): three modes weighed in full and not four, 0.4% more bits for 17% less work;
+- **Measured and left aside, for 0.11.8** (BD-rate over five clips, instructions): **a frame decided twice, the second time by the probabilities that the
+  first came to, saves 1.0% for twice the time**, and 3 to 4% of a page of text, more than weighing everything (`VP9ENC_DECIDE_FULL`) does; three modes weighed in full and not four, 0.4% more bits for 17% less work;
   no two halves beside one another where one above the other was no gain, 0.7% for 26%; dividing in two only where dividing in four was near, 0.3% for 13%.
 - **What costs most** (a detailed picture at index 100): `vp9_quant` 14%, what tokens cost 12%, the inverse transforms 22%, the forward ones 15%. `vp9_quant` looks at
   every place from the last on; with inverse scans it could skip pairs of zeros. The last transform of a block need not be made to know
