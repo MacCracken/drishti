@@ -1344,15 +1344,28 @@ def gate_vpx_streams(at):
         expect(g.case(v, 'invalid')[2:] == ('SKIPPED', 'no network'), 'one that is not there')
         v.file = lambda: (file, None)
         g8.manifest = g.manifest = lambda: []
-        if nine:   # too large for the port: libvpx is the judge
+        if nine:   # too large for the port: libvpx is the judge, of each run of frames between two that are refused
             end['large'] = True
-            read, lines, libvpx = ['F 0 1 1 0 8 8', 'p 1 2 3'], {'x': None}, {'lines': None, 'code': 1}
+            first, second = ['F 0 1 1 0 8 8', 'p 1 2 3'], ['F 1 0 1 0 8 8', 'p 4 5 6']
+            again = ['F 0 0 1 0 8 8', 'p 4 5 6']   # (the second, read by itself: another number)
+            lines, runs = {'x': None}, {}
             g.driven = lambda wd_, stream, poison=False: ((lines['x'], 'SUMMARY used=0 frames 2 passed 0 error 0 unlike 0', []), None)
-            g.traced = lambda wd_, path: (libvpx['lines'], libvpx['code'])
-            for x, theirs, code, says in ((read + ['E 1 1'], read, 1, None), (read + ['E 1 1'], read + ['E 1'], 1, None), (read + ['E 1 1'], read, 0, 'ends with exit 0'),
-                                          (['F 0 1 1 0 8 8', 'p 1 2 4', 'E 1 1'], read, 1, 'libvpx reads 1 frames'), (['E 0 1', 'E 1 77'], read, 1, 'libvpx reads 1 frames'),
-                                          (read + ['F 1 0 1 0 8 8', 'p 1 2 3'], read, 1, 'libvpx reads 1 frames'), (read, read, 1, 'libvpx reads 1 frames')):
-                lines['x'], libvpx['lines'], libvpx['code'] = x, theirs, code
+
+            def traced(wd_, path):
+                with open(path, 'rb') as f:
+                    return runs[b' '.join(ref.chunks(f.read()))]
+            g.traced = traced
+            both, one, two = b'\0abc \0def', b'\0abc', b'\0def'
+            for x, by, says in (
+                    (first + ['E 1 1'], {both: (first + ['E 1'], 1)}, None), (first + ['E 1 1'], {both: (first, 1)}, None), (['E 0 1'] + second, {one: ([], 1), two: (again, 0)}, None),
+                    (['E 0 1', 'E 1 77'], {one: ([], 1)}, None), (first + ['E 1 1'], {both: (first + second, 0)}, 'libvpx reads 2 of the 1 frames'),
+                    (first + ['E 1 1'], {both: (first, 0)}, 'ends with exit 0'), (['F 0 1 1 0 8 8', 'p 1 2 4', 'E 1 1'], {both: (first, 1)}, 'libvpx reads 1 of the 1 frames'),
+                    (['E 0 1'] + second, {one: ([], 1), two: (again[:1] + ['p 4 5 7'], 0)}, 'from number 1 on'), (['E 0 1'] + second, {one: ([], 1), two: ([], 1)}, 'libvpx reads 0 of the 1 frames'),
+                    (['E 0 1'] + second, {one: (first, 0), two: (again, 0)}, 'from number 0 on'), (first + second, {both: (first + second, 0)}, 'nothing of it is refused'),
+                    (first, {}, 'cannot judge: 2 frames, and 1 are told of')):
+                lines['x'] = x
+                runs.clear()
+                runs.update(by)
                 told('invalid', v, says)
             end['large'] = False
         g.hurt = sound_hurt

@@ -7,7 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `make conformance-vp8` and `make conformance-vp9` have three sections more each. `invalid`: the 33 streams that libvpx is tested to refuse without harm, each
-  frame refused, read or passed over as the port of the standard has it. `joined`: files of several streams one behind the other, cut off anywhere, of changing
+  frame refused, read or passed over as the port of the standard has it, or libvpx where a stream is too large for the port. `joined`: files of several streams one behind the other, cut off anywhere, of changing
   sizes, depths and chroma formats, by one decoder to the published MD5s. `vpxenc`: 92 clips of VP8 and 133 of VP9 that libvpx's encoder makes there, at each of its
   speeds, in every profile and with each of its tools, judged by the port, by libvpx and by ffmpeg.
 
@@ -16,7 +16,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Both decoders are two to three times as fast**, picture for picture the same. The loop filters, the six-tap filter, the residue and VP8's transform take four
+- **Both decoders are about twice as fast**, picture for picture the same: 1.2 to 3.7 times, by the stream. The loop filters, the six-tap filter, the residue and VP8's transform take four
   samples at a time, edges in flat areas are left alone at once, tokens are read with the bool decoder's state at hand, VP9's loop filter asks each
   block once, and prediction from a picture of another size takes two multiplications a sample instead of eight.
 - **VP9's memory has a bound with a proof** ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)): less than 140 bytes

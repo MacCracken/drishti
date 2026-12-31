@@ -2467,14 +2467,14 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/h265_deblock.cyr` | `h265_` (`h265_db_*`, `h265_deblock`) | the deblocking filter of a whole picture (8.7.2; 0.10.2): luma's strong and weak filters, chroma's, over the borders of slices and tiles as they say |
 | `src/h265_sao.cyr` | `h265_` (`h265_sao*`) | the sample adaptive offset (8.7.3; 0.10.2), a row of CTBs at a time out of a copy of it: bands, and edges with the neighbours that do not count |
 | `src/h265_dec.cyr` | `h265_` (`h265_decoder_*`) | the streaming decoder (0.10.2): NAL units or a byte stream in, pictures out in output order, of all temporal sub-layers or the lower ones a caller asks for (0.10.4); what it refuses and why |
-| `src/vpx_bool.cyr` | `vbool_` | the boolean coder VP8 and VP9 share (RFC 6386 7.3, VP9 9.2), decoder and encoder; the decoder reads ahead up to 6 bytes (0.11.0), its end of buffer at VP9 9.2's BoolMaxBits; `VBOOL_TRACE` has every bool traced |
+| `src/vpx_bool.cyr` | `vbool_` | the boolean coder VP8 and VP9 share (RFC 6386 7.3, VP9 9.2), decoder and encoder; the decoder reads ahead up to 6 bytes (0.11.0), its end of buffer at VP9 9.2's BoolMaxBits; several bools at once, a tree's value, a large token (0.11.4); `VBOOL_TRACE` has every bool traced |
 | `src/vp8.cyr` | `vp8_` | the frame tag and a key frame's start (9.1): parsed, built, written |
 | `src/vp8_prob.cyr` | `vp8_` (`VP8P_*`, `VP8T_*`) | the RFC's tables (0.11.0), written by `scripts/refs/vp8_ref.py` out of its text, and the probabilities a stream carries from frame to frame |
 | `src/vp8_hdr.cyr` | `vp8_` (`Vp8State`) | the frame header (9.2 to 9.11, 19.2; 0.11.0): segments, the filter's deltas, quantizer indices, what is refreshed and copied, the probabilities; and what of it lasts |
 | `src/vp8_mode.cyr` | `vp8_` (`Vp8Mb`) | a macroblock's segment, prediction modes, reference and vectors (8, 11, 16, 17; 0.11.0) |
 | `src/vp8_token.cyr` | `vp8_` | the coefficients (13; 0.11.0), dequantized (14.1) as they are read |
-| `src/vp8_recon.cyr` | `vp8_` | the transforms (14), intra prediction (12), inter prediction by six taps or two (18; 0.11.0), four samples at a time |
-| `src/vp8_loop.cyr` | `vp8_` | the loop filter (15; 0.11.0), simple and normal, over a whole picture |
+| `src/vp8_recon.cyr` | `vp8_` | the transforms (14), intra prediction (12), inter prediction by six taps or two (18; 0.11.0), all four samples at a time (0.11.4) |
+| `src/vp8_loop.cyr` | `vp8_` | the loop filter (15; 0.11.0), simple and normal, over a whole picture, four places of an edge at a time (0.11.4) |
 | `src/vp8_dec.cyr` | `vp8_` (`vp8_decoder_*`) | the streaming decoder (0.11.0): a frame's bytes in, its picture out; golden and altref pictures, memory bounded by a frame pool |
 | `src/vp9.cyr` | `vp9_` | the front of the uncompressed header (6.2 to 6.2.4): what a frame says of the stream without the one before it |
 | `src/vp9_tab.cyr` | `vp9_` (`VP9T_*`) | the standard's tables (0.11.1), written by `scripts/refs/vp9_ref.py` out of its text; the scans with each place's neighbours and band |
@@ -2487,7 +2487,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_intra.cyr` | `vp9_` (`VP9I_*`) | intra prediction (8.5.1; 0.11.2): ten modes, and what stands for samples that are not there |
 | `src/vp9_inter.cyr` | `vp9_` (`VP9IP_*`, `VP9RF_*`) | inter prediction (8.5.2; 0.11.3): where a vector points, four filters of 8 taps, references of another size, the mean of two |
 | `src/vp9_recon.cyr` | `vp9_` | a block: an inter one predicted, then transform by transform an intra one predicted, the coefficients read, their residue added (6.4.21, 8.6.2; 0.11.2) |
-| `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2) |
+| `src/vp9_loop.cyr` | `vp9_` | the loop filter over a whole picture (8.8; 0.11.2), four places of an edge at a time, and what it asks of a block, once for each (0.11.4) |
 | `src/vp9_dec.cyr` | `vp9_` (`vp9_decoder_*`) | the streaming decoder (0.11.3): a chunk in, its picture out; and under it a frame decoded: memory, tiles, partitions, blocks (6.1, 6.4; 0.11.1), its picture and which slot holds which (0.11.2) |
 
 `src/main.cyr` is the include wiring point (no code): it includes these 108 modules in this order, mirroring
@@ -2502,14 +2502,22 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   bool of every partition with its probability, every frame, shown or not, and each reference picture against a traced libvpx
   (`bools`; `scripts/refs/vpx_ref.py` builds it in `ref/`); 2,000 streams drawn by a port of the RFC's text, for what the 62
   do not have, bools and pictures held to the port, libvpx and ffmpeg (`random`: `scripts/refs/vp8_ref.py`, `vp8_pic_ref.py`);
-  840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the tables against the RFC's text (`tables`). A minute and a half.
+  840 damaged ones, of which the port says what is to be refused (`damaged`); 12 of up to 16,383 samples a side (`large`); the
+  tables against the RFC's text (`tables`). Since 0.11.4 also the 5 streams libvpx is tested to refuse without harm
+  (`tests/vp8/invalid.tsv`; `invalid`), 12 files of several streams one behind the other (`joined`), and 92 clips that libvpx's
+  encoder makes there, judged by the port, libvpx and ffmpeg (`vpxenc`). Two minutes.
 - `make conformance-vp9` (0.11.1) — VP9's gate: each of the 314 streams libvpx's own suite decodes
   (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
   probability held to a traced libvpx, and every picture, shown or not (0.11.2, 0.11.3), those that a player gets to their
   published MD5 too, in memory full of garbage as well (`bools`); 2,000 streams drawn by a port of the
   standard's text for what the 314 do not have, held to the port and libvpx (`random`: `scripts/refs/vp9_ref.py`,
-  `vp9_pic_ref.py`); 18 with frames of up to 65,536 samples a side (`large`); 800 damaged ones, of which the port says what is to be refused, and libvpx with it but where it is known to be laxer
-  (`damaged`); the tables against the text (`tables`). Five minutes.
+  `vp9_pic_ref.py`); 18 with frames of up to 65,536 samples a side (`large`); 800 damaged ones, of which the port says what
+  is to be refused, and libvpx with it but where it is known to be laxer (`damaged`); the tables against the text (`tables`).
+  Since 0.11.4 also 28 streams that libvpx is tested to refuse without harm (`tests/vp9/invalid.tsv`; `invalid`), 20 files of
+  several streams of other sizes, depths and formats one behind the other (`joined`), and 133 clips that libvpx's encoder
+  makes there, in every profile and with each of its tools (`vpxenc`). Six minutes.
+- `make bench-vpx` (0.11.4) — VP8's and VP9's decoders over all of libvpx's streams against libvpx without SIMD, and ffmpeg; red
+  when either takes more than 1.5 times libvpx's CPU time over its streams together (`scripts/vpx-bench.py`).
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
   (`tests/h265/hevc_v1.tsv`, cached in the gitignored `build/h265-vectors/`), every parameter set, slice segment header
   and picture hash element by element against HM's trace (`hm`) and ffmpeg's (`ff`); every order count, reference mark
@@ -2776,75 +2784,56 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-### Picking up at 0.11.4 (handoff of 2026-12-30)
+### Picking up at 0.11.5 (handoff of 0.11.4)
 
-**Where we are.** 0.11.3 is cut (77ed5c0), pushed and tagged by the user; CI was green. AV1, H.264 and H.265 are closed; VP8 decodes
-since 0.11.0 and VP9 since 0.11.3. Nothing is half done, and `main` has everything. **The next release is 0.11.4, and it begins
-when the user says so.** The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
+**Where we are.** AV1, H.264 and H.265 are closed; VP8 decodes since 0.11.0 and VP9 since 0.11.3, and since 0.11.4 both are hardened
+and fast enough to use. Nothing is half done. **The next release is 0.11.5: drishti emits VP8 that others decode**, key frames and inter
+pictures, to its own reconstruction. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md)
+(§ 0.11.x).
 
 **What the user has decided for this arc (2026-12-29), and it stands:**
-- Decode all of both formats; encode VP8, and VP9's profile 0. Both decoders come before both encoders. The count of releases is
-  eleven, the last the P(-1) pass; each is started on the user's word.
+- Decode all of both formats; encode VP8, and VP9's profile 0. The count of releases is eleven, the last the P(-1) pass.
 - Each finished bite is committed locally. **No push and no tag**: those are the user's (`CLAUDE.md`). Never `gh`; `curl` where needed.
 - libvpx may be built in the gitignored `ref/`; nothing of it enters the repository. No SIMD and no threads before v1.0.
-- **The bar for decoding speed: at most 1.5 times the CPU time of libvpx without its SIMD**, one thread, for both decoders. How good
-  the encoders must be is set with the user at 0.11.8.
+- The bar for decoding speed, at most 1.5 times libvpx's CPU time without its SIMD, is held by `make bench-vpx`. How good the encoders must
+  be is set with the user at 0.11.8.
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
 
-**0.11.4: both decoders are hardened and fast enough to use.** Harden first and speed up after, as H.265 did (0.10.5, 0.10.6), so that
-what is made fast is already held. Each point below is open today:
-1. **Memory, with a proof** (ADR 0002). VP9's pool takes up to 32.65 times the largest picture where sizes grow: a frame that has to
-   grow leaves its old planes behind, and ten are held (`grow9.cyr`, below). `vp9_decoder_new` never tells the pool the largest it will be
-   asked for (`dr_frame_pool_set_most`), and `vp9_decoder_set_frame_size_limit` counts width times height where a picture is made in
-   whole superblocks: 65,536 x 1 takes 64 times what the limit let through. VP8's bound is proved (less than 60 bytes a sample).
-2. **Streams nobody judges yet.** The 33 invalid ones of libvpx's suite (`build/vpx-vectors/invalid-*`): all end in an error in both
-   decoders today and none crashes, but no gate holds that. Then joined streams, and vpxenc's streams of every setting as a section of
-   both gates (0.10.4's `x265` section is the model). VP8 and VP9 have corpus fuzzers, `damaged` sections and a sweep of failing
-   allocations over small streams already.
-3. **Where VP9 goes on behind an error**: drishti at a key frame, or at an intra-only one that begins its contexts anew; libvpx at any
-   intra-only one, by contexts that may be out of date. Decide it and say it in `docs/api.md`.
-4. **Speed.** By cycles, of the streams below (2026-12-30, before any work; `speed.sh`):
-
-   | VP8 | times libvpx without SIMD | VP9 | times libvpx without SIMD |
-   |---|---|---|---|
-   | comprehensive-001, -008, -014 | 3.59, 3.32, 2.97 | quantizer-00, -20, -50 | 3.09, 2.56, 2.29 |
-   | inter-1418, segmentation-1401 | 2.95, 3.10 | aq2 (100 pictures) | 1.81 |
-   | sharpness-1428, -1438 | 3.32, 3.14 | resize, 4:4:4, 10 bits | 2.04, 2.09, 2.52 |
-
-   VP9's key frames alone take 3.3 to 3.8 times. **The loop filters come first**: of VP8's sharpness-1428 `vp8_loop_normal` and the two
-   small functions it calls for every sample are 53%, `vp8_six` 16%; of VP9's aq2 `vp9_loop_picture` is 36%, `vp9_mc_across` 21%,
-   `vp9_mc_down` 13%. Both filters go a sample at a time; H.265's (`src/h265_deblock.cyr`) and `vp9_inter.cyr` show how four go in a
-   word. In such code a lane whose result is thrown away still carries into the next. A kernel is held by the old one against the
-   new over random and extreme blocks, and by the port's leaves (`tests/vp9_recon.tcyr`).
-5. **`make bench-vpx`**, which holds the bar (`scripts/h265-bench.py` with `programs/bench-h265.cyr` is the model), and VP8's and VP9's
-   parts of `docs/benchmarks.md`.
+**For the encoders there are:** the bool encoder (`vbool_enc_*`; what it writes at the end is VP8's, and VP9's padding, 9.2.3, which keeps
+a frame's last byte from looking like an index, is still to do); a VP8 frame written field by field, as `tests/vp8_dec.tcyr` does it, and
+drawn whole, as the port does it (`scripts/refs/vp8_ref.py`, `Stream`); the decoder's own prediction, transform and loop filter, by which an
+encoder makes its reconstruction; H.264's encoder as the nearest model (`src/h264_enc.cyr`, `h264_me.cyr`, `h264_ftx.cyr`); and the rate
+controller that AV1 and H.264 share (`src/rc.cyr`, ADR 0004; 0.11.8). The judges are libvpx and ffmpeg: both decode what is written to
+the encoder's reconstruction. `docs/sources.md` says where the two read VP8 otherwise than the RFC's own decoder; an encoder keeps clear
+of all of it.
 
 **Left to the user, and open:** behind the last bool of VP9's compressed header and of every tile drishti takes nothing but zeros
 (9.2.3), stricter than libvpx and ffmpeg (0.11.1; two places, `vbool_dec_rest_is_zero`; `docs/sources.md` has the figures and the risk);
 and VP8 cuts a segment's quantizer index before the deltas are added, as libvpx does and the RFC's own decoder does not (0.11.0).
 
 **What there is to work with.** `docs/guides/verification.md` is how a change is held; `docs/guides/releasing.md` how a release is cut,
-step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` (made by `scripts/refs/vpx_ref.py build`),
-`build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each tool
-is**: against libvpx in a minute, a planted fault, a profile, the speed table, the cut. The reviewers' instrumented decoders are in
-`build/review-0110` to `-0113` (`w/HOW.txt`; `grow9.cyr` in `review-0113/w/inst`). A new worktree needs `ref`, `build/vpx-vectors`,
-`build/vpx-spec` and `build/vpx-tools` linked from the main checkout. The worktree `agent-ad9756151b77e4e28` is where 0.11.0 to
-0.11.3 were made; nothing in it is needed any more.
+step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` with `vpxenc` (made by `scripts/refs/vpx_ref.py
+build`), `build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each
+tool is**: all streams to their MD5s in seconds, every line of VP9's against libvpx, planted faults, a profile beside libvpx's, the
+cut. The reviewers' instrumented decoders are in `build/review-0110` to `-0114` (`w/HOW.txt`). A new worktree needs `ref`,
+`build/vpx-vectors`, `build/vpx-spec` and `build/vpx-tools` linked from the main checkout.
 
 **What went wrong before, so that it need not again.**
 - Values of more than 8 + BitDepth bits in a VP9 transform have no defined picture (8.6.2): drishti, libvpx and its SIMD each make
   another. Before calling a difference a fault, ask the port: it says `p -`.
 - ffmpeg is no judge of VP9's intra-only frames with a `frame_context_idx` other than 0, nor of several things in VP8
-  (`docs/sources.md`). vpxenc asks questions on its standard input (`yes |`), and with `--resize-allowed=1` and two passes it now and
-  then writes a stream that libvpx itself cannot decode.
-- vpxdec goes by an IVF file's fourcc and gives up at once on a wrong one: a speed measured so means nothing.
+  (`docs/sources.md`). vpxenc asks questions on its standard input (`-y`), and with `--resize-allowed=1` and two passes it now and
+  then writes a stream that libvpx itself cannot decode. Behind `--rt` a `--cpu-used` above 0 goes by the clock in VP8: another stream each time.
+- Data that begin with a byte of 255 leave the bool decoder a value outside its range: what comes of them is defined nowhere, and two
+  ways of reading that agree on everything else may part there (0.11.4).
 - A suite in memory full of garbage hides faults of a filter with thresholds, for nothing there is flat: run it in used memory too.
 - A buffer's size needs a case that uses all of it. A sum over 16-bit pieces must include the top ones, or `>>` for `>>>` passes.
+- In a word of lanes: a lane below 0 borrows from the next, also where its result is thrown away; and a step that writes some lanes and
+  not others has to begin from what the step before it wrote (both in 0.11.4, both seen by the old kernel against the new).
+- Speed: a time moves with what else the machine does, and a ratio of times with the cache it leaves; instructions do not
+  (`insnall.py`). The compiler does not fold a product whose bit 63 is set, and gives registers to the first five locals that live to a
+  loop's end.
 - `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
-
-**After 0.11.4** come the encoders. For them there are: the bool encoder (`vbool_enc_*`; what it writes at the end is VP8's, and
-VP9's padding, 9.2.3, which keeps a frame's last byte from looking like an index, is still to do), the rate controller that AV1 and
-H.264 share (`src/rc.cyr`, ADR 0004), and H.264's encoder as the nearest model (`src/h264_enc.cyr`, `h264_me.cyr`, `h264_ftx.cyr`).
 
 ### What the closed arcs left that still holds
 

@@ -348,6 +348,34 @@ def damaged_case(v, wd):
         ', and %d end where it refuses more' % did['strays'] if did['strays'] else '')
 
 
+def by_runs(wd, stream, mine, said):
+    """a file without the port: drishti's lines by frame and what became of each. vpxdec ends with the first frame that it cannot decode, so
+    each run of frames that drishti reads between two that it does not is given to it by itself (such a run begins with a frame that needs none
+    before it), and with the one behind it that was refused: libvpx has drishti's lines of the run, and refuses that one. None, or what differs"""
+    frames = [f for c in ref.chunks(stream) for f in ref.superframe(c) or [c]]
+    if len(frames) != len(said):
+        return 'cannot judge: %d frames, and %d are told of' % (len(frames), len(said))
+    number = lambda f: [f[0].split(' ', 2)[2] if x is f[0] and x.count(' ') > 1 else x for x in f]   # (its number is another here)
+    at = 0
+    while at < len(said):
+        if said[at] == 'passed':
+            at += 1
+            continue
+        end = at
+        while end < len(said) and said[end] == 'read':
+            end += 1
+        refused = end < len(said) and said[end] == 'refused'
+        path = os.path.join(wd, 'run.ivf')
+        with open(path, 'wb') as f:
+            f.write(ivf(frames[at:end + refused]))
+        theirs, code = traced(wd, path)
+        theirs = [f for f in by_frame(theirs) if f[0][0] != 'E']
+        if [number(f) for f in theirs] != [number(f) for f in mine[at:end]] or bool(code) != refused:
+            return 'libvpx reads %d of the %d frames from number %d on, or other ones, and ends with exit %d' % (len(theirs), end - at, at, code)
+        at = end + refused
+    return None
+
+
 def invalid_case(v, wd):
     path, why = v.file()
     if path is None:
@@ -363,18 +391,17 @@ def invalid_case(v, wd):
         bad = hurt(wd, stream, want, did)
         if bad:
             return bad
-    else:   # too large for the port: libvpx says what is to be read, and that the next is not
+    else:   # too large for the port: libvpx says what is to be read
         got, why = driven(wd, stream)
         if got is None:
             return why
         mine = by_frame(got[0])
-        theirs, code = traced(wd, os.path.join(wd, 'build', 'vp9-input.ivf'))
-        theirs = [f for f in by_frame(theirs) if f[0][0] != 'E']
-        n = len(theirs)
-        if not code or len(mine) <= n or mine[:n] != theirs or mine[n][0][0] != 'E':
-            return 'libvpx reads %d frames and ends with exit %d, drishti %s' % (n, code, [x[0] for x in mine[:n + 1]])
-        for x in mine:
-            did['read' if x[0][0] != 'E' else 'passed' if x[0].endswith(' 77') else 'refused'] += 1
+        said = ['read' if x[0][0] != 'E' else 'passed' if x[0].endswith(' 77') else 'refused' for x in mine]
+        for x in said:
+            did[x] += 1
+        bad = by_runs(wd, stream, mine, said)
+        if bad:
+            return bad
     if not did['refused'] and not did['passed']:
         return 'nothing of it is refused'
     return True, '%d frames refused, %d read, %d passed over%s' % (did['refused'], did['read'], did['passed'], '' if want is not None else ', libvpx alone the judge')

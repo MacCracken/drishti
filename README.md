@@ -13,7 +13,7 @@ repo, codec families as flat modules behind a single distlib bundle.
 | **H.265/HEVC** | decode only | libde265 | 17 × `src/h265_*.cyr` — **Closed and audited at 0.10.7. Main and Main 10 decode**: all 147 conformance streams of version 1 come out to their published MD5, and the reference decoder reads every bin and vector of their 51,189 slice segments and makes every picture, as constructed, deblocked and offset, the same (`make conformance-h265`). Hardened, and as fast as libde265 is without SIMD |
 | **VP8/VP9** | decode + encode | libvpx | 8 × `src/vp8*.cyr`, `src/vpx_bool.cyr`, 13 × `src/vp9*.cyr` — **VP8 decodes since 0.11.0**: all of RFC 6386, each of the 62 streams libvpx is tested with to the MD5 published for every picture, and every bool the one libvpx reads (`make conformance-vp8`). **VP9 decodes since 0.11.3**, all four profiles, each of its 314 streams to the published MD5s and bool by bool as libvpx reads it (`make conformance-vp9`); both encoders are to come in 0.11.x |
 
-The API a consumer calls, AV1 and H.264, decode and encode, and the decoders of H.265 and VP8: [`docs/api.md`](docs/api.md). How fast it is:
+The API a consumer calls, AV1 and H.264, decode and encode, and the decoders of H.265, VP8 and VP9: [`docs/api.md`](docs/api.md). How fast it is:
 [`docs/benchmarks.md`](docs/benchmarks.md). Per-module surface:
 [`docs/development/state.md`](docs/development/state.md).
 
@@ -97,7 +97,8 @@ its repairs, 5 of them refuted ([the report](docs/audit/2026-12-29-h265-p1-audit
 filters, through a streaming decoder (`vp8_decoder_*`): a frame's bytes in, its picture out. Beside libvpx's own 62
 streams, 2,012 drawn by a port of the RFC's text and 840 damaged ones are held to that port, to libvpx and to ffmpeg's
 decoder; where those differ, or the RFC leaves something open, [`docs/sources.md`](docs/sources.md) says what is done
-and why. A frame cut short is an error, not a guess. Its speed has not been worked on yet (0.11.4).
+and why. A frame cut short is an error, not a guess. Since 0.11.4 the streams that libvpx is tested to refuse, files of several
+streams, and 92 clips of vpxenc's, at each of its speeds and with each of its tools, are held in the same way.
 
 **VP9, decode.** All four profiles, 8 to 12 bits, every chroma format: superframes with hidden and repeated pictures, one or
 two references, also of another size, segments, tiles, lossless blocks, layered streams; through a streaming decoder
@@ -105,7 +106,8 @@ two references, also of another size, segments, tiles, lossless blocks, layered 
 for every picture, and is held to libvpx bool by bool; so are 2,018 streams drawn by a port of the standard's text and 800
 damaged ones, and they to that port too. A stream is held to the standard's rule that nothing but zeros stands behind entropy
 coded data, which others do not ask for: of the bits of small streams 90 in 100 are noticed when they are turned, where 42
-would be. Its speed and the bound of its memory are 0.11.4's.
+would be. Its memory has a bound with a proof (0.11.4, [ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md)), and 133 clips
+of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 
 **Gates at 0.11.3:** `make test` 103 suites, 137,792 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
@@ -134,6 +136,7 @@ make bench                                           # benchmarks (tests/*.bcyr)
 make bench-codecs                                    # drishti against dav1d, aomdec, aomenc, rav1e (docs/benchmarks.md)
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
 make bench-h265                                      # drishti against libde265 and ffmpeg, and its bar
+make bench-vpx                                       # VP8 and VP9 against libvpx without SIMD and ffmpeg, and their bar
 make dist                                            # regenerate dist/drishti.cyr
 make dist-check                                      # dist/drishti.cyr is current with src/ and whole (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)
@@ -143,7 +146,7 @@ CONFORMANCE_JOBS=1 make conformance                  # one case at a time (defau
 make conformance-h264                                # H.264's gate (needs ffmpeg, x264, openh264; H264_CONF_ONLY picks cases)
 make conformance-h265                                # H.265's (needs HM, ffmpeg, x265, libde265; H265_CONF_ONLY, _SECTIONS)
 make conformance-vp8                                 # VP8's (needs libvpx by scripts/refs/vpx_ref.py, ffmpeg; VP8_CONF_ONLY, _SECTIONS)
-make conformance-vp9                                 # VP9's (needs libvpx by scripts/refs/vpx_ref.py; VP9_CONF_ONLY, _SECTIONS)
+make conformance-vp9                                 # VP9's (needs libvpx by scripts/refs/vpx_ref.py, ffmpeg; VP9_CONF_ONLY, _SECTIONS)
 ```
 
 `make conformance` runs its cases side by side, each in a directory of its own,

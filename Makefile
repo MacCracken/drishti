@@ -158,14 +158,15 @@ conformance-h265:
 	@scripts/conformance-h265.py
 
 # VP8's gate (0.11.0): the 62 streams libvpx's own suite decodes, 4 MB fetched into build/vpx-vectors by their pinned sums, and 2,012
-# drawn from the RFC's text (build/vpx-spec/rfc6386.txt), against libvpx (scripts/refs/vpx_ref.py build: a minute, once) and
-# ffmpeg. Same exit codes; VP8_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
+# drawn from the RFC's text (build/vpx-spec/rfc6386.txt), damaged and invalid ones, several in one file, and 92 clips that libvpx's
+# encoder makes there, against libvpx (scripts/refs/vpx_ref.py build: a minute, once) and ffmpeg. Two minutes. Same exit codes; VP8_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
 .PHONY: conformance-vp8
 conformance-vp8:
 	@scripts/conformance-vp8.py
 
 # VP9's gate (0.11.1): what is read of the 314 streams libvpx's own suite decodes, 31 MB fetched as VP8's are, of 2,000 drawn from the
-# standard's text (build/vpx-spec/vp9-spec.txt) and of 800 damaged ones, against libvpx's trace. Two minutes. Same exit codes;
+# standard's text (build/vpx-spec/vp9-spec.txt), of damaged and invalid ones, of several in one file and of 133 clips that libvpx's
+# encoder makes there, against libvpx's trace; the clips against ffmpeg too. Six minutes. Same exit codes;
 # VP9_CONF_ONLY / _SECTIONS / _JOBS / _ALLOW_SKIP as documented in the script.
 .PHONY: conformance-vp9
 conformance-vp9:
