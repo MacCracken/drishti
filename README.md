@@ -119,11 +119,11 @@ to 4x4, transforms of every size, every intra mode, a motion search to eighths o
 ahead of their turn and hidden, tiles, each choice by rate and distortion (`vp9_encoder_*`). libvpx, ffmpeg and drishti decode what it writes to its own
 reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves.
 
-**Gates at 0.11.7:** `make test` 111 suites, 139,084 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
+**Gates at 0.11.7:** `make test` 111 suites, 139,487 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 420 matched / 0 regressed / 0
-skipped; `make conformance-vp9` 939 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.44 times libvpx's CPU time without SIMD for VP8
-and 1.24 for VP9, of the 1.5 there may be.
+skipped; `make conformance-vp9` 954 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.40 times libvpx's CPU time without SIMD for VP8
+and 1.19 for VP9, of the 1.5 there may be.
 
 What is not done of the last family: rate control for both encoders, and the comparison with libvpx's that comes with it.
 

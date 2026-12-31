@@ -15,7 +15,7 @@ rate control for both encoders, and the bar for quality, are 0.11.8's.
   is read from a table of 16,384 differences each way, made once a frame. New vectors stay where a decoder does not cut them.
 - **A block** (`src/vp9_enc_p.cyr`) is guessed at by twelve vectors, twenty where it may take the mean of two pictures; two of them are weighed in full,
   with each transform size and without a residue, and an intra block where its best guess is near. Four rules spare work, together 44% of the
-  instructions for 0.7% of the bits; `VP9ENC_DECIDE_FULL` lifts them.
+  instructions for 0.7% of the bits; `VP9ENC_DECIDE_FULL` lifts all but one (the search's cross).
 - **References**: the last picture, a golden one every four frames (0.9% fewer bits than every eight), the golden one before that. That altref's
   sign bias is always set, so that a block may take two pictures, saves 0.6% even where all of them are past ones.
 - **A picture ahead of its turn** (`vp9_encoder_encode_ahead`) is the caller's to ask for: one in eight took 12% fewer bits on a scan over a page and 9% more
@@ -24,19 +24,23 @@ rate control for both encoders, and the bar for quality, are 0.11.8's.
   libvpx and ffmpeg agreed with the encoder on every one of them. Only the source shows it. A transform reaching over the frame's edge took its residue there from what the last trial
   had left: legal, and another stream by chance. Now what was predicted is repeated there, as the source is.
 - **How choices are held**: the second encoder in Python (`scripts/refs/vp9_enc_ref.py`) searches, predicts and decides every inter block again. It agreed at its first
-  complete run, block for block. 126 clips are pinned that way, and the gate judges the small ones of its 488.
+  complete run, block for block. 126 clips are pinned that way, and the gate judges 229 of its 563.
 - **How good it is so far** (`build/vpx-tools/bd9.py` with `INTER=1`, luma, twelve pictures of each of five clips at four fixed quantizers): 4.6% fewer bits than
   `vpxenc --good --cpu-used=0` in one pass that looks at nothing ahead (`--lag-in-frames=0`; 0.7 to 10.4% by clip), for 3.3 to 5.2 times its instructions without SIMD (`mobile`, index
-  160 and 40). With two passes and its hidden pictures vpxenc does better than so; that comparison, and the bar, are 0.11.8's.
+  160 and 40). vpxenc with two passes and hidden pictures of its own has not been measured against yet; that comparison, and the bar, are 0.11.8's.
 - **What planted faults and a fresh review found.** Of 2,558 small faults 267 lived; most change nothing that can be seen, and code that did nothing is
   gone. Two of the others would have written broken streams from states that no clip reached: a block whose first vector needed no residue and whose second did, and
   contexts left behind by a residue that lost. Clips were sought fault by fault (`seek9.py`, which draws inter clips now), and which probabilities an inter frame sends is
   tested by drawn counts, for small clips send one in a hundred frames. The review coded some 11,000 pictures of its own, 6,000 of them by an encoder that decides at random, up to 17,000
   samples a side, and found **no wrong stream, no loss at index 0, no byte touched that was not its own**. What it did find: the gate judged one block from a golden
-  picture and five from two pictures, of 12,000; nothing held index 0 to the source; no inter frame in the gate was wider than 1,100 samples; the second vector weighed in full
+  picture and five from two pictures, of some 2,500; nothing held index 0 to the source; no inter frame in the gate was wider than 1,100 samples; the second vector weighed in full
   was often the first again; and seven sentences were untrue. All of it is repaired. Of its 70 faults of meaning 19 lived; of 83 planted in the
   final code one does, which changes where a search begins in the first block behind a hidden frame.
-- **Gates at the cut:** XX
+- **Gates at the cut:** make test 111 suites, 139,487 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp9`
+  954 / 0 / 0 and `make conformance-vp8` 420 / 0 / 0 on the released sources; `make conformance` 9311 / 0 / 0 / 0, `make
+  conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy with the same
+  sources; `make bench-vpx` 1.40 and 1.19; 48,000 mutants of VP8's and VP9's seeds; the changed
+  suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.6** — cut 2026-12-31. **drishti emits VP9 key frames that others decode**, and what they make of them is the encoder's own
 reconstruction. Bites, each committed as it landed: the writers; the forward transforms and the quantizer; the encoder. **The outcome
@@ -2664,7 +2668,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   Since 0.11.4 also 28 streams that libvpx is tested to refuse without harm (`tests/vp9/invalid.tsv`; `invalid`), 20 files of
   several streams of other sizes, depths and formats one behind the other (`joined`), and 133 clips that libvpx's encoder
   makes there, in every profile and with each of its tools (`vpxenc`). Since 0.11.6 the 306 streams of 8 bits and 643 drawn ones
-  read and written again (`rewrite`), and 488 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
+  read and written again (`rewrite`), and 563 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
   decoder, each header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Nine minutes.
 - `make bench-vpx` (0.11.4) — VP8's and VP9's decoders over all of libvpx's streams against libvpx without SIMD, and ffmpeg; red
   when either takes more than 1.5 times libvpx's CPU time over its streams together (`scripts/vpx-bench.py`).
@@ -2711,7 +2715,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,513 assertions** over sixteen harnesses (the container/VLC layer, the AV1 decode path, mutated
+- `make fuzz` — **7,524 assertions** over seventeen harnesses (the container/VLC layer, the AV1 decode path, mutated
   real streams of AV1, H.264, H.265 and VP8, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
