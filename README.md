@@ -118,11 +118,11 @@ of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 of every size, every intra mode, tiles, each choice by rate and distortion (`vp9_encoder_*`). libvpx, ffmpeg and drishti decode what it writes to its own
 reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves.
 
-**Gates at 0.11.5:** `make test` 108 suites, 138,531 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
+**Gates at 0.11.6:** `make test` 111 suites, 139,084 assertions; `make fuzz` 7,524 assertions over seventeen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
 skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 420 matched / 0 regressed / 0
-skipped; `make conformance-vp9` 563 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.41 times libvpx's CPU time without SIMD for VP8
-and 1.19 for VP9, of the 1.5 there may be.
+skipped; `make conformance-vp9` 939 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.44 times libvpx's CPU time without SIMD for VP8
+and 1.24 for VP9, of the 1.5 there may be.
 
 What is not done of the last family: VP9's pictures predicted from others when it encodes, and rate control for both.
 

@@ -24,7 +24,7 @@ holds.** Key frames alone, profile 0, at a fixed quantizer: pictures predicted f
   the whole picture again; every block, coefficient, probability and filter level that the port reads has to be its own. The two
   agreed at the first run.
 - **A first look at how good it is** (`build/vpx-tools/bd9.py`, luma, three pictures of each of five clips at four fixed quantizers):
-  2.0% fewer bits than `vpxenc --good --cpu-used=0` with every frame a key frame; on one of them (`mobile`, index 100) it took 2.3
+  1.9% fewer bits than `vpxenc --good --cpu-used=0` with every frame a key frame; on one of them (`mobile`, index 100) it took 2.3
   times vpxenc's CPU time without SIMD. All modes and sizes weighed in full (`VP9ENC_DECIDE_FULL`) save 0.6% more and take twice the time. The third
   probability of a token answers for all larger levels too, which is worth 0.3%. The comparison that counts, and the bar, are 0.11.8's.
 - **What planted faults and a fresh review found.** Of 3,257 small faults in the encoder 347 lived at first. Small clips never have
@@ -35,7 +35,11 @@ holds.** Key frames alone, profile 0, at a fixed quantizer: pictures predicted f
   chosen by luma alone, which smeared chroma where luma was flat; no test noticed `vp9_fits` left out for chroma, a setting that could
   not be taken back, a refusal that stopped the encoder, or a buffer two kilobytes short (the clips run with red zones now, VP8's
   too); and three sentences were untrue. All of it is repaired, and each of its 52 faults of meaning that changes anything is red.
-GATES
+- **Gates at the cut:** make test 111 suites, 139,084 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp9`
+  939 / 0 / 0 and `make conformance-vp8` 420 / 0 / 0 on the released sources; `make conformance` 9311 / 0 / 0 / 0, `make
+  conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy from which those
+  differ in VP9's encoder and nothing else; `make bench-vpx` 1.44 and 1.24; 48,000 mutants of VP8's and VP9's seeds; the changed
+  suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.5** — cut 2026-12-31. **drishti emits VP8 that others decode**, key frames and inter frames, and what they make of it is
 the encoder's own reconstruction. Bites, each committed as it landed: the writers with key frames; the pictures predicted from
