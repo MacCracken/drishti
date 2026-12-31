@@ -3,18 +3,21 @@
 src/vp8_enc.cyr, worked out again over the port of RFC 6386 (vp8_ref.py reads, vp8_pic_ref.py makes the pictures) and the transforms derived in
 vp8_fwd_ref.py. No decoder can judge this: a stream with the worse of two modes decodes as well.
 
-  vp8_enc_ref.py judge STREAM.ivf SOURCE.yuv [name=number ...]    q is the stream's; decide=15 level=-1 as the driver has them (programs/vp8-enc.cyr)
+  vp8_enc_ref.py judge STREAM.ivf SOURCE.yuv [name=number ...]    q is the stream's; decide=63 level=-1 refs=3 as the driver has them (programs/vp8-enc.cyr)
   vp8_enc_ref.py suite        tests/vp8/encoded.cyr: of clips made by a rule that tests/vp8_enc.tcyr has too, what build/drishti-vp8-enc makes,
                               once each stream has passed the judge and the port's pictures are the encoder's own
 
 At every macroblock each choice that `decide` allows is made over the picture as it stands there, its levels, its samples, its bits by the
 probabilities the frame began with, and the least J = D * 256 + lambda * R / 256 has to be what the stream has, the first of those that are
-as good: its modes and every level. Then the frame: each probability that is sent pays for itself and none is left out that would, the
+as good: its modes, its vectors, which the search as src/vp8_me.cyr tells it has to find, and every level. Then the frame: each probability that is sent pays for itself and none is left out that would, the
 one that says a macroblock is skipped, and the filter's level is where the search from the last one ends."""
 import importlib.util
 import math
 import os
+import subprocess
 import sys
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 
@@ -32,8 +35,10 @@ ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 fwd = load('vp8_fwd_ref', 'scripts', 'refs', 'vp8_fwd_ref.py')
 COST = [2048] + [math.floor(256 * math.log2(256 / n) + 0.5) for n in range(1, 257)]
-Y, SUB, UV, LOOP = 1, 2, 4, 8
-ROUND, LAMBDA = 43, 118
+Y, SUB, UV, LOOP, P, SPLIT, ALL = 1, 2, 4, 8, 16, 32, 63
+GOLDEN, HEX, TWICE, FAR, LONG = 8, 16, 2, 2046, 32760
+PAD = 20         # samples outside the picture that a prediction's plane has: a macroblock may lie its own size outside
+ROUND, LAMBDA = 43, 74
 MOST = 1 << 62
 
 
@@ -76,10 +81,111 @@ def sse(a, b):
     return sum((v - w) ** 2 for r, s in zip(a, b) for v, w in zip(r, s))
 
 
+def sad(a, b):
+    return sum([abs(v - w) for r, s in zip(a, b) for v, w in zip(r, s)])
+
+
+def satd(a, b):
+    """of each 4x4 block of the differences the 16 sums H d H, H of +-1, their magnitudes; the total halved, rounded down"""
+    total = 0
+    d = [[v - w for v, w in zip(r, s)] for r, s in zip(a, b)]
+    for y in range(0, len(d), 4):
+        rows = d[y:y + 4]
+        for x in range(0, len(d[0]), 4):
+            t = []
+            for r in rows:
+                p, q, u, v = r[x:x + 4]
+                e, f, g, h = p + q, p - q, u + v, u - v
+                t.append((e + g, f + h, e - g, f - h))
+            for p, q, u, v in zip(*t):
+                e, f, g, h = p + q, p - q, u + v, u - v
+                total += abs(e + g) + abs(f + h) + abs(e - g) + abs(f - h)
+    return total // 2
+
+
+def component(p, v):
+    """the bits of one part of a vector (17.1), twice so many quarters: read_mvcomponent by the 19 probabilities p"""
+    a = abs(v) >> 1
+    if a < 8:
+        cost = bit(p[0], 0) + tree(ref.SMALLMV, p[2:9], a)
+    else:
+        cost = bit(p[0], 1) + sum(bit(p[9 + i], a >> i & 1) for i in (0, 1, 2, 4, 5, 6, 7, 8, 9)) + (bit(p[12], a >> 3 & 1) if a > 15 else 0)
+    return cost + (bit(p[1], v < 0) if a else 0)
+
+
+def component_bools(v):
+    """which of the 19 it asks, and what they say"""
+    a = abs(v) >> 1
+    if a < 8:
+        out = [(0, 0)] + [(2 + i, b) for i, b in WAYS[(tuple(ref.SMALLMV), a, 0)]]
+    else:
+        out = [(0, 1)] + [(9 + i, a >> i & 1) for i in range(10) if i != 3] + ([(12, a >> 3 & 1)] if a > 15 else [])
+    return out + ([(1, int(v < 0))] if a else [])
+
+
+class Choice:
+    """luma or chroma as one way to code it has it: J, the squared error, the bits with its mode's, those of the mode alone, the error without
+    a residue, the levels of its blocks and Y2's, its samples"""
+    def __init__(self, j, d, rate, say, bare, lev, two, rec):
+        self.j, self.d, self.rate, self.say, self.bare, self.lev, self.two, self.rec, self.mode, self.sub = j, d, rate, say, bare, lev, two, rec, None, None
+
+    def has(self):
+        return any(map(any, self.lev + [self.two]))
+
+    def without(self):
+        return Choice(None, self.bare, None, self.say, self.bare, [[0] * 16] * len(self.lev), [0] * 16, None)
+
+
+class Search:
+    """src/vp8_me.cyr's, told again: the vector of w x h samples at x, y of the source into the picture `old`"""
+    def __init__(self, g, old, x, y, w, h, coded_by, window):
+        self.g, self.old, self.x, self.y, self.w, self.h, self.by = g, old, x, y, w, h, coded_by
+        self.src = [r[x:x + w] for r in g.src[0][y:y + h]]
+        (a, b), (c, d) = window
+        self.low = max(-LONG, a, coded_by[0] - FAR + 7 & ~7), max(-LONG, c, coded_by[1] - FAR + 7 & ~7)
+        self.high = min(LONG, b, coded_by[0] + FAR & ~7), min(LONG, d, coded_by[1] + FAR & ~7)
+        self.hands = [coded_by]
+
+    def attempt(self, v, whole):
+        if any(not a <= c <= b for a, c, b in zip(self.low, v, self.high)):
+            return False
+        rate = self.g.lamm * sum(self.g.vector_bits(v, self.by)) >> 8
+        if rate >= self.j:
+            return False
+        got = self.g.predict(self.old, 0, self.x, self.y, self.w, self.h, v)
+        j = ((sad if whole else satd)(self.src, got) << 8) + rate
+        if j >= self.j:
+            return False
+        self.j, self.v = j, v
+        return True
+
+    def ring(self, step, whole):
+        r, c = self.v
+        return any([self.attempt((r + a * step, c + b * step), whole) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b])
+
+    def run(self):
+        self.j, self.v = MOST, None
+        for v in self.hands:
+            self.attempt(tuple(min(max(c + 4 & ~7, a), b) for a, c, b in zip(self.low, v, self.high)), True)
+        for _ in range(HEX):
+            r, c = self.v
+            if not any([self.attempt((r + 8 * a, c + 8 * b), True) for b, a in ((-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2))]):
+                break
+        self.ring(8, True)
+        self.j = MOST
+        self.attempt(self.v, False)
+        for step in (4, 2):
+            for _ in range(TWICE):
+                if not self.ring(step, False):
+                    break
+        return self.j, self.v
+
+
 class Judge(pic.Pictures):
-    def __init__(self, tables, decide):
+    def __init__(self, tables, decide, refs=3):
         super().__init__(tables)
-        self.decide, self.weighed, self.level_from = decide, 0, None
+        self.decide, self.many, self.weighed, self.level_from = decide, refs, 0, None
+        self.said, self.hints, self.filtered_once = (128, 32, 224, 128), {}, {}
 
     # ---- what a block costs
 
@@ -128,7 +234,7 @@ class Judge(pic.Pictures):
         return [[pic.clamp255(pred[y][x] + r[4 * y + x]) for x in range(4)] for y in range(4)]
 
     def planes_choice(self, kinds, preds, srcs, above, left, y2, mode):
-        """a prediction of whole planes, with its residue or without: (J, whether blocks have tokens, levels). above, left: 4 or 2 + 2"""
+        """a prediction of whole planes, with its residue or without: what of it a macroblock's cost is made of. above, left: 4 or 2 + 2"""
         n = len(preds[0]) // 4
         none, rate, out, dcs = 0, 0, [], []
         a, v = list(above), list(left)
@@ -153,9 +259,9 @@ class Judge(pic.Pictures):
             rate += self.block(1, ctx, 0, two)
             first = [two]
         d0 = sum(sse(p, s) for p, s in zip(preds, srcs))
-        bare = self.j(d0, mode + none)
+        bare = Choice(self.j(d0, mode + none), d0, mode + none, mode, d0, [[0] * 16] * len(out), [0] * 16, preds)
         if not any(map(any, out + first)):
-            return bare, [[0] * 16] * len(out), [[0] * 16], preds
+            return bare
         dc, ac = self.f[kinds]
         coefs = [[q * (ac if i else dc) for i, q in enumerate(lev)] for lev in out]
         if y2:
@@ -167,10 +273,9 @@ class Judge(pic.Pictures):
             x, y = 4 * (i % n), 4 * (i // n)
             for r, row in enumerate(self.back([p[x:x + 4] for p in preds[plane][y:y + 4]], c)):
                 rec[plane][y + r][x:x + 4] = row
-        full = self.j(sum(sse(p, s) for p, s in zip(rec, srcs)), mode + rate)
-        if full < bare:
-            return full, out, first, rec
-        return bare, [[0] * 16] * len(out), [[0] * 16], preds
+        d1 = sum(sse(p, s) for p, s in zip(rec, srcs))
+        full = Choice(self.j(d1, mode + rate), d1, mode + rate, mode, d0, out, first[0], rec)
+        return full if full.j < bare.j else bare
 
     def edges(self, k, n, x, y):
         p, px, py = self.planes[k], n * x, n * y
@@ -183,7 +288,7 @@ class Judge(pic.Pictures):
         keep = [bytes(p[16 * y + r][16 * x:16 * x + 16]) for r in range(16)]
         beyond = [127] * 4 if not y else [p[16 * y - 1][16 * x + 15]] * 4 if 16 * x + 16 == W else list(p[16 * y - 1][16 * x + 16:16 * x + 20])
         up, left = self.s.mbs[y - 1][x].sub if y else [0] * 16, self.s.mbs[y][x - 1].sub if x else [0] * 16
-        a, v, sub, out, d, r = self.a9[:4], self.l9[:4], [], [], 0, mode
+        a, v, sub, out, d, r, says = self.a9[:4], self.l9[:4], [], [], 0, mode, mode
         for i in range(16):
             px, py = 16 * x + 4 * (i & 3), 16 * y + 4 * (i >> 2)
             A = list(p[py - 1][px:px + 4]) if py else [127] * 4
@@ -206,6 +311,7 @@ class Judge(pic.Pictures):
                 if one[0] < best[0]:
                     best = one
             d, r = d + best[1], r + best[2]
+            says += tree(ref.BMODE, odds, best[3])
             sub.append(best[3])
             out.append(best[4])
             a[i & 3] = v[i >> 2] = int(any(best[4]))
@@ -214,49 +320,224 @@ class Judge(pic.Pictures):
                 break
         for k, row in enumerate(keep):
             p[16 * y + k][16 * x:16 * x + 16] = row
-        return (self.j(d, r), sub, out) if len(sub) == 16 and self.j(d, r) < limit else (MOST, None, None)
+        if len(sub) < 16 or self.j(d, r) >= limit:
+            return None
+        c = Choice(self.j(d, r), d, r, says, d, out, [0] * 16, None)
+        c.mode, c.sub = ref.B_PRED, sub
+        return c
 
     def intra_choice(self, m, x, y):
-        """(J of luma, its mode, its blocks' modes, levels of 16 blocks, Y2's), and (J of chroma, its mode, levels)"""
-        up, left, best, uv = bool(y), bool(x), (MOST,), (MOST,)
+        """the best luma and the best chroma from this very picture"""
+        up, left, best, uv = bool(y), bool(x), None, None
         srcs = [self.of(k, 8 * x, 8 * y, 8) for k in (1, 2)]
         for mode in range(4 if self.decide & UV else 1):
             preds = [pic.whole(mode, 8, *self.edges(k, 8, x, y), up, left) for k in (1, 2)]
-            say = tree(ref.UVMODE, self.t.kf_uvmode if self.key else self.uvp, mode)
-            j, lev, _, _ = self.planes_choice(2, preds, srcs, self.a9[4:8], self.l9[4:8], 0, say)
-            if j < uv[0]:
-                uv = (j, mode, lev)
+            c = self.planes_choice(2, preds, srcs, self.a9[4:8], self.l9[4:8], 0, tree(ref.UVMODE, self.t.kf_uvmode if self.key else self.uvp, mode))
+            c.mode = mode
+            if uv is None or c.j < uv.j:
+                uv = c
         trees = (ref.KF_YMODE, self.t.kf_ymode) if self.key else (ref.YMODE, self.yp)
         src = self.of(0, 16 * x, 16 * y, 16)
         for mode in range(4 if self.decide & Y else 1):
             pred = pic.whole(mode, 16, *self.edges(0, 16, x, y), up, left)
-            j, lev, two, _ = self.planes_choice(0, [pred], [src], self.a9[:4], self.l9[:4], 1, tree(*trees, mode))
-            if j < best[0]:
-                best = (j, mode, None, lev, two[0])
+            c = self.planes_choice(0, [pred], [src], self.a9[:4], self.l9[:4], 1, tree(*trees, mode))
+            c.mode = mode
+            if best is None or c.j < best.j:
+                best = c
         if self.decide & SUB:
-            j, sub, lev = self.subs_choice(m, x, y, tree(*trees, ref.B_PRED), best[0])
-            if j < best[0]:
-                best = (j, ref.B_PRED, sub, lev, [0] * 16)
+            best = self.subs_choice(m, x, y, tree(*trees, ref.B_PRED), best.j) or best
         return best, uv
+
+    # ---- from another picture
+
+    def predict(self, old, k, x, y, w, h, mv):
+        """w x h samples at x, y of plane k by the vector mv: out of the whole plane filtered for its fraction, which is made once"""
+        at = id(old), k, mv[0] & 7, mv[1] & 7
+        if at not in self.filtered_once:
+            H, W = len(old[k]), len(old[k][0])
+            self.filtered_once[at] = pic.predicted(old[k], -PAD, -PAD, W + 2 * PAD, H + 2 * PAD, at[2:], self.taps[self.s.version != 0])
+        rows = self.filtered_once[at]
+        x, y = x + (mv[1] >> 3) + PAD, y + (mv[0] >> 3) + PAD
+        if x < 0 or y < 0 or x + w > len(rows[0]) or y + h > len(rows):   # (a neighbour's vector may lead further out)
+            return pic.predicted(old[k], x - PAD - (mv[1] >> 3), y - PAD - (mv[0] >> 3), w, h, mv, self.taps[self.s.version != 0])
+        return [r[x:x + w] for r in rows[y:y + h]]
+
+    def skip_bits(self, b):
+        return bit(self.said[0], b)
+
+    def together(self, luma, uv, say):
+        """J of both, `say` the bools of the rest but the one that says skipped"""
+        if not luma.has() and not uv.has():
+            return self.j(luma.d + uv.d, say + self.skip_bits(1) + luma.say + uv.say)
+        return self.j(luma.d + uv.d, say + self.skip_bits(0) + luma.rate + uv.rate)
+
+    def say(self, m, around, cnt, best):
+        """what macroblock_header( ) says of the inter macroblock m, but whether it is skipped"""
+        cost = bit(self.said[1], 1) + bit(self.said[2], m.ref > 1) + (bit(self.said[3], m.ref == 3) if m.ref > 1 else 0)
+        cost += tree(ref.MVREF, [self.t.contexts[4 * cnt[i] + i] for i in range(4)], m.y)
+        if m.y == ref.NEW:
+            cost += sum(self.vector_bits(m.mv, best))
+        if m.y == ref.SPLIT:
+            cost += tree(ref.PARTITION, self.t.split, m.part)
+            for k, l, a in self.pieces(m.part, m.mvs, around):
+                cost += self.piece_bits(m.mvs[k], l, a, best)
+        return cost
+
+    def vector_bits(self, v, by):
+        out = []
+        for i in (0, 1):
+            d = v[i] - by[i]
+            if (i, d) not in self.parts_cost:   # (the frame's: `begins` forgets them)
+                self.parts_cost[i, d] = component(self.mvp[19 * i:19 * i + 19], d)
+            out.append(self.parts_cost[i, d])
+        return out
+
+    def pieces(self, part, mvs, around):
+        """each piece's first block, and the vectors on its left and above it, while mvs is filled"""
+        where, (above, left, _) = self.t.partitions[16 * part:16 * part + 16], around
+
+        def of(o, i):
+            return o.mvs[i] if o.y == ref.SPLIT else o.mv
+        for j in range(max(where) + 1):
+            k = where.index(j)
+            yield k, mvs[k - 1] if k & 3 else of(left, k + 3), mvs[k - 4] if k > 3 else of(above, k + 12)
+
+    def piece_odds(self, l, a):
+        ctx = (4 if a == (0, 0) else 3) if l == a else 2 if a == (0, 0) else 1 if l == (0, 0) else 0
+        return self.t.submv[3 * ctx:3 * ctx + 3]
+
+    def piece_bits(self, v, l, a, best=None):
+        odds = self.piece_odds(l, a)
+        how = ref.LEFT4 if v == l else ref.ABOVE4 if v == a else ref.ZERO4 if v == (0, 0) else ref.NEW4
+        return tree(ref.SUBMV, odds, how) + (sum(self.vector_bits(v, best)) if how == ref.NEW4 else 0)
+
+    def weigh(self, m, x, y, around, cnt, best):
+        """the inter macroblock m made whole: its cost, luma and chroma"""
+        old, split = self.refs[m.ref], m.y == ref.SPLIT
+        mvs = m.mvs if split else [m.mv] * 16
+        if split:
+            luma = [bytearray(16) for _ in range(16)]
+            for i, v in enumerate(mvs):
+                for r, row in enumerate(self.predict(old, 0, 16 * x + 4 * (i & 3), 16 * y + 4 * (i >> 2), 4, 4, v)):
+                    luma[4 * (i >> 2) + r][4 * (i & 3):4 * (i & 3) + 4] = bytes(row)
+        else:
+            luma = self.predict(old, 0, 16 * x, 16 * y, 16, 16, m.mv)
+        uv = [[bytearray(8) for _ in range(8)] for _ in range(2)]
+        for i, first in enumerate((0, 2, 8, 10)):
+            mv = tuple(ref.s16(pic.avg(sum(mvs[first + k][c] for k in (0, 1, 4, 5)))) & (~7 if self.s.version == 3 else ~0) for c in (0, 1))
+            for k in (0, 1):
+                for r, row in enumerate(self.predict(old, 1 + k, 8 * x + 4 * (i & 1), 8 * y + 4 * (i >> 1), 4, 4, mv)):
+                    uv[k][4 * (i >> 1) + r][4 * (i & 1):4 * (i & 1) + 4] = bytes(row)
+        a = self.planes_choice(3 if split else 0, [luma], [self.of(0, 16 * x, 16 * y, 16)], self.a9[:4], self.l9[:4], int(not split), 0)
+        b = self.planes_choice(2, uv, [self.of(k, 8 * x, 8 * y, 8) for k in (1, 2)], self.a9[4:8], self.l9[4:8], 0, 0)
+        say = self.say(m, around, cnt, best)
+        j = self.together(a, b, say)
+        if a.has() or b.has():
+            bare = self.j(a.bare + b.bare, say + self.skip_bits(1))
+            if bare <= j:
+                j, a, b = bare, a.without(), b.without()
+        return j, a, b
+
+    def inter_choice(self, x, y):
+        """(J, the macroblock, luma, chroma) of the best from the pictures before"""
+        s, out = self.s, ref.Mb()
+        around = s.mbs[y - 1][x] if y else out, s.mbs[y][x - 1] if x else out, s.mbs[y - 1][x - 1] if x and y else out
+        window = ((-(y + 1) * 128, (s.rows - y) * 128), (-(x + 1) * 128, (s.cols - x) * 128))
+        kept, seen = (MOST,), []
+
+        def beside(r):
+            m = ref.Mb()
+            m.ref = r
+            mvs, cnt = s.near(m, *around)
+            return [s.clamp(v, x, y) for v in mvs[:3]], cnt
+
+        def one(r, how, mv, mvs=None, part=None):
+            m = ref.Mb()
+            m.ref, m.y, m.mv, m.mvs, m.part = r, how, mv, mvs, part
+            return m
+        for r in range(1, self.many + 1):
+            if any(self.refs[r] is o for o in seen):
+                continue
+            seen.append(self.refs[r])
+            (best, near, next_), cnt = beside(r)
+            tries = [(ref.ZERO, (0, 0))] + [(ref.NEAREST, near)] * (near != (0, 0)) + [(ref.NEAR, next_)] * (next_ not in ((0, 0), near))
+            for how, v in tries:
+                m = one(r, how, v)
+                got = self.weigh(m, x, y, around, cnt, best)
+                if got[0] < kept[0]:
+                    kept = got[0], m, got[1], got[2]
+            look = Search(self, self.refs[r], 16 * x, 16 * y, 16, 16, best, window)
+            look.hands += [(0, 0), near, next_] + [self.hints[at] for at in ((x, y), (x + 1, y), (x, y + 1)) if at in self.hints]
+            v = look.run()[1]
+            if v not in ((0, 0), near, next_):
+                m = one(r, ref.NEW, v)
+                got = self.weigh(m, x, y, around, cnt, best)
+                if got[0] < kept[0]:
+                    kept = got[0], m, got[1], got[2]
+        if self.decide & SPLIT and (kept[2].has() or kept[3].has()):
+            r, whole = kept[1].ref, kept[1].mv
+            (best, _, _), cnt = beside(r)
+            better = False
+            for part in range(4):
+                if part == 3 and not better:
+                    break
+                where, mvs = self.t.partitions[16 * part:16 * part + 16], [None] * 16
+                for k, l, a in self.pieces(part, mvs, around):
+                    n = where.count(where[k])
+                    w, h = {8: (16, 8) if part == 0 else (8, 16), 4: (8, 8), 1: (4, 4)}[n]
+                    look = Search(self, self.refs[r], 16 * x + 4 * (k & 3), 16 * y + 4 * (k >> 2), w, h, best, window)
+                    least = (MOST,)
+                    for v in [l] + [a] * (a != l) + [(0, 0)] * (l != (0, 0) and a != (0, 0)):
+                        j = (satd(look.src, self.predict(look.old, 0, look.x, look.y, w, h, v)) << 8) + (self.lamm * self.piece_bits(v, l, a) >> 8)
+                        if j < least[0]:
+                            least = j, v
+                    look.hands += [whole, l, a]
+                    j, v = look.run()
+                    j += self.lamm * tree(ref.SUBMV, self.piece_odds(l, a), ref.NEW4) >> 8
+                    if j < least[0]:
+                        least = j, v
+                    for i in range(16):
+                        if where[i] == where[k]:
+                            mvs[i] = least[1]
+                m = one(r, ref.SPLIT, mvs[15], mvs, part)
+                got = self.weigh(m, x, y, around, cnt, best)
+                better = got[0] < kept[0]
+                if better:
+                    kept = got[0], m, got[1], got[2]
+        return kept
+
+    # ---- what the stream has
 
     def macroblock(self, m, x, y, see):
         if not x:
             self.l9 = [0] * 9
         self.a9 = self.above[x]
-        luma, chroma = self.intra_choice(m, x, y)
-        had = [c for _, c in m.blocks] or [[0] * 16] * (24 + (m.y != ref.B_PRED))
+        best = None
+        if not self.key:
+            j, best, luma, chroma = self.inter_choice(x, y)
+        if best is None or luma.has() or chroma.has():
+            a, b = self.intra_choice(m, x, y)
+            if best is None or self.together(a, b, bit(self.said[1], 0)) < j:
+                best, luma, chroma = None, a, b
+        had = (m.y, m.uv, m.sub if m.y == ref.B_PRED else None, 0) if not m.ref else (m.y, m.mv, m.mvs, m.ref)
+        want = (luma.mode, chroma.mode, luma.sub, 0) if best is None else (best.y, best.mv, best.mvs, best.ref)
+        if had != want:
+            raise Wrong('macroblock %d, %d: %s, and the best is %s' % (x, y, had, want))
         y2 = m.y not in (ref.B_PRED, ref.SPLIT)
         kinds = [1] * y2 + [0 if y2 else 3] * 16 + [2] * 8
+        had = [c for _, c in m.blocks] or [[0] * 16] * len(kinds)
         had = [[v // self.f[k][i > 0] for i, v in enumerate(c)] for k, c in zip(kinds, had)]
-        want = [luma[4]] * y2 + luma[3] + chroma[2]
-        if (m.y, m.uv) != (luma[1], chroma[1]) or m.y == ref.B_PRED and m.sub != luma[2]:
-            raise Wrong('macroblock %d, %d: modes %s %s %s, the best are %s %s %s' % (x, y, m.y, m.uv, m.sub, luma[1], chroma[1], luma[2]))
+        want = [luma.two] * y2 + luma.lev + chroma.lev
         if had != want:
             i = [a != b for a, b in zip(had, want)].index(True)
             raise Wrong('macroblock %d, %d, block %d of kind %d: levels %s, and not %s' % (x, y, i, kinds[i], had[i], want[i]))
         if m.skip != (not any(map(any, want))):
             raise Wrong('macroblock %d, %d: skip %d' % (x, y, m.skip))
         self.skips += m.skip
+        self.whom[m.ref] += 1
+        self.mvs_now[x, y] = m.mv
+        if not self.key:
+            self.modes(m, x, y, best)
         # which blocks have tokens; and how often each probability is asked
         for o in (self.a9, self.l9):
             if m.skip:
@@ -276,11 +557,33 @@ class Judge(pic.Pictures):
         self.weighed += 1
         super().macroblock(m, x, y, see)
 
+    def modes(self, m, x, y, best):
+        """how often an inter frame's own probabilities of modes and vectors are asked"""
+        if not m.ref:
+            for i, b in WAYS[(tuple(ref.YMODE), m.y, 0)]:
+                self.mode_counts[0][i][b] += 1
+            for i, b in WAYS[(tuple(ref.UVMODE), m.uv, 0)]:
+                self.mode_counts[1][i][b] += 1
+            return
+        s, out = self.s, ref.Mb()
+        around = s.mbs[y - 1][x] if y else out, s.mbs[y][x - 1] if x else out, s.mbs[y - 1][x - 1] if x and y else out
+        by = s.clamp(s.near(m, *around)[0][0], x, y)
+        new = [m.mv] if m.y == ref.NEW else []
+        if m.y == ref.SPLIT:
+            new = [m.mvs[k] for k, l, a in self.pieces(best.part, m.mvs, around) if m.mvs[k] not in (l, a, (0, 0))]
+        for v in new:
+            for c in (0, 1):
+                for i, b in component_bools(v[c] - by[c]):
+                    self.mode_counts[2][19 * c + i][b] += 1
+
     # ---- a frame
 
     def begins(self, s, key, src):
         """before its macroblocks: the probabilities that stand before it says others"""
-        self.key, self.src, self.skips = key, src, 0
+        self.key, self.src, self.skips, self.whom, self.mvs_now, self.filtered_once = key, src, 0, [0] * 4, {}, {}
+        self.mvp = list(s.mvp) if not key else list(s.t.mv)
+        self.parts_cost = {}
+        self.mode_counts = [[[0, 0] for _ in range(n)] for n in (4, 3, 38)]
         self.coef, self.yp, self.uvp = (list(s.coef), list(s.ymode), list(s.uvmode)) if not key else (list(s.t.coef), list(s.t.ymode), list(s.t.uvmode))
         self.counts = [[0, 0] for _ in self.coef]
 
@@ -291,6 +594,12 @@ class Judge(pic.Pictures):
         """s has read the frame"""
         self.f = s.factors(0)
         self.lam = self.f[0][1] ** 2 * LAMBDA >> 4
+        self.lamm = math.isqrt(self.lam << 8)
+        if key:
+            self.since = 0
+        elif (s.new_gf, s.new_arf, s.copy_gf, s.copy_arf, s.new_last) != ((1, 0, 0, 2 * (self.many > 2), 1) if self.many > 1 and self.since % GOLDEN == 0 else (0, 0, 0, 0, 1)):
+            raise Wrong('golden and altref are not as they should be')
+        self.since += 1
         self.above = [[0] * 9 for _ in range(s.cols)]
         level = s.level
         s.level = 0   # (the filter's turn comes when it is known which level is best)
@@ -304,6 +613,23 @@ class Judge(pic.Pictures):
             want = x if less > 2048 + COST[256 - flag] - COST[flag] else old
             if new != want:
                 raise Wrong('probability %d of tokens is %d and was %d; %d is worth it' % (i, new, old, want))
+        self.hints = self.mvs_now
+        if not key:
+            n = self.whom
+            want = self.odds(n[0], sum(n[1:])), self.odds(n[1], n[2] + n[3]), self.odds(n[2], n[3])
+            if (s.p_intra, s.p_last, s.p_gf) != want:
+                raise Wrong('the probabilities of who a macroblock is from are %s, not %s' % ((s.p_intra, s.p_last, s.p_gf), want))
+            self.said = (s.p_skip,) + want
+            for name, old, new, counts in (('luma modes', self.yp, s.ymode, self.mode_counts[0]), ('chroma modes', self.uvp, s.uvmode, self.mode_counts[1])):
+                best = [self.odds(*c) if sum(c) else o for c, o in zip(counts, old)]
+                less = sum(n0 * (COST[o] - COST[x]) + n1 * (COST[256 - o] - COST[256 - x]) - 2048 for (n0, n1), o, x in zip(counts, old, best))
+                if new != (best if less > 0 else old):
+                    raise Wrong('the probabilities of %s are %s and were %s: %s' % (name, new, old, best))
+            for i, ((n0, n1), old, new, flag) in enumerate(zip(self.mode_counts[2], self.mvp, s.mvp, s.t.mv_update)):
+                x = self.odds(n0, n1) & 254 or 1 if n0 + n1 else old
+                less = n0 * (COST[old] - COST[x]) + n1 * (COST[256 - old] - COST[256 - x])
+                if new != (x if less > 1792 + COST[256 - flag] - COST[flag] else old):
+                    raise Wrong('probability %d of vectors is %d and was %d; %d is best' % (i, new, old, x))
         planes = self.planes
         if auto and self.decide & LOOP:
             got = self.search(s, key, s.q * 3 >> 3 if self.level_from is None else self.level_from)
@@ -357,10 +683,10 @@ def padded(yuv, w, h, n):
     return out
 
 
-def judge(stream, yuv, decide=15, level=-1, recon=None, tables=None):
+def judge(stream, yuv, decide=ALL, level=-1, recon=None, tables=None, refs=3):
     """how many macroblocks were weighed, each as the stream has it; or Wrong. recon: what the encoder says the pictures are"""
     s = ref.Stream(tables or ref.Tables())
-    g, n = Judge(s.t, decide), 0
+    g, n = Judge(s.t, decide, refs), 0
     for f in ref.ivf_frames(stream):
         tag = int.from_bytes(f[:3], 'little')
         key = not tag & 1
@@ -405,12 +731,20 @@ def sample(seed, p, kind, k, x, y, w):
         return min(60 + (x * a + y * b >> 2) + k, 255)
     if kind == 3:     # zeros, and a sample here and there
         return mix(x, y, s + 7 * k) if mix(y, x, s) & 3 == 0 else 0
-    # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples
-    u, v = 4 * x + k * (seed % 23 - 11 >> (p > 0)) + 4096, 4 * y + k * (seed % 17 - 8 >> (p > 0)) + 4096
+    if kind == 7:     # two pictures that come and go: what golden and altref are for
+        return min(mix(x >> 1, y >> 1, s + 50 * (k in (10, 11, 14, 15, 16, 17))) + (mix(x, y, s + 7 * k) & 1), 255)
+    # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples; 5: every other piece of 8 samples a side (4 of
+    # chroma) the other way, with a little noise; 6: by whole samples, many of them
+    dx, dy = seed % 23 - 11, seed % 17 - 8
+    if kind == 5 and (x >> (3 - (p > 0))) + (y >> (3 - (p > 0))) & 1:
+        dx, dy = -dy, dx + 3
+    if kind == 6:
+        dx, dy = 4 * dx + 40, 4 * dy - 36
+    u, v = 4 * x + k * (dx >> (p > 0)) + 4096, 4 * y + k * (dy >> (p > 0)) + 4096
     i, j, f, g = u >> 5, v >> 5, u & 31, v & 31
     top = mix(i, j, s) * (32 - f) + mix(i + 1, j, s) * f
     low = mix(i, j + 1, s) * (32 - f) + mix(i + 1, j + 1, s) * f
-    return top * (32 - g) + low * g + 512 >> 10
+    return min((top * (32 - g) + low * g + 512 >> 10) + (mix(x, y, s + 7 * k) & 3 if kind == 5 else 0), 255)
 
 
 def clip(seed, w, h, kind, frames):
@@ -418,14 +752,22 @@ def clip(seed, w, h, kind, frames):
                  for y in range((h + 1) // 2 if p else h) for x in range((w + 1) // 2 if p else w))
 
 
-NAMES = 'q qstep decide level sharp parts version keyint force'.split()
-CLIPS = [   # seed, w, h, kind, frames, then NAMES
-    (1, 48, 48, 0, 2, 30, 0, 15, -1, 0, 1, 0, 0, 0), (2, 48, 48, 1, 1, 60, 0, 15, -1, 0, 1, 0, 0, 0), (3, 64, 32, 2, 2, 20, 0, 15, -1, 0, 2, 0, 0, 0),
-    (4, 33, 47, 3, 2, 45, 0, 15, -1, 3, 1, 0, 0, 0), (5, 48, 48, 4, 2, 10, 90, 15, -1, 0, 8, 0, 0, 0), (6, 1, 1, 1, 3, 0, 60, 15, -1, 0, 4, 0, 0, 0),
-    (7, 17, 80, 0, 1, 0, 0, 15, -1, 0, 1, 0, 0, 0), (8, 80, 17, 4, 1, 127, 0, 15, -1, 7, 1, 0, 0, 0), (9, 48, 48, 0, 1, 40, 0, 0, -1, 0, 1, 0, 0, 0),
-    (10, 48, 48, 0, 1, 40, 0, 1, -1, 0, 1, 0, 0, 0), (11, 48, 48, 4, 1, 40, 0, 2, -1, 0, 1, 0, 0, 0), (12, 48, 48, 0, 1, 40, 0, 4, 30, 5, 1, 0, 0, 0),
-    (13, 48, 48, 4, 1, 80, 0, 8, -1, 0, 1, 0, 0, 0), (14, 48, 32, 0, 2, 50, 0, 15, -1, 0, 1, 1, 0, 0), (15, 48, 32, 4, 2, 50, 0, 15, -1, 0, 1, 2, 0, 0),
-    (16, 48, 32, 0, 2, 50, 0, 15, 63, 0, 1, 3, 0, 0), (17, 32, 32, 1, 1, 0, 0, 15, 0, 0, 1, 0, 0, 0), (18, 64, 64, 4, 1, 25, 0, 15, -1, 1, 4, 0, 0, 0),
+NAMES = 'q qstep decide level sharp parts version keyint force refs'.split()
+CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 and less)
+    (1, 48, 48, 0, 2, 30, 0, 15, -1, 0, 1, 0, 0, 0, 1), (2, 48, 48, 1, 1, 60, 0, 15, -1, 0, 1, 0, 0, 0, 1), (3, 64, 32, 2, 2, 20, 0, 15, -1, 0, 2, 0, 0, 0, 1),
+    (4, 33, 47, 3, 2, 45, 0, 15, -1, 3, 1, 0, 0, 0, 1), (5, 48, 48, 4, 2, 10, 90, 15, -1, 0, 8, 0, 0, 0, 1), (6, 1, 1, 1, 3, 0, 60, 15, -1, 0, 4, 0, 0, 0, 1),
+    (7, 17, 80, 0, 1, 0, 0, 15, -1, 0, 1, 0, 0, 0, 1), (8, 80, 17, 4, 1, 127, 0, 15, -1, 7, 1, 0, 0, 0, 1), (9, 48, 48, 0, 1, 40, 0, 0, -1, 0, 1, 0, 0, 0, 1),
+    (10, 48, 48, 0, 1, 40, 0, 1, -1, 0, 1, 0, 0, 0, 1), (11, 48, 48, 4, 1, 40, 0, 2, -1, 0, 1, 0, 0, 0, 1), (12, 48, 48, 0, 1, 40, 0, 4, 30, 5, 1, 0, 0, 0, 1),
+    (13, 48, 48, 4, 1, 80, 0, 8, -1, 0, 1, 0, 0, 0, 1), (14, 48, 32, 0, 2, 50, 0, 15, -1, 0, 1, 1, 0, 0, 1), (15, 48, 32, 4, 2, 50, 0, 15, -1, 0, 1, 2, 0, 0, 1),
+    (16, 48, 32, 0, 2, 50, 0, 15, 63, 0, 1, 3, 0, 0, 1), (17, 32, 32, 1, 1, 0, 0, 15, 0, 0, 1, 0, 0, 0, 1), (18, 64, 64, 4, 1, 25, 0, 15, -1, 1, 4, 0, 0, 0, 1),
+    # and pictures predicted from others: textures that move, some of them in pieces (5), up to two golden pictures
+    (19, 64, 64, 5, 4, 30, 0, 63, -1, 0, 1, 0, 0, 0, 1), (20, 64, 48, 5, 4, 12, 0, 63, -1, 0, 2, 0, 0, 0, 3), (21, 48, 64, 4, 4, 50, 0, 63, -1, 0, 1, 0, 0, 0, 3),
+    (22, 48, 48, 5, 18, 70, 0, 63, -1, 0, 1, 0, 0, 0, 3), (23, 48, 48, 5, 11, 45, 0, 63, -1, 2, 1, 0, 0, 0, 2), (24, 64, 64, 5, 3, 20, 0, 31, -1, 0, 1, 0, 0, 0, 1),
+    (25, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 1, 0, 0, 3), (26, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 2, 0, 0, 3), (27, 48, 48, 5, 4, 35, 0, 63, -1, 0, 1, 3, 0, 0, 3),
+    (28, 35, 21, 5, 6, 5, 31, 63, -1, 0, 1, 0, 3, 0, 3), (29, 21, 35, 0, 5, 60, 0, 63, -1, 0, 1, 0, 0, 2, 3), (30, 48, 48, 1, 3, 100, 0, 63, -1, 0, 1, 0, 0, 0, 3),
+    (31, 48, 32, 3, 4, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3), (32, 96, 32, 6, 4, 25, 0, 63, -1, 0, 1, 0, 0, 0, 3), (33, 32, 96, 6, 4, 25, 0, 48, 20, 0, 1, 0, 0, 0, 3),
+    (34, 1, 16, 5, 4, 0, 40, 63, -1, 0, 1, 0, 0, 0, 3), (35, 48, 48, 2, 4, 90, 0, 63, -1, 0, 1, 0, 0, 0, 3), (36, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 3),
+    (37, 32, 32, 7, 20, 40, 0, 63, -1, 0, 1, 0, 0, 0, 2),
 ]
 
 
@@ -435,33 +777,37 @@ def fold(x, data):
     return x
 
 
+def pinned(c):
+    """the line of a clip: what the driver makes of it, once it has passed the judge; or why it has not"""
+    with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as d:
+        os.makedirs(d + '/build')
+        yuv = clip(*c[:5])
+        with open(d + '/build/vp8-enc.yuv', 'wb') as f:
+            f.write(yuv)
+        with open(d + '/build/vp8-enc.cfg', 'w') as f:
+            f.write(' '.join('%s=%d' % x for x in [('w', c[1]), ('h', c[2]), ('frames', c[4])] + list(zip(NAMES, c[5:]))))
+        r = subprocess.run([os.path.join(ROOT, 'build', 'drishti-vp8-enc')], cwd=d, capture_output=True, text=True)
+        if r.returncode:
+            return None, '%s: the driver says %s' % (c, r.stdout)
+        with open(d + '/build/vp8-enc.ivf', 'rb') as f, open(d + '/build/vp8-enc-recon.yuv', 'rb') as g:
+            stream, recon = f.read(), g.read()
+    try:
+        judge(stream, yuv, c[7], c[8], recon, refs=c[14])
+    except Wrong as x:
+        return None, '%s: %s' % (c, x)
+    data = b''.join(ref.ivf_frames(stream))
+    return '    ve_clip(%s, %d, %d,\n      %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), len(data), ref_s64(fold(7, data)), ref_s64(fold(7, recon))), None
+
+
 def suite():
-    import subprocess
-    import tempfile
     out = ['# tests/vp8/encoded.cyr — made by scripts/refs/vp8_enc_ref.py suite, which says what the clips are and has judged',
            '# every choice in the streams. Not to be edited. ve_clip( seed, width, height, kind, frames,',
            '# %s, the bytes of its frames,' % ', '.join(NAMES), '# x over them, x over its pictures )', 'fn ve_clips(): i64 {']
-    tables = ref.Tables()
-    for c in CLIPS:
-        with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build')) as d:
-            os.makedirs(d + '/build')
-            yuv = clip(*c[:5])
-            with open(d + '/build/vp8-enc.yuv', 'wb') as f:
-                f.write(yuv)
-            with open(d + '/build/vp8-enc.cfg', 'w') as f:
-                f.write(' '.join('%s=%d' % x for x in [('w', c[1]), ('h', c[2]), ('frames', c[4])] + list(zip(NAMES, c[5:]))))
-            r = subprocess.run([os.path.join(ROOT, 'build', 'drishti-vp8-enc')], cwd=d, capture_output=True, text=True)
-            if r.returncode:
-                raise SystemExit('%s: the driver says %s' % (c, r.stdout))
-            with open(d + '/build/vp8-enc.ivf', 'rb') as f, open(d + '/build/vp8-enc-recon.yuv', 'rb') as g:
-                stream, recon = f.read(), g.read()
-        try:
-            judge(stream, yuv, c[7], c[8], recon, tables)
-        except Wrong as x:
-            raise SystemExit('%s: %s' % (c, x))
-        data = b''.join(ref.ivf_frames(stream))
-        out.append('    ve_clip(%s, %d, %d,\n      %d);' % (', '.join(str(v) if v >= 0 else '0 - %d' % -v for v in c), len(data), ref_s64(fold(7, data)), ref_s64(fold(7, recon))))
-    return '\n'.join(out + ['    return %d;' % len(CLIPS), '}', ''])
+    with ProcessPoolExecutor(min(len(CLIPS), max((os.cpu_count() or 2) - 4, 1))) as ex:
+        got = list(ex.map(pinned, CLIPS))
+    if any(why for _, why in got):
+        raise SystemExit('\n'.join(why for _, why in got if why))
+    return '\n'.join(out + [line for line, _ in got] + ['    return %d;' % len(CLIPS), '}', ''])
 
 
 def ref_s64(v):
@@ -479,6 +825,6 @@ if __name__ == '__main__':
     with open(a[1], 'rb') as f, open(a[2], 'rb') as g:
         k = dict(x.split('=') for x in a[3:])
         try:
-            print('%d macroblocks are as they should be' % judge(f.read(), g.read(), int(k.get('decide', 15)), int(k.get('level', -1))))
+            print('%d macroblocks are as they should be' % judge(f.read(), g.read(), int(k.get('decide', ALL)), int(k.get('level', -1)), refs=int(k.get('refs', 3))))
         except Wrong as x:
             raise SystemExit('wrong: %s' % x)

@@ -1368,33 +1368,36 @@ def gate_vp8_enc(at):
     g.driven = lambda prog, wd, stream: ((['F'], now['decoded'], ''), None) if stream == b'stream' else (None, 'another stream')
     g.judged = lambda wd, stream, alone, said, asked: now['judges'] if not alone else 'nobody is to be left out'
 
-    def judge(stream, yuv, decide, level, recon, tables):
-        now['asked'] = decide, level, recon
+    def judge(stream, yuv, decide, level, recon, tables, refs):
+        now['asked'] = decide, level, recon, refs
         if now['choice']:
             raise g.choices.Wrong(now['choice'])
         return 40
     g.choices.judge = judge
-    v = g.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=9)] * 3)
+    v = g.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=25, refs=2)] * 3)
 
     def told(v=v, **k):
         now.clear()
         now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, judges=None, choice=None, asked=None,
-                        says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 keys=40 sse_y=1 sse_u=1 sse_v=1 kept=0\n'), **k)
+                        says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 inter=40 split=40 golden=40 altref=40 keys=40 sse_y=1 sse_u=1 sse_v=1 largest=100 taken=530920\n'), **k)
         return g.case(v, 'enc')[2:]
     expect(told() == ('MATCHED', '6 frames of 3 clips, 120 macroblocks judged'), 'the sound one: %s' % (told(),))
-    expect(now['asked'] == (9, -1, b''.join(pics)) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=9\n', 'as it was asked: %s' % now)
+    expect(now['asked'] == (25, -1, b''.join(pics), 2) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 refs=2\n', 'as it was asked: %s' % now)
     expect(g.everything([v])[2] == 'MATCHED', 'and enough of each kind: %s' % (g.everything([v]),))
     for what, k, why in (('no clip', dict(ffmpeg=1), 'cannot judge'), ('half a clip', dict(source=7), 'cannot judge'), ('an encoder that fails', dict(code=1), 'exit 1'),
-                         ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 kept=0\n'), 'exit 0'),
-                         ('one that takes more and more', dict(says='SUMMARY frames=2 kept=8\n'), '8 bytes more'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
+                         ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 taken=0\n'), 'exit 0'),
+                         ('one that takes a byte too many', dict(says='SUMMARY frames=2 largest=100 taken=530921\n'), 'it took 530921 bytes'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
                          ('a picture less', dict(decoded=sums[:1]), 'has 1 pictures'), ('a reconstruction less', dict(recon=pics[0]), 'the encoder 1'),
                          ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1')):
         got = told(**k)
         expect(got[0] == 'REGRESSED' and why in got[1], '%s: %s' % (what, got))
-    expect(told(v=g.Owns('own-1', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)]))[0] == 'MATCHED' and now['asked'][0] == 15, 'all that it can decide is what it decides')
+    expect(told(v=g.Owns('own-1', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)]))[0] == 'MATCHED' and now['asked'][0] == 63 and now['asked'][3] == 3, 'all that it can decide is what it decides')
+    long = dict(v=g.Owns('own-2', [g.Own('testsrc2=s=16x16', 3, 1, 60, q=7)]), source=420, recon=b''.join(pics) * 30, decoded=sums * 30, choice='it was asked',
+                says='SUMMARY frames=60 largest=100 taken=0\n')
+    expect(told(**long) == ('MATCHED', '60 frames of 1 clips, 0 macroblocks judged') and now['asked'] is None, 'a long one is not judged so: %s' % (told(**long),))
     with open(os.path.join(at, 'had-own-0'), 'w') as f:
-        f.write('{"whole": 900, "sub": 900, "bare": 99, "keys": 900, "judged": 900}')
-    expect(g.everything([v])[2:] == ('REGRESSED', 'fewer than 100 of: bare'), 'a kind that is missing: %s' % (g.everything([v]),))
+        f.write('{"whole": 900, "sub": 900, "bare": 900, "inter": 900, "split": 900, "golden": 900, "altref": 99, "keys": 900, "judged": 900}')
+    expect(g.everything([v])[2:] == ('REGRESSED', 'fewer than 100 of: altref'), 'a kind that is missing: %s' % (g.everything([v]),))
     os.remove(os.path.join(at, 'had-own-0'))
     expect(g.everything([v])[2] == 'REGRESSED', 'one that was not judged')
     expect(len(g.owns()) == g.CASES['enc'] - 1 and len({str(c) for o in g.owns() for c in o.clips}) > 450, 'as many as there are to be, and not one of them twice')

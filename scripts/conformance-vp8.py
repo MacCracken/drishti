@@ -30,9 +30,9 @@ SECTIONS:
            libvpx makes the same pictures of it, shown or not, and refers to the same ones. How many frames have the very bytes that the other
            encoder wrote is said, and in the 62 it is no fewer than when the figure was written down.
   enc      drishti's own encoder (src/vp8_enc.cyr, 0.11.5) over drawn clips of ffmpeg's sources, of every size and setting, twelve a case,
-           and over a few large ones: libvpx (every bool, and every picture with those not shown), ffmpeg and drishti's decoder have the
+           key frames and pictures predicted from one, two or three others, and over a few large ones: libvpx (every bool, and every picture with those not shown), ffmpeg and drishti's decoder have the
            encoder's reconstruction, picture for picture; the small ones are judged choice by choice too (scripts/refs/vp8_enc_ref.py: whether it
-           chose what costs least). Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
+           chose what costs least, and found each vector that its search has to find); and its memory is bounded. Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -88,7 +88,7 @@ SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
 OWN = 12         # clips a case of drishti's encoder
-JUDGED = 2800    # luma samples of a picture: up to so many each choice of a clip is judged
+JUDGED = 90      # up to so many macroblocks, each as often as pictures it may be predicted from, each choice of a clip is judged
 SAME = 1600      # frames of the 62 that drishti's writers make byte for byte again
 HURT = 60        # damaged streams a case
 THINGS = 637     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
@@ -442,6 +442,11 @@ class Own:
     def __init__(self, source, w, h, frames, **sets):
         self.source, self.w, self.h, self.frames, self.sets = source, w, h, frames, sets
 
+    def judged(self):
+        """whether it is small enough to be judged choice by choice: the judge looks for every vector again"""
+        d = self.sets.get('decide', 63)
+        return ((self.w + 15) // 16) * ((self.h + 15) // 16) * (1 + (self.frames - 1) * (self.sets.get('refs', 3) if d & 16 else 1)) <= JUDGED
+
     def __str__(self):
         return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, ' '.join('%s=%d' % x for x in self.sets.items()))
 
@@ -455,10 +460,11 @@ def own(seed):
     """one drawn clip: a third are small enough to be judged choice by choice"""
     r = random.Random('enc %d' % seed)
     w, h = [lambda: (r.randint(1, 52), r.randint(1, 52)), lambda: (r.randint(16, 200), r.randint(16, 200)), lambda: (r.randint(1, 17), r.randint(100, 300))][seed % 3]()
-    decide = r.choice((15, 15, 15, r.randint(0, 15)))
-    return Own(r.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, r.randint(1, 4),
+    decide = r.choice((63, 63, 63, 63, 31, 15, r.randint(0, 63)))
+    frames = r.choice((1, 3, 5)) if seed % 3 == 0 else r.choice((1, 3, 6, 10, 19))
+    return Own(r.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, frames, refs=r.choice((1, 2, 3, 3)),
                q=r.choice((0, 1, 5, 20, 40, 60, 90, 127, r.randint(0, 127))), qstep=r.choice((0, 0, 37)), decide=decide, level=r.choice((-1, -1, -1, 0, 63, r.randint(1, 62))),
-               sharp=r.choice((0, 0, r.randint(1, 7))), parts=r.choice((1, 1, 2, 4, 8)), version=r.choice((0, 0, 0, 1, 2, 3)), keyint=r.choice((0, 0, 1, 2)), force=r.choice((0, 0, 2)))
+               sharp=r.choice((0, 0, r.randint(1, 7))), parts=r.choice((1, 1, 2, 4, 8)), version=r.choice((0, 0, 0, 1, 2, 3)), keyint=r.choice((0, 0, 0, 1, 3)), force=r.choice((0, 0, 0, 2)))
 
 
 class Owns:
@@ -469,7 +475,7 @@ class Owns:
 def owns():
     out = [Owns('own-%d' % k, [own(s) for s in range(k * OWN, (k + 1) * OWN)]) for k in range(40)]
     for w, h, sets in ((640, 360, dict(q=20)), (1280, 720, dict(q=50, parts=8)), (1920, 1080, dict(q=90, parts=4)), (3840, 2160, dict(q=30, parts=2)), (16383, 16, dict(q=60)), (16, 16383, dict(q=60, parts=8))):
-        out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 2, **sets)]))
+        out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 3, **sets)]))
     return out
 
 
@@ -493,8 +499,10 @@ def enc_case(v, wd):
         got = {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
         if r.returncode or not last.startswith('SUMMARY frames=%d ' % c.frames):
             return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
-        if got['kept']:
-            return '%s: %d bytes more are taken behind the third picture' % (c, got['kept'])
+        # what is kept is bounded by the picture (22 bytes a luma sample of whole macroblocks), what a call works with by the frame it makes
+        most = 22 * 256 * ((c.w + 15) // 16) * ((c.h + 15) // 16) + 10 * got['largest'] + (1 << 19)
+        if got['taken'] > most:
+            return '%s: it took %d bytes of memory, and %d are the most' % (c, got['taken'], most)
         with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:
             stream, recon = f.read(), g.read()
         want = [hashlib.md5(recon[i:i + size]).hexdigest() for i in range(0, len(recon), size)]
@@ -506,10 +514,10 @@ def enc_case(v, wd):
         why = judged(wd, stream, (), said, asked)
         if why:
             return '%s: %s' % (c, why)
-        if c.w * c.h <= JUDGED:
+        if c.judged():
             with open(files['.yuv'], 'rb') as f:
                 try:
-                    small += choices.judge(stream, f.read(), c.sets.get('decide', 15), c.sets.get('level', -1), recon, tables)
+                    small += choices.judge(stream, f.read(), c.sets.get('decide', 63), c.sets.get('level', -1), recon, tables, c.sets.get('refs', 3))
                 except choices.Wrong as x:
                     return '%s: %s' % (c, x)
         for k, n in got.items():
@@ -529,9 +537,10 @@ def everything(cases):
         with open(path) as f:
             for k, n in json.load(f).items():
                 tot[k] = tot.get(k, 0) + n
-    lacks = [k for k in ('whole', 'sub', 'bare', 'keys', 'judged') if tot.get(k, 0) < 100]
+    lacks = [k for k in ('whole', 'sub', 'bare', 'inter', 'split', 'golden', 'altref', 'keys', 'judged') if tot.get(k, 0) < 100]
     return 'enc', 'enc-all', 'REGRESSED' if lacks else 'MATCHED', 'fewer than 100 of: %s' % ', '.join(lacks) if lacks else \
-        '%d macroblocks by one mode, %d of B_PRED, %d without a coefficient; %d judged' % (tot['whole'], tot['sub'], tot['bare'], tot['judged'])
+        '%d macroblocks intra by one mode, %d of B_PRED, %d by one vector, %d by several (%d from golden, %d from altref), %d without a coefficient; %d judged' % tuple(
+            tot[k] for k in ('whole', 'sub', 'inter', 'split', 'golden', 'altref', 'bare', 'judged'))
 
 
 def the_same(results):

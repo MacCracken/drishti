@@ -37,15 +37,32 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
         return v;
     }
     if (kind == 3) { return mix(x, y, s + (7 * k)) * ((mix(y, x, s) & 3) == 0); }
-    var u = (4 * x) + (k * (((seed % 23) - 11) >>> (p > 0))) + 4096;
-    var t = (4 * y) + (k * (((seed % 17) - 8) >>> (p > 0))) + 4096;
+    if (kind == 7) {
+        v = (k == 10) || (k == 11) || ((k > 13) && (k < 18));
+        v = mix(x >> 1, y >> 1, s + (50 * v)) + (mix(x, y, s + (7 * k)) & 1);
+        if (v > 255) { return 255; }
+        return v;
+    }
+    var dx = (seed % 23) - 11;
+    var dy = (seed % 17) - 8;
+    if ((kind == 5) && ((((x >> (3 - (p > 0))) + (y >> (3 - (p > 0)))) & 1) != 0)) {
+        v = dx + 3;
+        dx = 0 - dy;
+        dy = v;
+    }
+    if (kind == 6) { dx = (4 * dx) + 40; dy = (4 * dy) - 36; }
+    var u = (4 * x) + (k * (dx >>> (p > 0))) + 4096;
+    var t = (4 * y) + (k * (dy >>> (p > 0))) + 4096;
     var i = u >> 5;
     var j = t >> 5;
     u = u & 31;
     t = t & 31;
     var top = (mix(i, j, s) * (32 - u)) + (mix(i + 1, j, s) * u);
     var low = (mix(i, j + 1, s) * (32 - u)) + (mix(i + 1, j + 1, s) * u);
-    return ((top * (32 - t)) + (low * t) + 512) >> 10;
+    v = ((top * (32 - t)) + (low * t) + 512) >> 10;
+    if (kind == 5) { v = v + (mix(x, y, s + (7 * k)) & 3); }
+    if (v > 255) { return 255; }
+    return v;
 }
 fn picture(f, seed, kind, k): i64 {
     var p = 0;
@@ -54,7 +71,7 @@ fn picture(f, seed, kind, k): i64 {
         var y = 0;
         while (y < dr_frame_plane_height(f, p)) {
             var x = 0;
-            while (x < w) { dr_frame_set(f, p, x, y, sample(seed, p, kind, k, x, y, w)); x = x + 1; }
+            while (x < w) { dr_frame_set(f, p, x, y, sample(seed, p, kind, k, x, y, dr_frame_width(f))); x = x + 1; }
             y = y + 1;
         }
         p = p + 1;
@@ -76,13 +93,13 @@ fn seen(x, f): i64 {
     return x;
 }
 
-fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, bytes, sum,
+fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, refs, bytes, sum,
     pics): i64 {
     var err = 0;
     var e = vp8_encoder_new(q, decide, &err);
     var set = vp8_encoder_set_loop_filter(e, level, sharp) + vp8_encoder_set_partitions(e, parts);
     set = set + vp8_encoder_set_version(e, version) + vp8_encoder_set_key_interval(e, keyint);
-    assert_eq(set, DR_OK, "a clip's settings");
+    assert_eq(set + vp8_encoder_set_refs(e, refs), DR_OK, "a clip's settings");
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
     var x = 7;
     var y = 7;
@@ -162,6 +179,28 @@ fn costs() {
     }
     assert_eq(bad, 0, "a block's by the table and by its bools");
     assert_gt(tokens, 3000, "(most of them have some)");
+    return 0;
+}
+
+# Where a vector may point: rows and columns, each with a sign, in eighths: a macroblock's own size outside the
+# picture, no further from the one it is coded by than can be said, and no longer than 16 bits hold
+fn window(mx, my, cols, rows, row, col, a, b, c, d): i64 {
+    var m[232];   # bytes: VP8ME_SIZE
+    vp8_me_window(&m, mx, my, cols, rows, vp8_mv(row, col));
+    var ok = (load64(&m + VP8ME_LOR) == a) + (load64(&m + VP8ME_HIR) == b) + (load64(&m + VP8ME_LOC) == c);
+    ok = ok + (load64(&m + VP8ME_HIC) == d) + vp8_me_inside(&m, a, c) + vp8_me_inside(&m, b, d);
+    return ok - vp8_me_inside(&m, a - 2, c) - vp8_me_inside(&m, b + 2, d) - vp8_me_inside(&m, a, c - 2)
+    - vp8_me_inside(&m, b, d + 2);
+}
+fn windows() {
+    test_group("where a vector may point");
+    assert_eq(window(0, 0, 4, 3, 0, 0, 0 - 128, 384, 0 - 128, 512), 6, "the first macroblock of 4 x 3");
+    assert_eq(window(3, 2, 4, 3, 0, 0, 0 - 384, 128, 0 - 512, 128), 6, "the last");
+    assert_eq(window(100, 90, 200, 180, 0, 0, 0 - 2040, 2040, 0 - 2040, 2040), 6, "255 samples from none");
+    assert_eq(window(100, 90, 200, 180, 6, 0 - 6, 0 - 2040, 2048, 0 - 2048, 2040), 6, "...from another, whole samples");
+    assert_eq(window(0, 0, 1023, 1023, 32000, 32002, 29960, 32760, 29960, 32760), 6, "4,095 samples at the most");
+    var back = window(1022, 1022, 1023, 1023, 0 - 32000, 0 - 32002, 0 - 32760, 0 - 29960, 0 - 32760, 0 - 29960);
+    assert_eq(back, 6, "...and back");
     return 0;
 }
 
@@ -281,8 +320,9 @@ fn long_ones() {
     return 0;
 }
 
-# What an encoder keeps is taken with its first pictures: behind the largest frame it codes it takes no more, and what
-# it has is bounded by the picture. In a caller's allocation scope all of it is the scope's
+# What an encoder keeps is taken by the time that each of its references is another picture: behind the largest frame
+# it codes it takes no more, and what it has is bounded by the picture. In a caller's allocation scope all of it is
+# the scope's
 fn memory() {
     test_group("memory");
     var err = 0;
@@ -292,15 +332,16 @@ fn memory() {
     var len = 0;
     var rec = 0;
     var k = 0;
-    while (k < 12) {
+    while (k < 28) {
         picture(src, 5, 1 + (3 * (k & 1)), k);
-        if (k == 2) { before = dr_alloc_global_bytes() - before; Taken = dr_alloc_global_bytes(); }
-        vp8_encoder_set_q(e, k * 11);
+        if (k == 18) { before = dr_alloc_global_bytes() - before; Taken = dr_alloc_global_bytes(); }
+        vp8_encoder_set_q(e, k * 4);
         vp8_encoder_set_partitions(e, 1 << (k & 3));
         if (vp8_encoder_encode(e, src, &len, &rec, &err) == 0) { Bad = Bad + 1; }
         k = k + 1;
     }
-    assert_eq(dr_alloc_global_bytes(), Taken, "twelve frames, and nothing is taken behind the second");
+    # (golden is another picture than the last from the second frame on, and altref than golden from the seventeenth)
+    assert_eq(dr_alloc_global_bytes(), Taken, "28 frames, and nothing is taken behind the eighteenth");
     # a luma sample: 6 bytes of samples in the source and the picture the filter is tried on, 12 in four frames, 3.5 of
     # levels and records; and what does not grow with the picture, 64 KiB and more of working memory
     assert_gt(500000, before, "less than half a megabyte for 80 x 64");
@@ -362,6 +403,7 @@ fn main() {
     test_group("clips, each choice judged");
     var n = ve_clips();
     assert_eq(Clips, n, "as many as there are");
+    windows();
     refusals();
     long_ones();
     memory();

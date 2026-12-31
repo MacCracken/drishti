@@ -1,0 +1,304 @@
+# @public — drishti VP8: THE ENCODER'S INTER MACROBLOCKS (0.11.5): which picture each is predicted from, by which
+# vector or vectors, or whether it is better an intra one (src/vp8_enc.cyr has the frame, and what a cost is).
+#
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on the whole of VP8 before it and on src/vp8_enc.cyr.
+# Every symbol carries the vp8_ prefix.
+#
+# HOW A MACROBLOCK IS DECIDED. Each choice is made whole, luma and chroma, as a decoder makes it, and weighed by its
+# error and by what its record's bools (vp8_write_mb) and its tokens cost; or without its tokens, as a skipped one,
+# where that is not worse. The later one is taken only where it costs strictly less. In this order:
+#   1. from the last picture, then golden, then altref, as many as are asked for (vp8_encoder_set_refs), but none that
+#      is the same picture as one before it: no motion; the nearest vector and the near one of its neighbours (16.3),
+#      if it is another than those before it; and a new one, the search's (src/vp8_me.cyr), begun at the one it would
+#      be coded by, at no motion, at those two and at the last frame's vectors here, on the right and below;
+#   2. where the best so far has tokens, and VP8ENC_DECIDE_SPLIT: from its picture in two halves one above the other, in
+#      two side by side, in quarters, and where the quarters were better, in sixteen blocks (16.4). Each piece has the
+#      vector on its left, the one above, none or a new one, by the transformed differences of its prediction; its own
+#      search begins at the macroblock's vector, at the one it would be coded by, on its left and above;
+#   3. where the best so far has tokens: as an intra one, its luma and its chroma mode chosen as on a key frame.
+
+# What the bools of the record at work cost (19.3), as those of a macroblock that is not skipped
+fn vp8_enc_say(e): i64 {
+    var w = load64(e + VP8E_WHOLE);
+    var m = load64(e + VP8E_MB);
+    var cols = load64(w + VP8F_COLS);
+    var above = m - ((cols + 1) * VP8MB_SIZE);
+    store8(m + VP8MB_SKIP, 0);
+    vp8_write_mb(vp8_enc_ask(e), load64(w + VP8F_STATE), m, above, m - VP8MB_SIZE, above - VP8MB_SIZE,
+      load64(w + VP8F_MAP), load64(e + VP8E_X), load64(e + VP8E_Y), cols, load64(w + VP8F_ROWS));
+    return vp8_enc_told(e);
+}
+# J of the choices luma and chroma together, the rest of their bools costing `say`
+fn vp8_enc_sum(e, luma, chroma, say): i64 {
+    var sse = load64(luma + VP8C_SSE) + load64(chroma + VP8C_SSE);
+    if ((load64(luma + VP8C_HAS) | load64(chroma + VP8C_HAS)) == 0) {
+        return vp8_enc_cost(e, sse, vp8_enc_skipped(e, say) + load64(luma + VP8C_SAY) + load64(chroma + VP8C_SAY));
+    }
+    return vp8_enc_cost(e, sse, say + load64(luma + VP8C_RATE) + load64(chroma + VP8C_RATE));
+}
+# `say` of a macroblock that is skipped
+fn vp8_enc_skipped(e, say): i64 {
+    var p = load64(load64(e + VP8E_WHOLE) + VP8F_STATE) + VP8S_P_SKIP;
+    return say - vp8_cost0(p) + vp8_cost1(p);
+}
+# The record at work as a choice: made and weighed against the best one so far, whose place it takes if it costs less.
+# c: vp8_enc_macroblocks' choices
+fn vp8_enc_p_weigh(e, c): i64 {
+    var d = load64(e + VP8E_DEC);
+    var m = load64(e + VP8E_MB);
+    var luma = c + VP8C_SIZE;
+    var chroma = c + (3 * VP8C_SIZE);
+    var s = load64(e + VP8E_SCR);
+    var rec = load64(d + VP8D_REFS);
+    vp8_dec_predict(d, rec, m, load64(e + VP8E_X), load64(e + VP8E_Y), 0, 0);
+    vp8_enc_luma(e, load8(m + VP8MB_YMODE) != VP8_SPLITMV, 0, luma);
+    vp8_enc_chroma(e, 0, chroma);
+    var say = vp8_enc_say(e);
+    var j = vp8_enc_sum(e, luma, chroma, say);
+    if ((load64(luma + VP8C_HAS) | load64(chroma + VP8C_HAS)) != 0) {
+        var bare = vp8_enc_cost(e, load64(luma + VP8C_BARE) + load64(chroma + VP8C_BARE), vp8_enc_skipped(e, say));
+        if (bare <= j) {
+            j = bare;
+            store64(luma + VP8C_HAS, 0);
+            store64(chroma + VP8C_HAS, 0);
+            if (j < load64(e + VP8E_KEEPJ)) {
+                vp8_dec_predict(d, rec, m, load64(e + VP8E_X), load64(e + VP8E_Y), 0, 0);
+            }
+        }
+    }
+    if (j >= load64(e + VP8E_KEEPJ)) { return 0; }
+    store64(e + VP8E_KEEPJ, j);
+    dr_copy(s + VP8ES_KEEP, m, VP8MB_SIZE);
+    vp8_enc_samples(e, 1, s + VP8ES_KY, 0);
+    vp8_enc_samples(e, 2, s + VP8ES_KUV, 0);
+    vp8_enc_change(c, luma);
+    vp8_enc_change(c + (2 * VP8C_SIZE), chroma);
+    return 1;
+}
+# the choice two takes the place of one, which keeps the levels' buffer that is free now
+fn vp8_enc_change(one, two): i64 {
+    var lev = load64(one + VP8C_LEV);
+    dr_copy(one, two, VP8C_SIZE);
+    return store64(two + VP8C_LEV, lev);
+}
+
+# The search for a block of w x h samples at x, y of the macroblock, in the picture r, coded by the vector best: what it
+# needs but for where it begins
+fn vp8_enc_p_look(e, r, best, x, y, w, h): i64 {
+    var m = load64(e + VP8E_SCR) + VP8ES_ME;
+    var whole = load64(e + VP8E_WHOLE);
+    var d = load64(e + VP8E_DEC);
+    var at = e + VP8E_PLANES;
+    var mx = load64(e + VP8E_X);
+    var my = load64(e + VP8E_Y);
+    store64(m + VP8ME_SS, load64(at + 24));
+    store64(m + VP8ME_SRC, load64(at + 16) + (y * load64(at + 24)) + (x * 2));
+    store64(m + VP8ME_RS, load64(at + 8));
+    store64(m + VP8ME_TO, load64(at) + (y * load64(at + 8)) + (x * 2));
+    store64(m + VP8ME_REF, dr_frame_plane_ptr(load64(d + VP8D_REFS + (r * 8)), 0));
+    store64(m + VP8ME_PW, load64(whole + VP8F_COLS) * 16);
+    store64(m + VP8ME_PH, load64(whole + VP8F_ROWS) * 16);
+    store64(m + VP8ME_X, (mx * 16) + x);
+    store64(m + VP8ME_Y, (my * 16) + y);
+    store64(m + VP8ME_W, w);
+    store64(m + VP8ME_H, h);
+    store64(m + VP8ME_VERSION, load64(e + VP8E_VERSION));
+    store64(m + VP8ME_WORK, load64(d + VP8D_WORK) + (VP8TK_COEFS * 2));
+    store64(m + VP8ME_LAM, load64(e + VP8E_LAMM));
+    store64(m + VP8ME_COST, load64(e + VP8E_MVS));
+    store64(m + VP8ME_N, 0);
+    vp8_me_window(m, mx, my, load64(whole + VP8F_COLS), load64(whole + VP8F_ROWS), best);
+    vp8_me_hand(m, best);
+    return m;
+}
+# vp8_find_near for the macroblock at work and the picture r; near [ 0 ] to [ 2 ] clamped (16.3)
+fn vp8_enc_p_near(e, r, near, cnt): i64 {
+    var w = load64(e + VP8E_WHOLE);
+    var m = load64(e + VP8E_MB);
+    var cols = load64(w + VP8F_COLS);
+    var rows = load64(w + VP8F_ROWS);
+    var above = m - ((cols + 1) * VP8MB_SIZE);
+    vp8_find_near(above, m - VP8MB_SIZE, above - VP8MB_SIZE, load64(w + VP8F_STATE) + VP8S_SIGN, r, near, cnt);
+    var i = 0;
+    while (i < 3) {
+        var v = load64(near + (i * 8));
+        store64(near + (i * 8), vp8_clamp_mv(v, load64(e + VP8E_X), load64(e + VP8E_Y), cols, rows));
+        i = i + 1;
+    }
+    return 0;
+}
+# whether golden or altref, r, is another picture than those before it
+fn vp8_enc_p_other(e, r): i64 {
+    var refs = load64(e + VP8E_DEC) + VP8D_REFS;
+    var i = 1;
+    while (i < r) {
+        if (load64(refs + (i * 8)) == load64(refs + (r * 8))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# Step 1: by one vector
+fn vp8_enc_p_whole(e, c): i64 {
+    var m = load64(e + VP8E_MB);
+    var w = load64(e + VP8E_WHOLE);
+    var cols = load64(w + VP8F_COLS);
+    var x = load64(e + VP8E_X);
+    var y = load64(e + VP8E_Y);
+    var hints = load64(e + VP8E_HINTS) + (((y * cols) + x) * 4);
+    var near[32];   # bytes: 4 i64
+    var cnt[32];
+    var r = 1;
+    while (r <= load64(e + VP8E_REFS)) {
+        if (vp8_enc_p_other(e, r) != 0) {
+            vp8_enc_p_near(e, r, &near, &cnt);
+            var one = load64(&near + 8);
+            var two = load64(&near + 16);
+            store8(m + VP8MB_REF, r);
+            store8(m + VP8MB_YMODE, VP8_ZEROMV);
+            store32(m + VP8MB_MV, 0);
+            vp8_enc_p_weigh(e, c);
+            if (one != 0) {
+                store8(m + VP8MB_YMODE, VP8_NEARESTMV);
+                store32(m + VP8MB_MV, one);
+                vp8_enc_p_weigh(e, c);
+            }
+            if ((two != 0) && (two != one)) {
+                store8(m + VP8MB_YMODE, VP8_NEARMV);
+                store32(m + VP8MB_MV, two);
+                vp8_enc_p_weigh(e, c);
+            }
+            var me = vp8_enc_p_look(e, r, load64(&near), 0, 0, 16, 16);
+            vp8_me_hand(me, 0);
+            vp8_me_hand(me, one);
+            vp8_me_hand(me, two);
+            vp8_me_hand(me, load32(hints));
+            if (x < (cols - 1)) { vp8_me_hand(me, load32(hints + 4)); }
+            if (y < (load64(w + VP8F_ROWS) - 1)) { vp8_me_hand(me, load32(hints + (cols * 4))); }
+            vp8_me_search(me);
+            var v = vp8_mv(load64(me + VP8ME_ROW), load64(me + VP8ME_COL));
+            if ((v != 0) && (v != one) && (v != two)) {
+                store8(m + VP8MB_YMODE, VP8_NEWMV);
+                store32(m + VP8MB_MV, v);
+                vp8_enc_p_weigh(e, c);
+            }
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+# Of a piece with the vectors l on its left and a above it: what it costs to have v, by the search me: its prediction's
+# transformed differences, and the bools that say it is one of the three that need no vector
+fn vp8_enc_p_known(e, me, v, l, a): i64 {
+    vp8_predict(load64(me + VP8ME_TO), load64(me + VP8ME_REF), load64(me + VP8ME_RS), load64(me + VP8ME_PW),
+      load64(me + VP8ME_PH), load64(me + VP8ME_X), load64(me + VP8ME_Y), load64(me + VP8ME_W), load64(me + VP8ME_H), v,
+      load64(me + VP8ME_VERSION), load64(me + VP8ME_WORK));
+    var far = dr_satd(load64(me + VP8ME_SRC), load64(me + VP8ME_SS), load64(me + VP8ME_TO), load64(me + VP8ME_RS),
+      load64(me + VP8ME_W), load64(me + VP8ME_H), DR_MOST);
+    vp8_write_submv(vp8_enc_ask(e), 0, v, l, a, 0);
+    return (far << 8) + ((load64(e + VP8E_LAMM) * vp8_enc_told(e)) >> 8);
+}
+# The partition `part` of the macroblock at work (16.4): each piece's vector into its record. whole: the macroblock's
+# best vector; best: the one that new ones are coded by
+fn vp8_enc_p_pieces(e, part, r, whole, best): i64 {
+    var m = load64(e + VP8E_MB);
+    var left = m - VP8MB_SIZE;
+    var above = m - ((load64(load64(e + VP8E_WHOLE) + VP8F_COLS) + 1) * VP8MB_SIZE);
+    var mvs = m + VP8MB_MVS;
+    var pieces = 2;
+    var wide = 4;   # a piece's blocks across and down
+    var high = 4;
+    if (part == 0) { high = 2; }
+    if (part == 1) { wide = 2; }
+    if (part == 2) { pieces = 4; wide = 2; high = 2; }
+    if (part == 3) { pieces = 16; wide = 1; high = 1; }
+    var j = 0;
+    while (j < pieces) {
+        var k = vp8_piece_block(part, j);
+        var l = 0;
+        var a = 0;
+        if ((k & 3) == 0) { l = vp8_block_mv(left, k + 3); } else { l = load32(mvs + (k * 4) - 4); }
+        if (k < 4) { a = vp8_block_mv(above, k + 12); } else { a = load32(mvs + (k * 4) - 16); }
+        var me = vp8_enc_p_look(e, r, best, (k & 3) * 4, (k >> 2) * 4, wide * 4, high * 4);
+        var v = l;
+        var least = vp8_enc_p_known(e, me, l, l, a);
+        var one = 0;
+        if (a != l) {
+            one = vp8_enc_p_known(e, me, a, l, a);
+            if (one < least) { least = one; v = a; }
+        }
+        if ((l != 0) && (a != 0)) {
+            one = vp8_enc_p_known(e, me, 0, l, a);
+            if (one < least) { least = one; v = 0; }
+        }
+        vp8_me_hand(me, whole);
+        vp8_me_hand(me, l);
+        vp8_me_hand(me, a);
+        one = vp8_me_search(me) + ((load64(e + VP8E_LAMM) * vp8_enc_p_new(e, l, a)) >> 8);
+        if (one < least) { v = vp8_mv(load64(me + VP8ME_ROW), load64(me + VP8ME_COL)); }
+        var y = 0;
+        while (y < high) {
+            var x = 0;
+            while (x < wide) { store32(mvs + ((k + (y * 4) + x) * 4), v); x = x + 1; }
+            y = y + 1;
+        }
+        j = j + 1;
+    }
+    store8(m + VP8MB_PART, part);
+    store8(m + VP8MB_YMODE, VP8_SPLITMV);
+    store8(m + VP8MB_REF, r);
+    return store32(m + VP8MB_MV, load32(mvs + 60));
+}
+# what it costs to say that a piece's vector is a new one, without it
+fn vp8_enc_p_new(e, l, a): i64 {
+    var odds = vp8_submv_odds(l, a);
+    var three[8];   # bytes: 3 probabilities
+    store64(&three, odds);
+    var i = 0;
+    var sum = 0;
+    while (i < 3) { sum = sum + vp8_cost1(&three + i); i = i + 1; }
+    return sum;
+}
+# Step 2: by several
+fn vp8_enc_p_split(e, c): i64 {
+    var keep = load64(e + VP8E_SCR) + VP8ES_KEEP;
+    var r = load8(keep + VP8MB_REF);
+    var whole = load32(keep + VP8MB_MV);
+    var near[32];
+    var cnt[32];
+    vp8_enc_p_near(e, r, &near, &cnt);
+    var part = 0;
+    var better = 0;
+    while (part < (3 + better)) {
+        vp8_enc_p_pieces(e, part, r, whole, load64(&near));
+        better = vp8_enc_p_weigh(e, c);
+        part = part + 1;
+        if (part != 3) { better = 0; }
+    }
+    return 0;
+}
+
+# The macroblock at work, of an inter frame
+fn vp8_enc_p_mb(e, c): i64 {
+    var s = load64(e + VP8E_SCR);
+    var m = load64(e + VP8E_MB);
+    var state = load64(load64(e + VP8E_WHOLE) + VP8F_STATE);
+    var chroma = c + (2 * VP8C_SIZE);
+    store64(e + VP8E_KEEPJ, VP8ENC_MOST);
+    vp8_enc_p_whole(e, c);
+    var has = load64(c + VP8C_HAS) | load64(chroma + VP8C_HAS);
+    if ((has != 0) && ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_SPLIT) != 0)) { vp8_enc_p_split(e, c); }
+    if ((load64(c + VP8C_HAS) | load64(chroma + VP8C_HAS)) != 0) {
+        var y = c + (4 * VP8C_SIZE);
+        var uv = c + (6 * VP8C_SIZE);
+        vp8_enc_intra(e, y, uv, VP8ES_KY2, VP8ES_KUV2);
+        var j = vp8_enc_sum(e, y, uv, vp8_cost0(state + VP8S_P_INTRA) + vp8_cost0(state + VP8S_P_SKIP));
+        if (j < load64(e + VP8E_KEEPJ)) { return vp8_enc_is_intra(e, 0, y, uv); }
+    }
+    dr_copy(m, s + VP8ES_KEEP, VP8MB_SIZE);
+    vp8_enc_samples(e, 1, s + VP8ES_KY, 1);
+    vp8_enc_samples(e, 2, s + VP8ES_KUV, 1);
+    var split = load8(m + VP8MB_YMODE) == VP8_SPLITMV;
+    vp8_enc_one(e, 3 + split);
+    return vp8_enc_kept(e, load64(e + VP8E_X), load64(e + VP8E_Y), 1 - split, c, chroma);
+}
