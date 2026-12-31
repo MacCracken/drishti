@@ -2,7 +2,10 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.11.4] - 2026-12-31
+
+**VP8 and VP9 are hardened, and fast enough to use.** Over all of libvpx's own streams each decoder takes less than 1.5 times the CPU time of libvpx
+without its SIMD, one thread, which is the bar set for them. Their memory is bounded by a proof, and streams that nobody had judged are judged now.
 
 ### Added
 
