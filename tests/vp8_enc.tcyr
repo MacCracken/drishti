@@ -518,6 +518,46 @@ fn defaults() {
 }
 # A frame whose first partition may be of so many bytes and no more, or a token partition: it is coded with less in it
 # until it fits, and still decodes to what the encoder says
+fn odds() {
+    test_group("which probabilities are sent");
+    var p[4];        # bytes
+    var counts[32];  # bytes: 4 pairs of 32 bits
+    var even[4];     # bytes: flags at even odds
+    store32(&p, 0x80808080);
+    store32(&even, 0x80808080);
+    store32(&counts, 0); store32(&counts + 4, 1000);          # all ones
+    store32(&counts + 8, 1000); store32(&counts + 12, 0);     # all zeros
+    store32(&counts + 16, 0); store32(&counts + 20, 0);       # none at all
+    store32(&counts + 24, 3); store32(&counts + 28, 1);       # four: what they save is not what sending costs
+    vp8_enc_better_odds(&p, &counts, 4, &even, 1792, 1, 1);
+    assert_eq(load32(&p), 0x8080FE01, "a vector's: 1 and not 0; an even one; and two stay as they were");
+    store32(&p, 0x80404080);
+    vp8_enc_better_odds(&p, &counts, 4, 0, 2048, 0, 1);
+    assert_eq(load32(&p), 0xC040FF01, "all of them together: but one that nothing was coded by stays");
+    store32(&p, 0x80808080);
+    vp8_enc_better_odds(&p, &counts, 2, &even, 1792, 0, 200);
+    assert_eq(load32(&p), 0x80808080, "and none where a bit that says one weighs 200 times what it saves");
+    return 0;
+}
+
+# no level under 0 or over 63 is tried, whatever it would leave
+fn beyond() {
+    test_group("the filter's levels");
+    var err = 0;
+    var src = dr_frame_new(32, 32, 3, 1, 1, 8, 0, &err);
+    picture(src, 5, 4, 0);
+    var e = vp8_encoder_new(60, VP8ENC_DECIDE_ALL, &err);
+    var len = 0;
+    var rec = 0;
+    vp8_encoder_encode(e, src, &len, &rec, &err);
+    store64(load64(e + VP8E_DEC) + VP8D_REFS, rec);   # (what the levels are tried on is a frame's reconstruction)
+    assert_gt(VP8ENC_MOST, vp8_enc_behind(e, 0), "0 leaves an error");
+    assert_gt(VP8ENC_MOST, vp8_enc_behind(e, 63), "63 does");
+    assert_eq(vp8_enc_behind(e, 0 - 1), VP8ENC_MOST, "-1 does not");
+    assert_eq(vp8_enc_behind(e, 64), VP8ENC_MOST, "nor 64");
+    return 0;
+}
+
 fn long_ones() {
     test_group("partitions that are too long");
     var err = 0;
@@ -625,11 +665,13 @@ fn memory() {
 var Taken = 0;
 var Small = 0;   # a picture for the sweep
 
-fn oom_op(a): i64 {
+# how: 0 two token partitions; 1 one, which grows; 2 two that grow, behind a first partition that is too long
+fn oom_op(how): i64 {
     var err = 0;
-    var e = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
+    var e = vp8_encoder_new(30 * (how == 0), VP8ENC_DECIDE_ALL, &err);
     if (e == 0) { return err; }
-    vp8_encoder_set_partitions(e, 2);
+    vp8_encoder_set_partitions(e, 2 - (how == 1));
+    if (how == 2) { store64(load64(e + VP8E_WHOLE) + VP8F_FIRST, 20); }
     var len = 0;
     var rec = 0;
     var k = 0;
@@ -650,6 +692,16 @@ fn oom() {
     var n = 0;
     assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure is DR_ERR_OOM, and stays");
     assert_gt(n, 40, "...over every allocation of two frames");
+    var loud = dr_frame_new(48, 48, 3, 1, 1, 8, 0, &err);
+    picture(loud, 5, 1, 0);
+    Small = loud;
+    var more = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 1, &more), 0, "nor is a token partition cut short that has no room to grow");
+    var len = 0;
+    var rec = 0;
+    vp8_encoder_encode(vp8_encoder_new(0, VP8ENC_DECIDE_ALL, &err), loud, &len, &rec, &err);
+    assert_gt(len, 2560, "...where it has to, twice: it begins with 1024 bytes, and doubles");
+    assert_eq(dr_alloc_sweep(&oom_op, 2, &more), 0, "nor one behind a first partition that is too long");
     return 0;
 }
 
@@ -670,6 +722,8 @@ fn main() {
     refusals();
     defaults();
     long_ones();
+    odds();
+    beyond();
     memory();
     oom();
     assert_eq(Bad, 0, "every picture is what drishti's decoder makes");
