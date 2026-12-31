@@ -28,8 +28,17 @@ Transcribed from the TEXTS, never from drishti's Cyrius:
 
 Every known answer tests/vpx_bool.tcyr pins is ASSERTED here; 2000 random flushed streams are asserted to decode clean
 with at least one bit of BoolMaxBits to spare (the module header's 8 * len - 8 >= S + 1).
+
+The DRAWN streams (0.11.4) are the encoder's bytes, and where the decoder stands in them, for a series of bools that
+this file and the suite draw alike from one generator. The encoder is judged twice: against the RFC's, above, and
+against what an arithmetic coder is, one exact number (exact(), below), which has no carry to forget.
 """
 import random
+import re
+import sys
+
+
+CARRIES = []     # of every carry, the bytes of 255 that it went over
 
 
 def encode(syms):
@@ -43,6 +52,7 @@ def encode(syms):
             out[i] = 0
             i -= 1
         out[i] += 1
+        CARRIES.append(len(out) - 1 - i)
 
     for prob, b in syms:
         split = 1 + (((rng - 1) * prob) >> 8)
@@ -128,6 +138,117 @@ def run(data, probs):
     return d, bits
 
 
+def exact(syms):
+    """The same bytes with no carry anywhere: the bottom of the interval as one whole number, a bit longer with every
+    shift, whose first bit is the first byte's top one; cut to the bytes that the RFC's flush leaves."""
+    low, rng, shifts = 0, 255, 0
+    for prob, b in syms:
+        split = 1 + (((rng - 1) * prob) >> 8)
+        if b:
+            low += split
+            rng -= split
+        else:
+            rng = split
+        while rng < 128:
+            rng <<= 1
+            low <<= 1
+            shifts += 1
+    n = (shifts // 8 - 2 if shifts >= 24 else 0) + 4      # a byte for the 24th shift and every eighth from there on, and 4
+    return (low << (8 * n - 8 - shifts)).to_bytes(n, 'big')
+
+
+M64 = (1 << 64) - 1
+
+
+class Draw:
+    """The generator that the suite draws with, too."""
+
+    def __init__(self):
+        self.x = 88172645463325252
+
+    def __call__(self, n):
+        x = self.x
+        x ^= (x << 13) & M64
+        x ^= x >> 7
+        x ^= (x << 17) & M64
+        self.x = x
+        return (x >> 20) % n
+
+
+def drawn():
+    """What tests/vpx_bool.tcyr's test_vbool_drawn has: a sum over 800 streams' bytes, and one over what the decoder
+    says at every bool of them cut short or not: the bool, its place, and whether only zeros are left.
+
+    A carry needs 16 ones in a row below the last byte, which bools at random come to once in some 100,000 bytes. So
+    the bools of every fourth stream are read out of bytes with runs of zeros in them: the interval lies about such a
+    number, from ..FF FF FF to ..00 00 00, until a bool or the flush takes it over."""
+    draw = Draw()
+    enc = dec = 0xCBF29CE484222325
+    zeros = faults = total = 0
+
+    def add(h, v):
+        return ((h ^ (v & M64)) * 0x100000001B3) & M64
+
+    CARRIES.clear()
+    for i in range(800):
+        syms = []
+        target = None
+        if i % 4 == 3:
+            target = bytearray(40)
+            run = 0
+            for k in range(40):
+                v = draw(256)
+                if run > 0:
+                    run -= 1
+                    v = 0
+                elif draw(4) == 0:
+                    run = 2 + draw(5)
+                target[k] = v
+            target[0] &= 127                              # (255 would be above every range)
+            target = Vp9Bool(bytes(target))
+        for _ in range(draw(300)):
+            p = draw(256)
+            if i % 4 == 1:
+                p = (0, 1, 254, 255)[p & 3]               # few shifts, or many at once
+            b = draw(2)
+            if i % 4 == 2:
+                b = 1 if draw(256) >= p else 0            # as likely as it says it is
+            if target:
+                b = 0 if target.has_error() else target.read_bool(p)
+            syms.append((p, b))
+        out = encode(syms)
+        assert out == exact(syms), i
+        total += len(out)
+        for v in out:
+            enc = add(enc, v)
+        enc = add(enc, len(out))
+        data = out + bytes(draw(20)) if draw(2) else out[:draw(len(out) + 1)]
+        if draw(4) == 0 and len(data):                    # one more bit somewhere, often in what is only padding
+            k = draw(8 * len(data))
+            data = bytearray(data)
+            data[k >> 3] |= 128 >> (k & 7)
+            data = bytes(data)
+        d = Vp9Bool(data)
+        whole = int.from_bytes(data, 'big')
+        for p, _ in syms:
+            if d.has_error():
+                break
+            b = d.read_bool(p)
+            pos, rest = len(data), 0
+            if not d.has_error():
+                pos = min(len(data), 2 + (d.shifts >> 3))
+                rest = 1 if whole & ((1 << (8 * len(data) - 8 - d.shifts)) - 1) == 0 else 0
+            zeros += rest
+            dec = add(dec, b | (rest << 1) | (pos << 2))
+        faults += d.has_error()
+    runs = [CARRIES.count(k) for k in range(max(CARRIES) + 1)]
+    print('carries in them over 0, 1, 2 ... bytes of 255:', runs)
+    assert len(runs) >= 3 and min(runs[:3]) > 0
+    print('800 drawn streams: %d bytes, sum %#x; the decoder in them %#x; only zeros left %d times, past the end %d'
+          % (total, enc, dec, zeros, faults))
+    return total, enc, dec, zeros, faults
+
+
 def main():
     probs = [p for p, _ in SYMS]
     want = [b for _, b in SYMS]
@@ -164,6 +285,10 @@ def main():
         spare = min(spare, 8 * len(st) - 8 - d.shifts)
     assert spare >= 1
     print('2000 random flushed streams decode clean; fewest spare bits', spare)
+    want = drawn()
+    suite = open(sys.path[0] + '/../../tests/vpx_bool.tcyr').read()
+    pinned = [int(v, 0) for v in re.findall(r'assert_eq\(\w+, (\w+), "drawn: ', suite)]
+    assert pinned == list(want), ('the suite has', pinned)
 
 
 if __name__ == '__main__':

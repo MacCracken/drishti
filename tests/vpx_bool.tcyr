@@ -1,6 +1,6 @@
 # tests/vpx_bool.tcyr — the boolean arithmetic coder that VP8 and VP9 share (RFC 6386 7.3; VP9 9.2), decoder and
-# encoder: round trips, hand-computed known answers, truncation and bounds faults, and the end of the buffer at VP9
-# 9.2's BoolMaxBits. What a VP8 stream's bools are is tests/vp8.tcyr's.
+# encoder: round trips, known answers by hand and of 800 drawn streams (scripts/refs/vbool_end_ref.py), truncation and
+# bounds faults, and the end of the buffer at VP9 9.2's BoolMaxBits. What a VP8 stream's bools are is tests/vp8.tcyr's.
 include "src/main.cyr"
 
 # Zero-fill n bytes at b (alloc() does not guarantee zeroed memory).
@@ -427,6 +427,300 @@ fn test_vbool_large() {
     return 0;
 }
 
+# A generator that scripts/refs/vbool_end_ref.py draws the same numbers with, below n
+var Draw_x[1];   # 8 bytes
+fn draw(n): i64 {
+    var x = load64(&Draw_x);
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    store64(&Draw_x, x);
+    return (x >> 20) % n;
+}
+# one more number in an FNV-1a sum
+fn fx_sum(h, v): i64 { return (h ^ v) * 0x100000001B3; }
+
+# 800 series of bools: the bytes that the encoder makes of them, and where the decoder stands at every bool of those
+# streams, which are cut short, or have zeros behind them, or a bit that is not theirs. The bools of every fourth are
+# read out of bytes with runs of zeros in them: that is where carries come from, over none, one and more bytes of 255
+# (the reference counts them). The reference is the RFC's encoder and, for it has no carry to forget, the same as one
+# exact number; the decoder's is VP9 9.2 a bit at a time.
+fn test_vbool_drawn() {
+    test_group("vbool: 800 drawn streams");
+    var probs = alloc(300);
+    var bits = alloc(300);
+    var data = alloc(1024);
+    var target = alloc(40);
+    store64(&Draw_x, 88172645463325252);
+    var bytes = 0;
+    var enc = 0xCBF29CE484222325;
+    var dec = 0xCBF29CE484222325;
+    var zeros = 0;
+    var faults = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 800) {
+        var k = 0;
+        if ((i & 3) == 3) {
+            var run = 0;
+            while (k < 40) {
+                var v = draw(256);
+                if (run > 0) { run = run - 1; v = 0; }
+                elif (draw(4) == 0) { run = 2 + draw(5); }
+                store8(target + k, v);
+                k = k + 1;
+            }
+        }
+        store8(target, load8(target) & 127);   # (255 would be above every range)
+        var t = vbool_dec_init(target, 40);
+        var n = draw(300);
+        var e = vbool_enc_init(16);
+        k = 0;
+        while (k < n) {
+            var p = draw(256);
+            if ((i & 3) == 1) { p = load8("\x00\x01\xFE\xFF" + (p & 3)); }
+            var b = draw(2);
+            if ((i & 3) == 2) { b = (draw(256) >= p); }
+            if ((i & 3) == 3) { b = vbool_dec_bool(t, p); }
+            store8(probs + k, p);
+            store8(bits + k, b);
+            bad = bad + (vbool_enc_bool(e, p, b) != DR_OK);
+            k = k + 1;
+        }
+        var len = vbool_enc_flush(e);
+        bad = bad + (vbool_enc_bytes(e) != len);
+        memcpy(data, vbool_enc_buf(e), len);
+        k = 0;
+        while (k < len) { enc = fx_sum(enc, load8(data + k)); k = k + 1; }
+        enc = fx_sum(enc, len);
+        bytes = bytes + len;
+        if (draw(2) != 0) {
+            k = draw(20);
+            dr_fill(data + len, 0, k);
+            len = len + k;
+        } else { len = draw(len + 1); }
+        if ((draw(4) == 0) && (len != 0)) {
+            k = draw(8 * len);
+            store8(data + (k >> 3), load8(data + (k >> 3)) | (128 >> (k & 7)));
+        }
+        store64(data + len, 0xA5A5A5A5A5A5A5A5);   # (what is behind the end is nobody's)
+        var d = vbool_dec_init(data, len);
+        k = 0;
+        while ((k < n) && (vbool_dec_err(d) == DR_OK)) {
+            var got = vbool_dec_bool(d, load8(probs + k));
+            var rest = vbool_dec_rest_is_zero(d);
+            zeros = zeros + rest;
+            dec = fx_sum(dec, got | (rest << 1) | (vbool_dec_pos(d) << 2));
+            k = k + 1;
+        }
+        faults = faults + (vbool_dec_err(d) != DR_OK);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every bool was taken, and the length is the bytes'");
+    assert_eq(bytes, 25600, "drawn: the bytes of them all");
+    assert_eq(enc, 0xF83271A4F2419CE4, "drawn: the encoder's bytes");
+    assert_eq(dec, 0x8CB4836B4F84A9DC, "drawn: each bool, its place, and whether only zeros are left");
+    assert_eq(zeros, 3123, "drawn: how often they are");
+    assert_eq(faults, 356, "drawn: the streams that end too soon");
+    return 0;
+}
+
+# Behind a fault every bool is 0, whatever the data and the probability: past the end, and at a probability that is none
+fn test_vbool_behind_a_fault() {
+    test_group("vbool: behind a fault");
+    var data = alloc(64);
+    var bad = 0;
+    var i = 0;
+    while (i < 500) {
+        var k = 0;
+        while (k < 64) { store8(data + k, draw(256)); k = k + 1; }
+        store8(data, load8(data) & 127);
+        var d = vbool_dec_init(data, 1 + (i & 7));
+        while (vbool_dec_err(d) == DR_OK) { vbool_dec_bool(d, draw(256)); }
+        bad = bad + (vbool_dec_err(d) != DR_ERR_TRUNCATED);
+        var f = vbool_dec_init(data, 40);
+        k = 0;
+        while (k < (i & 63)) { vbool_dec_bool(f, 1 + draw(255)); k = k + 1; }
+        bad = bad + (vbool_dec_err(f) != DR_OK);
+        bad = bad + vbool_dec_bool(f, 256);
+        bad = bad + (vbool_dec_pos(d) != (1 + (i & 7))) + (vbool_dec_pos(f) != 40);
+        bad = bad + vbool_dec_rest_is_zero(d) + vbool_dec_rest_is_zero(f);
+        bad = bad + vbool_dec_literal(d, 5) + vbool_dec_literal(f, 5) + vbool_dec_signed(d, 5) + vbool_dec_signed(f, 5);
+        vbool_dec_bool(d, 256);   # (another fault)
+        k = 0;
+        while (k < 200) {
+            bad = bad + vbool_dec_bool(d, k) + vbool_dec_bool(f, k);
+            k = k + 1;
+        }
+        bad = bad + (vbool_dec_err(d) != DR_ERR_TRUNCATED) + (vbool_dec_err(f) != DR_ERR_BOUNDS);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "nothing but zeros, and the first fault stays");
+    return 0;
+}
+
+# Whether only zeros are left: one bit in 24 bytes, at each place of them, is seen wherever it is not in the
+# algorithm's own 8 bits, and what is behind the end is not looked at
+fn test_vbool_rest() {
+    test_group("vbool: whether only zeros are left");
+    var data = alloc(32);
+    var bad = 0;
+    var len = 1;
+    while (len <= 24) {
+        var k = 0;
+        while (k < 200) {
+            dr_fill(data, 0, 32);
+            store8(data + (k >> 3), 128 >> (k & 7));
+            var d = vbool_dec_init(data, len);
+            bad = bad + (vbool_dec_rest_is_zero(d) != ((k < 8) || (k >= (8 * len))));
+            k = k + 1;
+        }
+        len = len + 1;
+    }
+    assert_eq(bad, 0, "each bit of 1 to 24 bytes, and none behind them");
+    return 0;
+}
+
+# What the encoder says of itself: which values it takes, its first fault, how it grows, and that it counts on no zeros
+fn test_vbool_enc_bounds() {
+    test_group("vbool: the encoder's bounds");
+    assert_eq(vbool_enc_init(VBOOL_ENC_MAX_BYTES + 1), 0, "a buffer above the cap is refused");
+    var e = vbool_enc_init(16);
+    assert_eq(vbool_enc_literal(e, 1, 33), DR_ERR_BOUNDS, "a literal of 33 bits is refused");
+    assert_eq(vbool_enc_err(e), DR_ERR_BOUNDS, "...for good");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_literal(e, 1, 0 - 1), DR_ERR_BOUNDS, "...and one of -1");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e, 1, 33), DR_ERR_BOUNDS, "a signed value of 33 bits is refused");
+    assert_eq(vbool_enc_err(e), DR_ERR_BOUNDS, "...for good");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e, 0, 0 - 1), DR_ERR_BOUNDS, "...and one of -1");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_signed(e, 16, 4), DR_ERR_BOUNDS, "a magnitude that does not fit is refused");
+    assert_eq(vbool_enc_err(e), DR_ERR_BOUNDS, "...for good");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_bool(e, 0 - 1, 1), DR_ERR_BOUNDS, "a probability of -1 is refused");
+    e = vbool_enc_init(16);
+    assert_eq(vbool_enc_bool(e, 0, 1), DR_OK, "one of 0 is not");
+    # +0 and not -0: both read as 0, but the bits are what a decoder's state goes on from
+    e = vbool_enc_init(16);
+    vbool_enc_signed(e, 0, 4);
+    vbool_enc_signed(e, 0 - 1, 4);
+    vbool_enc_signed(e, 1, 4);
+    var d = vbool_dec_init(vbool_enc_buf(e), vbool_enc_flush(e));
+    assert_eq(vbool_dec_literal(d, 5), 0, "0 has the sign 0");
+    assert_eq(vbool_dec_literal(d, 5), 3, "-1 is its magnitude, then 1");
+    assert_eq(vbool_dec_literal(d, 5), 2, "1 is its magnitude, then 0");
+    # a literal is a bool of probability 128 for each bit, a signed value its magnitude's and one for the sign: byte
+    # for byte, and read back as such a bool each, to the last bit of the decoder's state
+    var one = alloc(VBOOL_SIZE);
+    var many = alloc(VBOOL_SIZE);
+    var bad = 0;
+    var i = 0;
+    while (i < 200) {
+        e = vbool_enc_init(16);
+        var f = vbool_enc_init(16);
+        var k = 0;
+        while (k < 12) {
+            var mag = draw(64);
+            var minus = draw(2) * (mag != 0);
+            vbool_enc_signed(e, mag - (2 * mag * minus), 6);
+            vbool_enc_literal(e, mag, 6);
+            var j = 0;
+            while (j < 13) {
+                if (j == 6) { vbool_enc_bool(f, 128, minus); }
+                else { vbool_enc_bool(f, 128, (mag >> ((12 - j) % 7)) & 1); }
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        k = vbool_enc_flush(e);
+        bad = bad + (k != vbool_enc_flush(f)) + (memeq(vbool_enc_buf(e), vbool_enc_buf(f), k) == 0);
+        vbool_dec_start(one, vbool_enc_buf(e), k);
+        vbool_dec_start(many, vbool_enc_buf(e), k);
+        k = 0;
+        while (k < 24) {
+            vbool_dec_bool(one, 128);
+            if ((k & 1) == 0) {
+                vbool_dec_signed(many, 6);
+                vbool_dec_bool(one, 128);
+            } else { vbool_dec_literal(many, 6); }
+            var bit = 0;
+            while (bit < 5) { vbool_dec_bool(one, 128); bit = bit + 1; }
+            bad = bad + (memeq(one, many, VBOOL_SIZE) == 0);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "literals and signed values are their bools");
+    # as long as the cap allows and no byte longer (the length is set, not written: it would be a gigabyte)
+    e = vbool_enc_init(16);
+    store64(e + 8, VBOOL_ENC_MAX_BYTES);
+    store64(e + 16, VBOOL_ENC_MAX_BYTES - 1);
+    assert_eq(vbool_enc_ensure(e, 1), DR_OK, "the last byte under the cap");
+    assert_eq(vbool_enc_ensure(e, 2), DR_ERR_OVERSIZE, "the first above it");
+    assert_eq(vbool_enc_err(e), DR_ERR_OVERSIZE, "...is a fault for good");
+    assert_eq(vbool_enc_flush(e), 0, "...and there is no stream");
+    e = vbool_enc_init(16);
+    store64(e + 8, VBOOL_ENC_MAX_BYTES >> 1);
+    store64(e + 16, VBOOL_ENC_MAX_BYTES >> 1);
+    dr_alloc_fail_at(1);
+    assert_eq(vbool_enc_ensure(e, 1), DR_ERR_OOM, "twice half the cap is asked for, and here refused");
+    dr_alloc_fail_at(0);
+    # a flush that cannot be written, and one whose carry has no byte to go to: no stream
+    e = vbool_enc_init(16);
+    store64(e + 16, 16);
+    dr_alloc_fail_at(1);
+    assert_eq(vbool_enc_flush(e), 0, "no memory for the last bytes: no stream");
+    dr_alloc_fail_at(0);
+    assert_eq(vbool_enc_err(e), DR_ERR_OOM, "...and says so");
+    e = vbool_enc_init(16);
+    store64(e + 32, 256);
+    assert_eq(vbool_enc_flush(e), 0, "a carry before the first byte: no stream");
+    assert_eq(vbool_enc_err(e), DR_ERR_OTHER, "...and says so");
+    # a buffer doubles when it is full and not before
+    e = vbool_enc_init(16);
+    var first = vbool_enc_buf(e);
+    i = 0;
+    while (i < 16) { vbool_enc_put_byte(e, i); i = i + 1; }
+    assert_eq(vbool_enc_buf(e), first, "sixteen bytes fit in sixteen");
+    vbool_enc_put_byte(e, 16);
+    assert_neq(vbool_enc_buf(e), first, "a seventeenth does not");
+    assert_eq(load64(e + 8), 32, "the buffer is twice as long");
+    i = 0;
+    while ((i < 17) && (load8(vbool_enc_buf(e) + i) == i)) { i = i + 1; }
+    assert_eq(i, 17, "with what was in the first one");
+    e = vbool_enc_init(0);
+    vbool_enc_put_byte(e, 7);
+    assert_eq(load64(e + 8), 16, "a hint of 0 is 16 bytes, which can double");
+    # the carry that the coder never makes: all bytes 255
+    e = vbool_enc_init(16);
+    vbool_enc_put_byte(e, 255);
+    assert_eq(vbool_enc_carry(e), DR_ERR_OTHER, "a carry out of the first byte is refused");
+    assert_eq(vbool_enc_err(e), DR_ERR_OTHER, "...for good");
+    # made in a caller's scope, whose memory was used before, both coders start from their own values
+    var al = arena_allocator(1 << 16);
+    alloc_push(al);
+    dr_fill(alloc(4096), 0xA5, 4096);
+    arena_reset(allocator_state(al));
+    e = vbool_enc_init(16);
+    d = vbool_dec_init(vbool_enc_buf(e), 0);
+    alloc_pop();
+    assert_eq(vbool_enc_bytes(e), 0, "in used memory: no byte yet");
+    assert_eq(vbool_enc_err(e), DR_OK, "...no fault");
+    assert_eq(load64(e + 24) | (load64(e + 32) << 8) | (load64(e + 40) << 40), 255 | (24 << 40), "...the whole range");
+    assert_eq(load64(d + VBOOL_WHO), 0, "...and a decoder with no name");
+    # grown with the arena closed that it was made in, it grows there
+    var a = dr_arena_new(4096);
+    var prev = dr_alloc_scope(a);
+    e = vbool_enc_init(16);
+    dr_alloc_scope(prev);
+    i = 0;
+    while (i < 17) { vbool_enc_put_byte(e, i); i = i + 1; }
+    assert_eq(vbool_enc_buf(e), dr_arena_alloc(a, 8) - 32, "it grows where it was made");
+    return 0;
+}
+
 fn test_vbool_oom() {
     var n = 0;
     assert_eq(dr_alloc_sweep(&vbool_oom_op, 0, &n), 0, "the bool coders: every failure is DR_ERR_OOM");
@@ -451,6 +745,10 @@ fn main() {
     test_group("out of memory");
     test_vbool_many();
     test_vbool_large();
+    test_vbool_drawn();
+    test_vbool_behind_a_fault();
+    test_vbool_rest();
+    test_vbool_enc_bounds();
     test_vbool_oom();
     return assert_summary();
 }
