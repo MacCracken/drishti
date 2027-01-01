@@ -22,6 +22,8 @@ def attr(config):
     return ctypes.create_string_buffer(b + b'\0' * (112 - len(b)), 112)
 
 def run(cwd, prog, out=None):
+    """prog: a program without arguments, or a list of it and them"""
+    argv = [prog] if isinstance(prog, str) else prog
     if out is not None:
         out = os.path.abspath(out)   # the child opens it after moving into cwd
     r, w = os.pipe()
@@ -34,7 +36,7 @@ def run(cwd, prog, out=None):
         os.dup2(fd, 1)
         os.dup2(fd, 2)
         try:
-            os.execv(prog, [prog])
+            os.execv(argv[0], argv)
         finally:
             os._exit(127)
     os.close(r)

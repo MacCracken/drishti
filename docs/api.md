@@ -669,9 +669,12 @@ not write to it, for later ones are predicted from it.
 **A target.** The controller ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)) is the one AV1 and H.264 have, one pass without a lookahead. The first
 picture it is asked for is coded twice, once to measure the clip. Key frames are finer than its plan says, for what they have lasts where the scene stands still. Through CBR's buffer a picture that is too
 large is coded again, coarser, and at the last index still too large it is not coded at all: it is the last picture again, in some twenty bytes of a small one. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
-interval's) is larger than what it holds. `vp8_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
+interval's) is larger than what it holds, or where it does not hold even those twenty bytes. `vp8_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
 
-**What it does not do** yet: frames that are not shown (altref pictures out of what is to come), segments, a lookahead, threads. The colour space and how a player is to scale
+**Every setting** but the version may change between any two pictures, and is for the next one coded (a mode of rate control asks for its target first); `make conformance-vp8` holds any two of them together, at every kind of size,
+and changed in mid-stream (`matrix`), and `tests/vp8_enc.fcyr` draws them.
+
+**What it does not do** yet: frames that are not shown (altref pictures out of what is to come), segments, a lookahead, threads; [all of it](development/after-v1.md#vp8-and-vp9). The colour space and how a player is to scale
 the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take; a failure while a picture is coded is sticky. A frame whose first partition would be longer than its size can say (2^19 - 1
 bytes: tens of megapixels at a low index) is coded again with plainer modes until it is not, and one with a token partition too long
@@ -813,7 +816,10 @@ picture it is asked for is coded twice, once to measure the clip. Key frames are
 large is coded again, coarser, and at the last index still too large it is not coded at all: a byte says that the last picture is shown again, and one that was to be coded ahead of its turn is left out. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
 interval's) is larger than what it holds, or where it does not hold that byte. `vp9_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
 
-**What it does not do** yet: segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
+**Every setting** but the lookahead may change between any two pictures, and is for the next one coded (a mode of rate control asks for its target first); `make conformance-vp9` holds any two of them together, at every kind of size, and
+changed in mid-stream (`matrix`), and `tests/vp9_enc.fcyr` draws them.
+
+**What it does not do** yet ([all of it](development/after-v1.md#vp8-and-vp9)): segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
 space is written as unknown. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take: another depth, format or size than it should have, a sample above 255. A first picture of more than 2^28 samples is
 `DR_ERR_OVERSIZE` and stops it, as every failure while a picture is coded does.

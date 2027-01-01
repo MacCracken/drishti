@@ -10,7 +10,10 @@ TIME is CPU seconds (user + system) of the process, from wait4. Whether the pict
 THE BAR, for each codec by itself: over all its streams together drishti takes at most BAR times the CPU time of libvpx without SIMD. drishti
 and libvpx take turns, ROUNDS times, and the least of each counts: other work on the machine makes a time longer and never shorter.
 
-Usage: scripts/vpx-bench.py [vp8|vp9]      (BENCH_JOBS, default 4, streams at a time; BENCH_ROUNDS, default 2; BENCH_ALL=1 for a row of each)
+THE ENCODERS (0.11.9): `scripts/vpx-bench.py encode` codes two of the clips of scripts/vpx-bd.py at their second target with both encoders, as that script does for
+quality, beside both passes of vpxenc without its SIMD. CPU seconds, and instructions (scripts/icount.py), which other work on the machine does not change.
+
+Usage: scripts/vpx-bench.py [encode] [vp8|vp9]      (BENCH_JOBS, default 4, streams at a time; BENCH_ROUNDS, default 2; BENCH_ALL=1 for a row of each)
 Needs ffmpeg, libvpx (scripts/refs/vpx_ref.py build) and the streams in build/vpx-vectors (make conformance-vp8 and -vp9 fetch them).
 Exit 0: every stream decoded and the bar held; 1 otherwise.
 """
@@ -103,14 +106,42 @@ def codec_run(codec):
     return every[0] / every[1] <= BAR
 
 
+def encoders(which):
+    """what one picture costs each encoder, beside vpxenc's"""
+    bd, icount = load('vpx_bd', 'scripts', 'vpx-bd.py'), load('icount', 'scripts', 'icount.py')
+    print('| | drishti, a picture | pictures a second | over vpxenc, no SIMD: instructions | CPU time |\n|---|---:|---:|---:|---:|')
+    for codec in which:
+        prog = os.path.join(ROOT, 'build', 'drishti-%s-enc' % codec)
+        r = subprocess.run(['cyrius', 'build', 'programs/%s-enc.cyr' % codec, prog], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode:
+            print('vpx-bench: the driver did not build:\n' + r.stdout + r.stderr)
+            return 1
+
+        def one_clip(name):
+            rate = bd.VPXENC[codec][name][1][0]
+            with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+                bd.told(codec, name, rate, a, bd.SETS[codec])
+                return name, rate, icount.run(a, prog), icount.run(b, bd.asked(codec, name, rate, b))
+        with ThreadPoolExecutor(JOBS) as ex:
+            for name, rate, ours, theirs in ex.map(one_clip, ('foreman', 'basket')):
+                if ours[3] or theirs[3]:
+                    print('vpx-bench: %s, %s: an encoder ended with exit %d, %d' % (codec, name, ours[3], theirs[3]))
+                    return 1
+                print('| %s, %s at %d kb/s | %.2f billion instructions | %.2f | %.2fx | %.2fx |' % (codec.upper(), name, rate, ours[0] / bd.FRAMES / 1e9, bd.FRAMES / ours[2], ours[0] / theirs[0], ours[2] / theirs[2]))
+    return 0
+
+
 def main():
-    which = sys.argv[1:] or ['vp8', 'vp9']
+    encode = sys.argv[1:2] == ['encode']
+    which = sys.argv[1 + encode:] or ['vp8', 'vp9']
     if [x for x in which if x not in ROWS]:
         print(__doc__)
         return 1
     if shutil.which('ffmpeg') is None:
         print('vpx-bench: no ffmpeg')
         return 1
+    if encode:
+        return encoders(which)
     if os.path.exists(PROG):
         os.remove(PROG)
     r = subprocess.run(['cyrius', 'build', 'programs/bench-vpx.cyr', PROG], cwd=ROOT, capture_output=True, text=True)

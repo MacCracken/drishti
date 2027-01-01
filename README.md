@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
 the shared YUV frame buffer, and the encoders' distances and rate controller.
 
-## Status — 0.11.8: AV1, H.264 and H.265 closed and audited, VP8 and VP9 decode and encode, at a target bitrate too
+## Status — 0.11.9: AV1, H.264 and H.265 closed and audited, VP8 and VP9 complete
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -126,13 +126,13 @@ skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make c
 skipped; `make conformance-vp9` 1010 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.42 times libvpx's CPU time without SIMD for VP8
 and 1.20 for VP9, of the 1.5 there may be.
 
-What is not done of the last family: the encoders' matrix of sizes and settings with fuzzing (0.11.9), and its audit (0.11.10).
+What is not done of the last family is its audit (0.11.10). What it leaves out is listed, as the others' is, in [`after-v1.md`](docs/development/after-v1.md).
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes; 0.11.6: VP9 encodes key frames; 0.11.7: VP9 encodes; 0.11.8: both hit a target bitrate), a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes; 0.11.6: VP9 encodes key frames; 0.11.7: VP9 encodes; 0.11.8: both hit a target bitrate; 0.11.9: the family complete), a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
@@ -181,7 +181,7 @@ via a `[deps.drishti]` entry pointing at a git tag.
   errors throughout. Fuzzed: the container and VLC layer (`tests/drishti.fcyr`), the AV1 decode path
   (`tests/av1_decode.fcyr`, and mutated real streams in `tests/av1_corpus.fcyr`), the H.264 decoder (mutated real
   streams in `tests/h264_corpus.fcyr`), the header writers
-  (`tests/av1_hdrw.fcyr`), both encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`) and the header parsers of
+  (`tests/av1_hdrw.fcyr`), all four encoders (`tests/av1_enc.fcyr`, `tests/h264_enc.fcyr`, `tests/vp8_enc.fcyr`, `tests/vp9_enc.fcyr`) and the header parsers of
   H.264, H.265 and VP8/VP9 (`tests/h264_headers.fcyr`, `tests/h265.fcyr`, `tests/vpx_bool.fcyr`, `tests/vp8_tag.fcyr`, `tests/vp9_hdr.fcyr`), and H.265's slice data and
   decoder (`tests/h265_data.fcyr`, `tests/h265_dec.fcyr`, and mutated real streams in `tests/h265_corpus.fcyr`), and
   VP8's decoder (mutated real streams in `tests/vp8_corpus.fcyr`), and VP9's (`tests/vp9_corpus.fcyr`).

@@ -319,14 +319,15 @@ The Bjontegaard difference in bits at equal luma PSNR, on ffmpeg's decode of bot
 Where VP8 loses, `calendar` and `square`, little moves and there is much detail: altref pictures out of what is to come, which drishti's VP8 encoder does not have, pay there. VP9 without its
 lookahead takes 4.6% more bits than vpxenc on average, and 38% more on `square`.
 
-**What it costs**, in instructions, which no load changes, at the second target of `foreman` and of `basket`, beside both passes of the same vpxenc built without its SIMD:
+**What it costs** (`make bench-vpx-encode`, some three minutes), at the second target of `foreman` and of `basket`, beside both passes of the same vpxenc built without its SIMD. Instructions
+do not change with what else the machine does; times do (a load of 12 on 16 threads here):
 
-| | drishti, a picture | over vpxenc |
-|---|---:|---:|
-| VP8, foreman | 1.76 billion | 4.2x |
-| VP8, basket | 1.45 billion | 4.3x |
-| VP9, foreman | 9.9 billion | 1.24x |
-| VP9, basket | 6.4 billion | 1.01x |
+| | drishti, a picture | pictures a second | over vpxenc, no SIMD: instructions | CPU time |
+|---|---:|---:|---:|---:|
+| VP8, foreman at 402 kb/s | 1.76 billion instructions | 6.8 | 4.24x | 3.94x |
+| VP8, basket at 411 kb/s | 1.45 billion instructions | 8.3 | 4.29x | 3.76x |
+| VP9, foreman at 311 kb/s | 9.91 billion instructions | 0.8 | 1.24x | 1.39x |
+| VP9, basket at 285 kb/s | 6.45 billion instructions | 1.1 | 1.01x | 1.12x |
 
 There is one speed: every decision weighed by what it costs and what it loses. `--cpu-used=0` is vpxenc's slowest and best but for `--best`. Its SIMD, which drishti has none of before v1.0, makes VP9's
 five times as fast and VP8's twice (one clip, the same bytes).

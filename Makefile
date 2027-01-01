@@ -127,6 +127,11 @@ bench-h265:
 bench-vpx:
 	@scripts/vpx-bench.py
 
+.PHONY: bench-vpx-encode
+# what a picture costs both encoders, beside vpxenc: some three minutes; its clips are those of scripts/vpx-bd.py
+bench-vpx-encode:
+	@scripts/vpx-bench.py encode
+
 .PHONY: fuzz
 # .fcyr harnesses are plain exit-0 programs — run through `cyrius test`
 # (project-local convention; `cyrius fuzz` looks in fuzz/).

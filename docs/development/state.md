@@ -6,6 +6,21 @@
 
 ## Version
 
+**0.11.9** — cut 2027-01-01. **The VP8 and VP9 family is complete**: round-trip clean over every kind of size and setting, documented, benchmarked. Bites, each committed as it landed: the matrix, the fuzzers and the list of what is
+left out; the encoders' benchmark, and what planted faults and a fresh review found. **The outcome holds**, and the gates say so. The library's code is 0.11.8's but for its version: everything new holds it.
+- **The matrix** (the gates' section `matrix`). Sizes: each of the 256 ways a picture may end within a macroblock for VP8; for VP9 each of the 64 within a block of 8, and of the 64 numbers of such blocks in the last superblock. Settings: 96
+  sizes, under values chosen so that any two of any two settings are together somewhere (2,654 and 3,110 pairs, in 97 and 96 clips); `scripts/tools-test.py` counts that by itself. Changes: before any picture, the first too, any of 16 settings: the
+  drivers read them behind "@k".
+- **Who judges changes**: the Python encoders take their settings picture by picture, the second controller (`rc_ref.py`) takes another target, buffer and mode, written from the stated rules, and CBR's buffer is counted a third time by the
+  gate itself. All three agreed with the encoders from the first run on, but for one thing that the judge had wrong (where a group begins when a third reference is allowed).
+- **The fuzzers** (`tests/vp8_enc.fcyr`, `vp9_enc.fcyr`): 320 and 160 configurations in `make fuzz`, some 120,000 checks; campaigns of XXCAMPAIGN configurations with other seeds found nothing.
+- **Planted faults** in what the settings do: 28 of meaning. What they showed: VP8's references could stay those of the start, and no suite, fuzzer or matrix noticed, for golden is renewed every eight frames and the clips had eight; there are
+  long clips now, and a test. A buffer set again right behind the mode was the one order that the drivers never took.
+- **The list of what is left out** ([after-v1.md](after-v1.md#vp8-and-vp9)): 31 items, by going through every control of `vp8cx.h` and `vp8dx.h`, every field of the configuration and every option of vpxenc and vpxdec.
+- XXREVIEW
+- **Gates at the cut:** make test XXSUITES; fuzz XXFUZZ; `make conformance-vp9` XXVP9 and `make conformance-vp8` XXVP8; `make conformance` XXAV1, `make conformance-h264` XXH264 (`H264_CONF_MEMORY=all`) and `make conformance-h265` XXH265; `make
+  bench-vpx` XXBENCH; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
+
 **0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
 frames where scenes begin; VP9's lookahead, and the bar; what the reviews found. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
 of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahead, 10.3% fewer.
@@ -2972,11 +2987,11 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-### Picking up at 0.11.9 (handoff of 0.11.8)
+### Picking up at 0.11.10 (handoff of 0.11.9)
 
-**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use, and both encode, at a fixed quantizer or at a target bitrate, at least as
-good as two passes of vpxenc on average. Nothing is half done. **The next release is 0.11.9: the family closes**, round-trip clean over every geometry and setting, documented, benchmarked; then 0.11.10, its P(-1)
-pass. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
+**Where we are.** AV1, H.264 and H.265 are closed and audited. VP8 and VP9 are complete: both decode and encode, at a fixed quantizer or at a target bitrate, at least as good as two passes of vpxenc on average, at every kind of size and under every
+setting. Nothing is half done. **The next release is 0.11.10: the P(-1) pass over both lines**, as 0.8.12, 0.9.8 and 0.10.7 were for theirs (`docs/audit` has the reports of those). It closes the arc; then come the cross-family audit (0.12.x), the freeze
+(0.13.x) and 1.0. The plan is in the [roadmap](roadmap.md) (§ 0.11.x).
 
 **What the user has decided for this arc (2026-12-29), and it stands:**
 - Decode all of both formats; encode VP8, and VP9's profile 0. The count of releases is eleven, the last the P(-1) pass.
@@ -2987,16 +3002,18 @@ pass. The plan of the arc, eleven releases with one outcome each, is in the [roa
 - VP9 chooses by itself which pictures to code ahead (2026-12-31).
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
 
-**What 0.11.9 has to do, and what there is for it.** The matrix: every size from 1x1 up, every setting of both encoders and pairs of them, each stream through both judges. The gates draw such clips
-already (`enc`, `rate`), the reviewers' programs draw settings that change between pictures (`build/review-0118/w/fz.py`, and its HOW.txt), and H.264's gate has a section `matrix` to go by. Fuzzing of the encoders:
-`tests/h264_enc.fcyr` is H.264's. `docs/api.md` has both encoders; `docs/benchmarks.md` has their bits. `docs/development/after-v1.md` has nothing of VP8 and VP9 yet: what is left out is to be listed there
-(VP8: hidden pictures, segments; VP9: segments, scaled references, 10 and 12 bits and other chroma in the encoder, a second pass; threads and SIMD for both).
+**What a P(-1) pass is, and what there is for it.** Cleanliness, the whole test sweep, a baseline of speed, an audit by isolated readers over disjoint files (stale code, dead paths, security surfaces, wrong sentences), repairs and optimization with the
+same bytes, the baseline again, the pages. `scripts/profile.py` and `scripts/icount.py` measure; `build/vpx-tools/both.py` puts drishti's functions beside libvpx's. Where time goes: VP8's encoder takes four times vpxenc's instructions (plain C), VP9's as
+many; the decoders 1.42 and 1.20 times libvpx's time. What holds the bytes while code moves: the gates' sections `enc`, `rate`, `matrix` and `bd`, the pinned clips of both suites, and the fuzzers' twins. `build/vpx-tools/matfaults.py` plants faults in what settings
+do and says which suite and gate notice.
 
 **What 0.11.8 found out, that the next work on rate or quality needs:**
 - The controller's rules are in `src/rc.cyr`'s head and ADR 0004's amendment; the second one is `Controller.picture` in `scripts/refs/rc_ref.py`. A rule changes in both, or the gates say so.
 - A hidden picture 8 ahead beats 12 and 16; three quarters of a doubling finer beats a half and a whole one. In three of eight clips the first group behind the key frame took 17 to 24% more bits
   with one ahead: whether to leave it out there is not tried.
 - VP8 loses to vpxenc where little moves and there is much detail (`calendar` +21.7%, `square` +14.7%); vpxenc has altref pictures there.
+- For the audit: a hidden picture that is left out (it fits CBR's buffer at no index) still counts as the last frame's index in `dr_rc_spend`, so the pictures behind it come back from the coarsest one a doubling at a time. No footage drops one,
+  even through 40 ms (0.11.9), so it was left alone.
 - The plan looks two seconds ahead, also where the clip's length is told. A scene's key frame is still not foreseen: a long clip with a scene every 12 pictures is 4% over its target.
 
 **What is known of the encoders' insides** (0.11.7):

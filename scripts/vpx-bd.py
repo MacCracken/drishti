@@ -118,37 +118,48 @@ def measure(path, yuv, w, h):
     return total, 10 * math.log10(65025 * w * h * (len(yuv) // size) / max(far, 1))
 
 
-def vpxenc(codec, name, rate, wd):
-    """one point of vpxenc's. rate: kilobits a second, or below 0 a quantizer, 0 to 63, in one pass"""
+def asked(codec, name, rate, wd):
+    """how vpxenc is called for one point, its clip being in wd. rate: kilobits a second, or below 0 a quantizer, 0 to 63, in one pass"""
     _, w, h, _ = CLIPS[name]
-    yuv, src, out = footage(name), os.path.join(wd, 'in.yuv'), os.path.join(wd, 'out.ivf')
+    src, out = os.path.join(wd, 'in.yuv'), os.path.join(wd, 'out.ivf')
     with open(src, 'wb') as f:
-        f.write(yuv)
+        f.write(footage(name))
     how = ['--passes=2', '--lag-in-frames=25', '--auto-alt-ref=1', '--min-q=0', '--max-q=63', '--target-bitrate=%d' % rate, '--fpf=' + os.path.join(wd, 'fpf')]
     if rate < 0:
         how = ['--passes=1', '--lag-in-frames=0', '--auto-alt-ref=0', '--min-q=%d' % -rate, '--max-q=%d' % -rate, '--target-bitrate=100000']
     how += ['--aq-mode=0', '--tile-columns=0', '--frame-parallel=0'] if codec == 'vp9' else []
-    r = subprocess.run([ENCODER, '-y', '--codec=' + codec, '--good', '--cpu-used=0', '--end-usage=vbr', '--kf-max-dist=9999', '--drop-frame=0', '--tune=psnr', '--threads=1', '-w', str(w), '-h', str(h),
-                        '--i420', '--fps=30/1', '--ivf'] + how + ['-o', out, src], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    return [ENCODER, '-y', '--codec=' + codec, '--good', '--cpu-used=0', '--end-usage=vbr', '--kf-max-dist=9999', '--drop-frame=0', '--tune=psnr', '--threads=1', '-w', str(w), '-h', str(h),
+            '--i420', '--fps=30/1', '--ivf'] + how + ['-o', out, src]
+
+
+def vpxenc(codec, name, rate, wd):
+    """one point of vpxenc's"""
+    how = asked(codec, name, rate, wd)
+    r = subprocess.run(how, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode:
         raise ValueError('vpxenc: ' + r.stderr.strip()[-300:])
-    return measure(out, yuv, w, h)
+    return measure(how[-2], footage(name), *CLIPS[name][1:3])
+
+
+def told(codec, name, rate, wd, sets):
+    """one point of drishti's: its driver's clip and settings into wd; the path of its files, up to the dot"""
+    _, w, h, _ = CLIPS[name]
+    os.makedirs(os.path.join(wd, 'build'))
+    at = os.path.join(wd, 'build', codec + '-enc')
+    with open(at + '.yuv', 'wb') as f:
+        f.write(footage(name))
+    with open(at + '.cfg', 'w') as f:
+        f.write('w=%d h=%d frames=%d bps=%d told=1 %s\n' % (w, h, FRAMES, 1000 * rate, sets))
+    return at
 
 
 def drishti(codec, name, rate, wd, prog, sets):
     """one point of drishti's"""
-    _, w, h, _ = CLIPS[name]
-    yuv = footage(name)
-    os.makedirs(os.path.join(wd, 'build'))
-    at = os.path.join(wd, 'build', codec + '-enc')
-    with open(at + '.yuv', 'wb') as f:
-        f.write(yuv)
-    with open(at + '.cfg', 'w') as f:
-        f.write('w=%d h=%d frames=%d bps=%d told=1 %s\n' % (w, h, FRAMES, 1000 * rate, sets))
+    at = told(codec, name, rate, wd, sets)
     r = subprocess.run([prog], cwd=wd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode:
         raise ValueError('the encoder ended with exit %d: %s' % (r.returncode, r.stdout[-200:]))
-    return measure(at + '.ivf', yuv, w, h)
+    return measure(at + '.ivf', footage(name), *CLIPS[name][1:3])
 
 
 def point(codec, name, i, wd, prog, sets=None):

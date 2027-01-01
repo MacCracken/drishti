@@ -298,6 +298,8 @@ def size(ac, least, kind, k, q, bare):
     if kind == 6:                                   # another scene at 8 and at 14, harder and easier: a key frame of it, or an inter frame
         at = (0, 8, 14)[(k >= 8) + (k >= 14)]
         return ((3200000, 9000000, 700000) if k == at else (200000, 700000, 30000))[(k >= 8) + (k >= 14)] // step
+    if kind == 8:                                   # the sixth fits nowhere
+        return 600000 + 3600000 // step if k == 5 else (3200000 if k == 0 else 300000) // step
     return 30000 - 100 * q                          # hardly fewer at a coarser index
 
 
@@ -332,6 +334,8 @@ SCENARIOS = [
     ('Q a target in the middle of a stream, at the first picture of a scene', 352, 288, 500000, 30, 1, None, 9, 1, [SCENE] + [INTER] * 8, dict(fine={KEY: 43691})),
     ('R another scene between pictures ahead of their turn', 352, 288, 600000, 30, 1, None, 0, 6,
      [KEY, AHEAD, INTER, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, INTER], dict(fine={KEY: 43691, AHEAD: 32768}, every=3)),
+    ('S one ahead of its turn that fits nowhere, and no picture behind it is held to its index', 352, 288, 600000, 30, 1, None, 17, 8,
+     [KEY] + [INTER] * 4 + [AHEAD] + [INTER] * 12, dict(mode=CBR, buf_ms=300, init_ms=200, fine={AHEAD: 32768}, every=9)),
     ('N more bits than there is use for', 352, 288, 90000000, 30, 1, None, 0, 4, [KEY] + [INTER] * 5, {}),
     ('H hardly fewer bits at a coarser index, 200 kb/s through 300 ms', 352, 288, 200000, 30, 1, None, 0, 5, [KEY] + [INTER] * 11,
      dict(mode=CBR, buf_ms=300, init_ms=100)),

@@ -94,7 +94,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'matrix': 114, 'bd': 33}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'matrix': 126, 'bd': 33}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -877,7 +877,7 @@ MATRIX = dict(source=(0, 2, 5, 7, 'cuts', 'return'), q=(0, 4, 40, 90, 127), deci
               refs=(1, 2, 3), keyint=(0, 1, 2, 5), rc=MATRIX_RC, fps=FPS, buf=BUFFERS, range=((0, 127), (30, 70)), frames=(3, 5, 8))
 
 
-MATRIX_LEAST = dict(judged=3000, scenes=3, gave=25, bare=6, changes=300)
+MATRIX_LEAST = dict(judged=5000, scenes=3, gave=40, bare=10, changes=800)
 
 
 def rated_clip(x, rng, draw):
@@ -889,6 +889,9 @@ def rated_clip(x, rng, draw):
     return frames, dict(sets, at=changing(rng, frames, draw))
 
 
+# what may change between pictures
+DRAW = dict(rate_changes(0, 127), q=lambda r: dict(q=r.randint(0, 127)), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)), parts=lambda r: dict(parts=r.choice((1, 2, 4, 8))),
+            refs=lambda r: dict(refs=r.randint(1, 3)), keyint=lambda r: dict(keyint=r.randint(0, 4)), key=lambda r: dict(key=1))
 SOON = joined(2, 'gradients', 'testsrc', 'mandelbrot', 'zoneplate', 'smptebars')     # another scene every two pictures
 
 
@@ -896,11 +899,9 @@ def matrix():
     """twelve widths by eight heights, with settings in which any two values of any two are together somewhere"""
     cells = spread([dict(w=w, h=h) for w in MATRIX_W for h in MATRIX_H], MATRIX, 1194)
     rng, out = random.Random(1191), []
-    draw = dict(rate_changes(0, 127), q=lambda r: dict(q=r.randint(0, 127)), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)), parts=lambda r: dict(parts=r.choice((1, 2, 4, 8))),
-                refs=lambda r: dict(refs=r.randint(1, 3)), keyint=lambda r: dict(keyint=r.randint(0, 4)), key=lambda r: dict(key=1))
     for n, x in enumerate(cells):
         source = {'cuts': SOON, 'return': RETURN}.get(x['source']) or OWN_SOURCES[x['source']]
-        frames, sets = rated_clip(x, rng, draw)
+        frames, sets = rated_clip(x, rng, DRAW)
         out.append(Owns('m-%dx%d' % (x['w'], x['h']) + '-%d' % n * (n >= len(MATRIX_W) * len(MATRIX_H)), [Own(source.format(max(x['w'], 16), max(x['h'], 16)), x['w'], x['h'], frames, **dict(sets, parts=x['parts'], version=x['version']))]))
     return out
 
@@ -911,6 +912,21 @@ def sizes():
     for i in range(16):
         out.append(Owns('sizes-%d' % (i + 1), [Own(rng.choice(OWN_SOURCES).format(w, h) if min(w, h) >= 16 else rng.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, 3, q=rng.choice((0, 10, 50, 127)), refs=rng.randint(1, 3),
                                                    parts=rng.choice((1, 2, 4, 8)), version=rng.choice((0, 0, 1, 2, 3))) for j in range(16) for w, h in [(16 * rng.randint(0, 2) + i + 1, 16 * rng.randint(0, 2) + j + 1)]]))
+    return out
+
+
+def long():
+    """24 clips long enough for golden and altref to be renewed, and for scenes to come back, with whatever may change in between, all judged choice by choice"""
+    rng, out = random.Random(1193), []
+    for n in range(12):
+        clips = []
+        for _ in range(2):
+            w, h, (num, den) = rng.randint(17, 40), rng.randint(17, 40), rng.choice(FPS)
+            sets = dict(q=rng.choice((20, 50, 90)), refs=rng.choice((1, 2, 3, 3)), keyint=rng.choice((0, 0, 11)), rc=rng.randint(0, 3), fpsn=num, fpsd=den,
+                        bps=max(4000, int(w * h * num / den * math.exp(rng.uniform(math.log(.05), math.log(1))))), at=changing(rng, 20, DRAW))
+            clips.append(Own(rng.choice((RETURN, RETURN, OWN_SOURCES[0], OWN_SOURCES[2])).format(w, h), w, h, 20, decide=rng.choice((63, 127)), **sets))
+            clips[-1].all = True
+        out.append(Owns('long-%d' % (n + 1), clips))
     return out
 
 
@@ -1231,7 +1247,7 @@ def main():
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
           'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + matrix(), 'bd': points('vp8')}
+          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + long() + matrix(), 'bd': points('vp8')}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
     for v in draws + of['large'] + of['enc'] + of['rate'] + of['matrix'] + of['bd']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
