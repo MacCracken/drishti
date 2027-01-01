@@ -391,7 +391,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   repository. Its test streams (62 of VP8, `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge:
   in version 3 it leaves chroma as it was where a vector, rounded, points just outside its border, so that samples of an
   older picture stay. It reads zeros behind the end of a token partition, shows the picture and calls it corrupted;
-  behind the first partition's it reads on in what follows, and says nothing. drishti refuses both. An empty token
+  behind the first partition's it reads on in what follows, and says nothing. drishti refuses both, and there it stands
+  alone: ffmpeg shows nearly all such frames too, without a word (804 of the 814 that libvpx shows, over 3,000 streams of
+  `tests/vp8/seeds` damaged once each; 0.11.10). The rule is kept for what it tells: of the 1,626 frames refused there, 833
+  are refused by it alone. An empty token
   partition that serves no row is nothing to it when all behind it are empty too; drishti takes it anywhere. A frame of
   no bytes is an invalid parameter to it; ffmpeg passes it over, and so does drishti.
 - **ffmpeg** (n9.1, its own decoder, `libavcodec/vp8.c`) — a second judge, independent of libvpx. Where it is none: it

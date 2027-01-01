@@ -610,7 +610,7 @@ A key frame may change the size of the pictures; those that come have their own 
 `DR_ERR_TRUNCATED` for a frame cut short (a partition that is not all there, or that ends before its macroblocks do),
 `VP8_ERR_BAD_START_CODE` (70), `DR_ERR_BAD_HEADER` for a size of 0 or a reference that is none, `DR_ERR_UNSUPPORTED` for a version that has no meaning
 (4 to 7), `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. libvpx shows a frame that ends early, zeros or other data read for what is missing,
-and calls it corrupted when it was coefficients that ended.
+and calls it corrupted when it was coefficients that ended; ffmpeg shows most of them and says nothing.
 
 ## Encoding VP8 (`src/vp8_enc.cyr`)
 
