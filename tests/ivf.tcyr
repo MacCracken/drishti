@@ -278,8 +278,42 @@ fn test_ivf_writer_edges() {
       "512 MiB write rejected");
     assert_eq(dr_ivf_writer_err(w), DR_ERR_OVERSIZE, "writer fault sticky");
     var flen2 = 0;
-    assert_eq(dr_ivf_writer_finish(w, &flen2), 0, "finish on faulted -> 0");
-    assert_eq(flen2, 0, "faulted finish length 0");
+    var file = dr_ivf_writer_finish(w, &flen2);
+    assert_eq(flen2, 32, "...and the file is as long as before it: a header alone");
+    if (file != 0) { assert_eq(dr_rd_le32(file + 24), 0, "...of no frames"); }
+    return 0;
+}
+# A writer that faults, its memory or its 1 GiB being at an end, still has the file up to there (0.11.10)
+fn test_ivf_writer_fault() {
+    var payload = alloc(600);   # bytes
+    memset(payload, 7, 600);
+    var how = 0;
+    while (how < 2) {
+        var w = dr_ivf_writer_init(DR_FOURCC_VP80, 64, 48, 1, 30);
+        assert_eq(dr_ivf_write_frame(w, payload, 600, 5), DR_OK, "a frame that there is room for");
+        var size = 600;
+        var says = DR_ERR_OOM;
+        if (how == 0) { dr_alloc_fail_at(1); } else { size = DR_IVF_MAX_FRAME + 1; says = DR_ERR_OVERSIZE; }
+        assert_eq(dr_ivf_write_frame(w, payload, size, 6), says, "one with none, and one too long");
+        dr_alloc_fail_at(0);
+        assert(dr_ivf_write_frame(w, payload, 10, 7) != DR_OK, "nothing is written behind it");
+        assert(dr_ivf_writer_err(w) != DR_OK, "which the writer says");
+        var len = 0;
+        var file = dr_ivf_writer_finish(w, &len);
+        assert_eq(len, 32 + 12 + 600, "the file up to there");
+        var e = 0;
+        var r = 0;
+        if (file != 0) { r = dr_ivf_reader_init(file, len, &e); }
+        assert(r != 0, "...is one");
+        if (r != 0) {
+            assert_eq(dr_ivf_hdr_frame_count(dr_ivf_reader_hdr(r)), 1, "...of one frame");
+            var p = 0; var pts = 0;
+            assert_eq(dr_ivf_next_frame(r, &p, &size, &pts), DR_OK, "...which can be read");
+            assert_eq((pts * 1000) + size, 5600, "...as it was written");
+            assert_eq(dr_ivf_next_frame(r, &p, &size, &pts), DR_IVF_END, "...and no other");
+        }
+        how = how + 1;
+    }
     return 0;
 }
 
@@ -338,6 +372,7 @@ fn main() {
     test_ivf_write_read_roundtrip();
     test_ivf_writer_edges();
     test_ivf_writer_cap();
+    test_ivf_writer_fault();
     test_group("OOM fault injection");
     test_ivf_oom();
     return assert_summary();

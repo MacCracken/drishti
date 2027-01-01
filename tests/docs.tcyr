@@ -10,7 +10,9 @@
 #   * IT WORKS. Each runs on streams with a known answer, the size of an SPS that gives another size, and no error, to a
 #     caller who leaves the header byte in.
 #   * THE FIGURES of api.md's paragraph on damage, counted again: how many single flipped bits of a small stream's
-#     picture data are refused, and how many give other pictures without an error; and that a lost picture that is no
+#     picture data are refused, and how many give other pictures without an error; the same of frames of VP8 and VP9
+#     left out, and that a frame's first byte says whether it is a key frame, as the page has it (0.11.10);
+#     and that a lost picture that is no
 #     reference, a temporal layer taken out, or one an IDR picture's no_output_of_prior_pics_flag drops, goes unsaid;
 #   * how late a picture comes at most, counted on every seed; and the number of mutated streams the gate holds.
 # KNOWN ANSWERS. The digests are over the samples in output order, d = ( 31 d + sample + index ) mod 2^31: the H.264
@@ -1116,6 +1118,102 @@ fn test_damage() {
     doc_flips(1, "tests/repro/srmin-24x24.ivf", 400, 16008, 399, 1, 0);
     return 0;
 }
+# Frame k of an IVF file of VP8 or (nine 1) VP9, whose payloads are at Doc_At and Doc_Len: its picture's digest, 0 for
+# none; what the decoder says, at Doc_E
+var Doc_E = 0;
+fn doc_frame(nine, k): i64 {
+    var at = load64(Doc_At + (k * 8));
+    var len = load64(Doc_Len + (k * 8));
+    var pic = 0;
+    if (nine) { pic = vp9_decoder_decode(Doc_Vp9, at, len, &Doc_E); }
+    else { pic = vp8_decoder_decode(Doc_Vp8, at, len, &Doc_E); }
+    doc_start();
+    if (pic != 0) { consume(pic); }
+    return Doc_D;
+}
+# Each frame of a stream but the first left out, one at a time: how often an error comes of it, how often other pictures
+# and no error, and how often neither. And what a frame's first byte says of it: whether it is a key frame (0.11.10)
+fn doc_lost(nine, path, told, silent, same) {
+    var n = 0;
+    var e = 0;
+    var r = dr_ivf_reader_init(doc_read(path, &n), n, &e);
+    var was = alloc(DOC_RANGES * 8);
+    var pts = 0;
+    var count = 0;
+    var keys = 0;
+    while ((count < DOC_RANGES) && (dr_ivf_next_frame(r, Doc_At + (count * 8), Doc_Len + (count * 8), &pts) == DR_OK)) {
+        count = count + 1;
+    }
+    var nt = 0; var ns = 0; var nn = 0;
+    var out = 0;                               # the one left out; 0: none yet
+    while (out < count) {
+        if (nine) { vp9_decoder_reset(Doc_Vp9); } else { vp8_decoder_reset(Doc_Vp8); }
+        var other = 0;
+        var said = 0;
+        var k = 0;
+        while ((k < count) && (said == 0)) {
+            if ((k != out) || (out == 0)) {
+                var d = doc_frame(nine, k);
+                if (out == 0) {
+                    store64(was + (k * 8), d);
+                    var b = load8(load64(Doc_At + (k * 8)));
+                    var key = (b & 1) == 0;
+                    var is = vp8_decoder_key_frame(Doc_Vp8);
+                    if (nine) {
+                        key = (b & 12) == 0;
+                        if ((b & 48) == 48) { key = (b & 6) == 0; }
+                        is = vp9_decoder_key_frame(Doc_Vp9);
+                    }
+                    keys = keys + (key == is);
+                }
+                said = Doc_E != DR_OK;
+                other = other | (d != load64(was + (k * 8)));
+            }
+            k = k + 1;
+        }
+        if (out == 0) { assert_eq(said, 0, path); }
+        elif (said) { nt = nt + 1; }
+        elif (other) { ns = ns + 1; }
+        else { nn = nn + 1; }
+        out = out + 1;
+    }
+    assert_eq(keys, count, "a frame's first byte says whether it is a key frame");
+    assert_eq(nt, told, "losses that bring an error, as docs/api.md says");
+    assert_eq(ns, silent, "losses that bring other pictures and no error");
+    assert_eq(nn, same, "losses that change nothing else");
+    return 0;
+}
+# The two frames of a chunk put behind one another without their index are one damaged frame; one by one they decode
+fn test_no_index() {
+    var n = 0;
+    var e = 0;
+    var r = dr_ivf_reader_init(doc_read("tests/vp9/seeds/altref.ivf", &n), n, &e);
+    var key = 0; var size = 0; var chunk = 0; var len = 0; var pts = 0;
+    var frames[128];   # bytes: 8 pairs of i64
+    dr_ivf_next_frame(r, &key, &size, &pts);
+    dr_ivf_next_frame(r, &chunk, &len, &pts);
+    assert_eq(vp9_superframe(chunk, len, &frames, &e), 2, "a hidden frame and a shown one");
+    var all = load64(&frames + 16) + load64(&frames + 24);
+    vp9_decoder_reset(Doc_Vp9);
+    vp9_decoder_decode(Doc_Vp9, key, size, &e);
+    assert_eq(vp9_decoder_decode(Doc_Vp9, chunk, all, &e), 0, "without the index no picture");
+    assert_eq(e, VP9_ERR_BAD_BOOLS, "...and the error that the page says");
+    vp9_decoder_reset(Doc_Vp9);
+    vp9_decoder_decode(Doc_Vp9, key, size, &e);
+    assert_eq(vp9_decoder_decode(Doc_Vp9, chunk, load64(&frames + 8), &e), 0, "one by one the hidden one shows none");
+    assert_eq(e, DR_OK, "...without an error");
+    assert(vp9_decoder_decode(Doc_Vp9, chunk + load64(&frames + 16), load64(&frames + 24), &e) != 0, "the other does");
+    return 0;
+}
+fn test_lost_frames() {
+    doc_lost(0, "tests/vp8/seeds/golden.ivf", 2, 5, 1);
+    doc_lost(0, "tests/vp8/seeds/altref.ivf", 7, 10, 7);
+    doc_lost(1, "tests/vp9/seeds/inter.ivf", 6, 0, 1);
+    doc_lost(1, "tests/vp9/seeds/altref.ivf", 22, 0, 1);
+    doc_lost(1, "tests/vp9/seeds/resilient.ivf", 0, 4, 1);
+    doc_lost(1, "tests/vp9/seeds/profile-3.ivf", 0, 0, 3);   # (not on the page: its first byte has a bit more)
+    return 0;
+}
 # a stream's pictures of nal_ref_idc 0 left out one at a time: no error, the others whole, one fewer
 fn test_lost_picture() {
     var n = 0;
@@ -1356,6 +1454,8 @@ fn main() {
     test_h264_go_on();
     test_h265_go_on();
     test_damage();
+    test_lost_frames();
+    test_no_index();
     test_lost_picture();
     test_delay();
     test_delay_none();
