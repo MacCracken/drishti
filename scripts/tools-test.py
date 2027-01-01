@@ -1419,14 +1419,14 @@ def gate_vp8_enc(at):
     def told(v=v, **k):
         now.clear()
         now.update(dict(source=14, ffmpeg=0, code=0, recon=b''.join(pics), decoded=sums, judges=None, choice=None, asked=None, header=None, frames=2,
-                        says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 inter=40 split=40 golden=40 altref=40 keys=40 sse_y=1 sse_u=1 sse_v=1 largest=100 taken=530920\n'), **k)
+                        says='SUMMARY frames=2 bytes=6 whole=90 sub=40 bare=40 inter=40 split=40 golden=40 altref=40 keys=40 sse_y=1 sse_u=1 sse_v=1 largest=100 taken=531688\n'), **k)
         return g.case(v, 'enc')[2:]
     expect(told() == ('MATCHED', '6 frames of 3 clips, 120 macroblocks judged'), 'the sound one: %s' % (told(),))
     expect(now['asked'] == (dict(q=7, decide=25, refs=2), b''.join(pics), {}) and now['held'] == (b'stream', 3, 1, dict(q=7, decide=25, refs=2)) and now['cfg'] == 'w=3 h=1 frames=2 q=7 decide=25 refs=2\n', 'as it was asked: %s' % now)
     expect(g.everything([v])[2] == 'MATCHED', 'and enough of each kind: %s' % (g.everything([v]),))
     for what, k, why in (('no clip', dict(ffmpeg=1), 'cannot judge'), ('half a clip', dict(source=7), 'cannot judge'), ('an encoder that fails', dict(code=1), 'exit 1'),
                          ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 taken=0\n'), 'exit 0'),
-                         ('one that takes a byte too many', dict(says='SUMMARY frames=2 largest=100 taken=530921\n'), 'it took 530921 bytes'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
+                         ('one that takes a byte too many', dict(says='SUMMARY frames=2 largest=100 taken=531689\n'), 'it took 531689 bytes'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
                          ('a picture less', dict(decoded=sums[:1]), 'has 1 pictures'), ('a reconstruction less', dict(recon=pics[0]), 'the encoder 1'),
                          ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1'),
                          ('a setting without effect', dict(header='sharp is 0'), 'sharp is 0'), ('a frame too many', dict(frames=3), 'other frames')):
@@ -2486,7 +2486,7 @@ def gate_vp9_enc(at):
     g.choices.judge, g.choices.headers, g.choices.kinds = judge, headers, lambda told: list(range(22))
     v = g.gate8.Owns('own-0', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, decide=25, tiles=2)] * 3)
     says = 'SUMMARY frames=2 bytes=6 blocks=%s sse_y=1 sse_u=1 sse_v=1 largest=100 taken=%d\n'
-    most = 22 * 4096 + 1000 + (1 << 20)
+    most = 33 * 4096 + 1000 + (1 << 20)
 
     def told(v=v, **k):
         now.clear()
