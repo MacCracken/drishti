@@ -103,7 +103,7 @@ streams, and 92 clips of vpxenc's, at each of its speeds and with each of its to
 **VP8, encode.** Since 0.11.5, and since 0.11.8 at a target bitrate (VBR, CBR, CQ) with key frames where scenes begin: key frames with every intra mode, inter frames with a motion search to quarter samples in up to
 three pictures and macroblocks in up to sixteen pieces, each choice by rate and distortion (`vp8_encoder_*`). libvpx, ffmpeg and drishti decode
 what it writes to its own reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the RFC, judges the
-choices themselves. Against two passes of `vpxenc --good --cpu-used=0` at the same targets it takes 1.0% fewer bits at equal quality, over eight clips of real footage.
+choices themselves. Against two passes of `vpxenc --good --cpu-used=0` at the same targets it takes 0.9% fewer bits at equal quality, over eight clips of real footage.
 
 **VP9, decode.** All four profiles, 8 to 12 bits, every chroma format: superframes with hidden and repeated pictures, one or
 two references, also of another size, segments, tiles, lossless blocks, layered streams; through a streaming decoder
@@ -118,7 +118,7 @@ of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 to 4x4, transforms of every size, every intra mode, a motion search to eighths of a sample in up to three pictures, the mean of two of them, pictures coded
 ahead of their turn and hidden, which ones it chooses itself where it may look ahead, tiles, each choice by rate and distortion (`vp9_encoder_*`). libvpx, ffmpeg and drishti decode what it writes to its own
 reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves. Against two
-passes of `vpxenc --good --cpu-used=0` at the same targets it takes 10.3% fewer bits at equal quality, over the same eight clips, where it looks ahead by groups of eight (`vp9_encoder_set_lookahead`).
+passes of `vpxenc --good --cpu-used=0` at the same targets it takes 10.5% fewer bits at equal quality, over the same eight clips, where it looks ahead by groups of eight (`vp9_encoder_set_lookahead`).
 
 **Gates at 0.11.9:** `make test` 114 suites, 140,350 assertions; `make fuzz` 7,546 assertions over nineteen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0

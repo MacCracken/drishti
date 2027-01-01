@@ -243,4 +243,4 @@ few bytes each and pull the scale down in every group. The index swings less the
 
 What it comes to, eight clips of 60 pictures, each at four targets, the length told: VP8 within 2.1%, VP9 0.4% off on average and 1.3% at most, 1.3% on
 average where it looks ahead (5.6% under at most, on the clip of cuts). vpxenc's two passes, same targets: 5.1% on average.
-At equal quality drishti's VP8 takes 1.0% fewer bits than they do and its VP9 10.3% fewer (`scripts/vpx-bd.py`; the gates hold both to it).
+At equal quality drishti's VP8 takes 0.9% fewer bits than they do and its VP9 10.5% fewer (`scripts/vpx-bd.py`; the gates hold both to it).

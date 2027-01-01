@@ -30,7 +30,7 @@ repair in VP8's encoder (below): everything new holds it.
 
 **0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
 frames where scenes begin; VP9's lookahead, and the bar; what the reviews found. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
-of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahead, 10.3% fewer.
+of real footage, VP8 takes 0.9% fewer bits at equal quality and VP9, looking ahead, 10.5% fewer.
 - **One controller for four encoders** (`src/rc.cyr`, ADR 0004). What is VP8's and VP9's of it is a model, fitted to 21 curves each, and the steps of their indices. New in it: a picture attempt
   by attempt (`dr_rc_open`, `dr_rc_again`), so that no encoder writes the loop again; a key frame finer than the plan (two thirds of a doubling: 4.4% fewer bits); a frame ahead of its turn,
   with bits of its own; a scene that begins with a key frame measures the clip anew.
@@ -2712,7 +2712,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   tables against the RFC's text (`tables`). Since 0.11.4 also the 5 streams libvpx is tested to refuse without harm
   (`tests/vp8/invalid.tsv`; `invalid`), 12 files of several streams one behind the other (`joined`), and 92 clips that libvpx's
   encoder makes there, judged by the port, libvpx and ffmpeg (`vpxenc`). Since 0.11.5 the 62 and 500 drawn streams read and
-  written again (`rewrite`), and 491 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's decoder, each
+  written again (`rewrite`), and 499 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's decoder, each
   header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Since 0.11.8 its rate
   control, by a second controller (`rate`), and its bits beside two passes of vpxenc's (`bd`); since 0.11.9 every kind of size,
   any two settings together and settings that change in mid-stream (`matrix`). Some five minutes.
@@ -2726,7 +2726,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   Since 0.11.4 also 28 streams that libvpx is tested to refuse without harm (`tests/vp9/invalid.tsv`; `invalid`), 20 files of
   several streams of other sizes, depths and formats one behind the other (`joined`), and 133 clips that libvpx's encoder
   makes there, in every profile and with each of its tools (`vpxenc`). Since 0.11.6 the 306 streams of 8 bits and 643 drawn ones
-  read and written again (`rewrite`), and 563 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
+  read and written again (`rewrite`), and 576 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
   decoder, each header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`); and
   `rate`, `bd` and `matrix` as VP8's. Some twenty minutes.
 - `make bench-vpx` (0.11.4) — VP8's and VP9's decoders over all of libvpx's streams against libvpx without SIMD, and ffmpeg; red
