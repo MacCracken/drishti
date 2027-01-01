@@ -36,7 +36,7 @@ def load(name):
 ref, pic, fwd = load('vp9_ref'), load('vp9_pic_ref'), load('vp9_fwd_ref')
 COST = [2048] + [math.floor(256 * math.log2(256 / n) + 0.5) for n in range(1, 257)]   # of a value whose odds are n in 256, 1/256 of a bit
 PART, SUB, TX, YMODE, UVMODE, LOOP, INTER, FULL = 1, 2, 4, 8, 16, 32, 64, 256
-ALL = 127
+SCENE, ALL = 512, 639
 YMODES, SUBMODES, UVMODES, ROUND, LAMBDA = 4, 5, 3, 48, 80
 VECTORS, GOLDEN, PARTS, OWN, FINE = 2, 4, 12, 10, 200
 HEX, AROUND, LONG = 16, 2, 16376   # the search's
@@ -1079,7 +1079,7 @@ def plan(k, pictures):
     out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
     for n in range(pictures):
         q, early = k['qs'][n] if 'qs' in k else ((k['q'] + n * k['qstep']) % 256, k['aheadq'])
-        if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint']:
+        if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint'] or n in k.get('scenes', ()):
             out.append(Coded(n, 1, True, q, [0, 0, 0], 255))
             since, age, gold, slot, left = 1, 1, 1, False, -1
             continue
@@ -1147,6 +1147,30 @@ def headers(stream, w, h, sets, tables=None):
     return len(chunks)
 
 
+def tried(said, sets, stream, recon, yuv, w, h):
+    """the driver's lines SCENE: ( the pictures whose frames became key frames, those that were tried ), each held to what it says: the one that costs less, which at a
+    fixed index costs what it is said to, by its bytes and, where the picture is whole squares of 8x8, its squared error; or Wrong"""
+    lines, k = [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith('SCENE ')], dict(DEFAULTS, **sets)
+    if lines and not (k['decide'] & SCENE and k['decide'] & INTER):
+        raise Wrong('a scene that nobody asked for')
+    chunks, size = list(ref.chunks(stream)), w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+    for n, is_key, inter, key, q, bits in lines:
+        if is_key and key >= inter or 'qs' not in k and is_key != (key < inter):
+            raise Wrong('picture %d is %s key frame for a scene, which costs %d as an inter frame and %d as one' % (n, 'a' if is_key else 'no', inter, key))
+        if len(ref.superframe(chunks[n])) > 1:
+            raise Wrong('picture %d was tried for a scene, and comes with a hidden one' % n)
+        if 'qs' not in k:
+            if is_key and bits != 8 * len(chunks[n]):
+                raise Wrong('picture %d, a key frame for a scene, has %d bits and not %d' % (n, 8 * len(chunks[n]), bits))
+            if not w % 8 and not h % 8:
+                far = sum((a - b) ** 2 for a, b in zip(recon[n * size:(n + 1) * size], yuv[n * size:(n + 1) * size]))
+                f = ref.Tables().ac_q[8][q]
+                cost = (far << 12) + ((f * f * LAMBDA >> 4) * (len(chunks[n]) * 2048) >> 8)
+                if cost != (key if is_key else inter):
+                    raise Wrong('picture %d costs %d, and is said to cost %d' % (n, cost, key if is_key else inter))
+    return [x[0] for x in lines if x[1]], [x[0] for x in lines]
+
+
 def judge(stream, yuv, sets, recon=None, tables=None, told=None):
     """how many blocks were decided, each as the stream has it; or Wrong. sets: the driver's settings; recon: what the encoder says the pictures are"""
     k, s = dict(DEFAULTS, **sets), Reading(tables or ref.Tables(), pic)
@@ -1157,6 +1181,11 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None):
         w, h = s.w, s.h
         if not n:
             headers(stream, w, h, sets, s.t)
+        if c.show and not c.key and not c.again and 'qs' not in k and k['decide'] & SCENE:
+            own = sum(m.ref[0] == ref.INTRA for row in s.grid for m in row)
+            alone = n == 0 or order[n - 1].show      # (behind a hidden one in the same chunk no scene is looked for)
+            if (alone and 16 * own >= 15 * s.cols * s.rows) != (c.picture in k.get('tried', ())):
+                raise Wrong('frame %d: %d of %d squares are intra, and it was %stried as a key frame' % (n, own, s.cols * s.rows, '' if c.picture in k.get('tried', ()) else 'not '))
         if c.again:
             if recon is not None and recon[seen * size:(seen + 1) * size] != recon[(seen - 1) * size:seen * size]:
                 raise Wrong('frame %d: the picture shown again is another one' % n)

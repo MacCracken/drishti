@@ -1476,7 +1476,7 @@ def gate_vp8_rate(at):
     sound = dict(now)
     got = g.rate_case(vbr, at)
     expect(got is not None and got[0] is True and '7 macroblocks judged' in got[1], 'the sound one: %s' % (got,))
-    expect(now['q'] == now['qs'] == now['weighed']['qs'] and now['listed'] == dict(listed=1) and now['weighed']['bares'] == [], 'coded again at its indices, and its choices judged by them')
+    expect(now['q'] == now['qs'] == now['weighed']['qs'] and now['listed'] == dict(listed=1, decide=63) and now['weighed']['bares'] == [], 'coded again at its indices, and its choices judged by them')
 
     def wrong(c, why, **k):
         now.clear()
@@ -1509,11 +1509,50 @@ def gate_vp8_rate(at):
     cases = [g.Whole('rate-model'), vbr, dry]
     expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
     with open(os.path.join(at, 'had-tight'), 'w') as f:
-        f.write('{"gave": 9, "bare": 3, "judged": 100, "modes": 8}')
+        f.write('{"gave": 9, "bare": 3, "judged": 100, "scenes": 4, "modes": 8}')
     expect(g.all_rates(cases + [tight])[2] == 'MATCHED', 'enough of everything: %s' % (g.all_rates(cases + [tight]),))
     os.remove(os.path.join(at, 'had-dry'))
     expect(g.all_rates(cases + [tight])[2] == 'REGRESSED', 'one that was not judged')
     expect(len(g.RATES) + 2 == g.CASES['rate'] and len({x[0] for x in g.RATES}) == len(g.RATES), 'as many as there are to be')
+
+
+@case
+def gate_vpx_scenes(at):
+    """`tried` of vp8_enc_ref.py and vp9_enc_ref.py: what the encoder says of a scene is held to the stream, the picture and the source; and the replay of the
+    controller knows a key frame that an inter frame became"""
+    steps = [4 + n for n in range(256)]              # (made up: the standards' text need not be there)
+    f = steps[40]
+    for name, unit, shift, weight, table in (('vp8', 16, 8, 74, steps), ('vp9', 8, 12, 80, {8: steps})):
+        c = load('refs/%s_enc_ref.py' % name)
+        size = unit * unit * 3 // 2
+        frames = [b'k' * 50, b'i' * 9, b'k' * 30, b'i' * 9]
+        c.ref = types.SimpleNamespace(Tables=lambda: types.SimpleNamespace(ac_q=table), ivf_frames=lambda s: frames, chunks=lambda s: frames, superframe=lambda b: [b])
+        yuv, recon = bytes(size * 4), bytes(size * 2) + bytes([2] * 10 + [0] * (size - 10)) + bytes(size)
+        cost = (40 << shift) + ((f * f * weight >> 4) * (30 * 2048) >> 8)
+        told = lambda line, sets={}: c.tried('TRIAL 0 1 2\n' + line + '\n', sets, b'', recon, yuv, unit, unit)
+        good = 'SCENE 2 1 %d %d 40 240' % (cost + 1, cost)
+        expect(told(good) == ([2], [2]), '%s: the sound one: %s' % (name, told(good)))
+        expect(told('SCENE 1 0 %d %d 40 999' % ((f * f * weight >> 4) * (9 * 2048) >> 8, 1 << 60)) == ([], [1]), '%s: one that stays an inter frame' % name)
+        for what, line, sets in (('one that costs more', 'SCENE 2 1 %d %d 40 240' % (cost, cost), {}), ('one that costs less, and is not taken', 'SCENE 2 0 %d %d 40 240' % (cost + 1, cost), {}),
+                                 ('other bits', good[:-3] + '248', {}), ('another error', 'SCENE 2 1 %d %d 40 240' % (cost + 9, cost + 8), {}), ('nobody asked', good, dict(decide=63 if name == 'vp8' else 127))):
+            try:
+                told(line, sets)
+            except c.Wrong:
+                continue
+            expect(False, '%s: %s passes' % (name, what))
+        expect(told('SCENE 2 1 9 8 40 1', dict(qs=[1] * 4)) == ([2], [2]), '%s: with a target the index is another behind it, and the replay holds the bits' % name)
+    R = load('refs/vpx_rate_ref.py')
+    for size, stays in ((lambda q: 90000 // (q + 20), False), (lambda q: 40000, True)):
+        ctl, frames, trial = R.Vp8Controller(64, 64, 90000, 30, 1).as_encoder(0), [], None
+        for k in range(8):
+            first = []
+            q, bare, gave = ctl.picture(R.INTER if k else R.KEY, lambda at, empty: 8 * size(at) // (1 if k in (0, 5) else 9), k == 5 and (lambda at: first.append(at) or 8 * size(at)))
+            frames.append(('picture %d' % k, R.INTER if k else R.KEY, q, 8 * size(q) // (1 if k in (0, 5) else 9), bare, gave, 0, (first[0], 8 * size(first[0])) if first else None))
+            trial = trial or ctl.trial
+        again = lambda frames: R.replay(R.Vp8Controller(64, 64, 90000, 30, 1).as_encoder(0), frames, trial)
+        expect(again(frames) is None, 'the replay of a stream with a scene: %s' % again(frames))
+        expect(again(frames[:5] + [frames[5][:7] + (None,)] + frames[6:]) is not None, 'a scene that nobody speaks of')
+        expect(again(frames[:5] + [frames[5][:7] + ((frames[5][7][0] + 1, frames[5][7][1]),)] + frames[6:]) is not None, 'one tried at another index')
 
 
 @case
@@ -2118,7 +2157,7 @@ def gate_vp9_rate(at):
     sound = dict(now)
     got = g.rate_case(vbr, at)
     expect(got is not None and got[0] is True and '6 ahead of their turn' in got[1] and '7 blocks judged' in got[1], 'the sound one: %s' % (got,))
-    expect(now['q'] == [max(x, 0) for v in now['qs'] for x in v] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(ahead=5, listed=1), 'coded again at its indices, and its choices judged by them')
+    expect(now['q'] == [x for q, early in now['qs'] for x in (q, max(early, 0), 0)] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(ahead=5, listed=1, decide=127), 'coded again at its indices, and its choices judged by them')
 
     def wrong(c, why, **k):
         now.clear()
@@ -2151,7 +2190,7 @@ def gate_vp9_rate(at):
     cases = [g.gate8.Whole('rate-model'), vbr, dry]
     expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
     with open(os.path.join(at, 'had-tight'), 'w') as f:
-        f.write('{"gave": 9, "bare": 3, "drops": 2, "hidden": 9, "judged": 100, "modes": 8}')
+        f.write('{"gave": 9, "bare": 3, "drops": 2, "hidden": 9, "scenes": 2, "judged": 100, "modes": 8}')
     tight = g.Rate('tight', 'a', 64, 64, 30, None, {})
     expect(g.all_rates(cases + [tight])[2] == 'MATCHED', 'enough of everything: %s' % (g.all_rates(cases + [tight]),))
     os.remove(os.path.join(at, 'had-dry'))
@@ -2386,8 +2425,8 @@ def gate_vp9_command(at):
         return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
-    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 63 else 'REGRESSED', '')
-    g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 13 else 'REGRESSED', '')
+    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 64 else 'REGRESSED', '')
+    g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 15 else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}

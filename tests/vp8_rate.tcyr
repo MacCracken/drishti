@@ -66,7 +66,7 @@ var Rc = 0;
 
 # vpx_rate_ref.py's size( ): the bits of picture k at the index q, or with nothing in it
 fn size_of(kind, k, q, bare): i64 {
-    if (bare != 0) { return 160 + (8 * (k % 3)); }
+    if (bare != 0) { if (kind == 7) { return 200; } return 160 + (8 * (k % 3)); }
     var step = load16(VP8_T + VP8T_AC_Q + (q * 2)) + 10;
     if (kind == 1) {
         if (k == 0) { return 3200000 / step; }
@@ -82,18 +82,28 @@ fn size_of(kind, k, q, bare): i64 {
         if ((k % 10) == 0) { return 3000000 / step; }
         return (300000 + (9000 * (k % 10))) / step;
     }
-    if (kind == 6) { if (bare != 0) { return 200; } return 150000 - q; }
+    if (kind == 6) {
+        if (k < 8) { if (k == 0) { return 3200000 / step; } return 200000 / step; }
+        if (k < 14) { if (k == 8) { return 9000000 / step; } return 700000 / step; }
+        if (k == 14) { return 700000 / step; }
+        return 30000 / step;
+    }
+    if (kind == 7) { return 150000 - q; }
     return 30000 - (100 * q);
 }
-# Pictures of a kind through the controller r, as an encoder has them; types: a digit for each, DRRC_KEY ..
+# Pictures of a kind through the controller r, as an encoder has them; types: a digit for each, DRRC_KEY .., or 3: one
+# that is opened as an inter frame, takes a third more bits as such, and becomes the key frame of another scene
 fn drive(r, kind, w, h, types: cstring): i64 {
     Rc = r;
     Gave = 0;
     Gave_Dg = 0;
     var k = 0;
     while (load8(types + k) != 0) {
-        var q = dr_rc_open(r, load8(types + k) - 48, w * h);
+        var t = load8(types + k) - 48;
+        if (t == 3) { t = DRRC_INTER; }
+        var q = dr_rc_open(r, t, w * h);
         var bare = 0;
+        if (load8(types + k) == 51) { q = dr_rc_scene(r, q, size_of(kind, k, q, 0)); }
         var next = dr_rc_again(r, size_of(kind, k, q, 0));
         while (next != DRRC_KEPT) {
             if (next == DRRC_BARE) { bare = 1; } else { q = next; }
@@ -212,6 +222,16 @@ fn scenarios(): i64 {
     is("48 48 32 35 32 26 22 20 19 19 19 42",
       57, 40540, 62142, 803, 0 - 73341, 0 - 75974, 0, 0,
       "M one, and none is foreseen");
+    finer(0, 43691, 0);
+    scenario(6, 352, 288, 900000, 30, 1, 0, 127, 24, "011111113111113111111111", 0, 6000, 4000, 0, 0);
+    is("12 21 9 5 1 0 0 0 42 58 38 34 26 19 0 0 0 0 0 0 0 0 0 0",
+      14, 114285, 0 - 66828, 0 - 364818, 0 - 299282, 209843, 0, 0,
+      "O two more scenes, and a key frame at the first picture of each");
+    finer(0, 43691, 0);
+    scenario(6, 352, 288, 300000, 30, 1, 0, 60, 0, "01111111311111311111", 1, 30, 30, 0, 11);
+    is("60 1127 1127 1127 60 46 44 43 1127 60 60 60 60 60 60 26 11 6 2 0",
+      41, 58181, 0 - 74712, 0 - 339265, 0 - 273729, 0, 11, 664289673163,
+      "P the same through 30 ms, a range: the first one fits at no index, and there is no key frame");
     scenario(4, 352, 288, 90000000, 30, 1, 0, 127, 0, "011111", 0, 6000, 4000, 0, 0);
     is("0 0 0 0 0 0",
       0, 214285, 70767, 0 - 135622, 0 - 70086, 17668931, 0, 0,
@@ -229,7 +249,7 @@ fn scenarios(): i64 {
     dr_rc_set_target(r, 100000, 25, 1);
     dr_rc_set_mode(r, DRRC_CBR);
     dr_rc_set_buffer(r, 1000, 1000);
-    drive(r, 6, 352, 288, "11");
+    drive(r, 7, 352, 288, "11");
     is("1127 1127",
       5, 149995, 364721, 578481, 644017, 0, 20, 330631008850,
       "a model that says too much");
@@ -245,7 +265,8 @@ fn scenarios(): i64 {
 var W = 80;
 var H = 64;
 var Kind = 0;     # 0 a texture that moves, 1 noise, another in each picture
-var Cut = 1000;   # from this picture on another texture, a harder one
+var Cut = 1000;   # from this picture on another texture, a harder one,
+var Plain = 0;    # or a slope
 var Src = 0;
 var Dec = 0;      # drishti's decoder: every frame goes through it
 var Pic = 0;      # the picture it made last
@@ -263,6 +284,7 @@ fn picture(k): i64 {
                 var b = y + (k >> s);
                 var v = 90 + ((((a * 7) + (b * 13)) ^ (a * b)) & 31) + ((a >> 3) * 5) + ((b >> 2) * 3);
                 if (k >= Cut) { v = ((a * 37) ^ (b * 91)) + (a * b * 5); }
+                if ((k >= Cut) && Plain) { v = 250 - (x * 2) - y; }
                 if (Kind == 1) { v = ((((x + 3) * 7919) ^ ((y + (k * 31)) * 104729)) >> 3) + ((x * y * (k + 1)) >> 2); }
                 dr_frame_set(Src, p, x, y, v & 255);
                 x = x + 1;
@@ -292,12 +314,15 @@ fn same_picture(a, b): i64 {
 
 var Outs = 0;     # the frames of the last clip, a copy of each, and their bytes; i64
 var Lens = 0;
+var Keys = 0;     # whether each is a key frame; i64
 var Bares = 0;    # how many were bare,
 var Recs = 0;     # and how many attempts were given up
 var Dry = 0;      # how many found less in the buffer than they took, with so many bits in it at first, a picture, and
 var Full = 0;     # at most
 var Share = 0;
 var Size = 0;
+var Apart = 0;    # how often the controller took it to be another,
+var Track = 0;    # where these are the encoder's settings
 
 # n pictures from number `from` on through e as it is set: their bits, or below 0 what is wrong
 fn code(e, from, n): i64 {
@@ -322,6 +347,7 @@ fn code(e, from, n): i64 {
         store64(Outs + (k * 8), keep);
         store64(Lens + (k * 8), len);
         store64(Got + (k * 8), vp8_encoder_last_q(e));
+        store64(Keys + (k * 8), vp8_encoder_last_key(e));
         Bares = Bares + vp8_encoder_last_bare(e);
         Recs = Recs + vp8_encoder_rc_recodes(e);
         bits = bits + (len * 8);
@@ -329,18 +355,21 @@ fn code(e, from, n): i64 {
         Dry = Dry + (Full < 0);
         Full = Full + Share;
         if (Full > Size) { Full = Size; }
+        # (what the controller takes the buffer to hold is what there is for who reads the stream)
+        if (Track) { Apart = Apart + (dr_rc_fullness(load64(e + VP8E_RCS)) != Full); }
         k = k + 1;
     }
     return bits;
 }
-# The last clip again, n pictures of it, at its indices and with no control: how many frames come out the same, byte for
-# byte. f: a new encoder, set as the other was
+# The last clip again, n pictures of it, at its indices, with its key frames and with no control: how many frames come
+# out the same, byte for byte. f: a new encoder, set as the other was, which is told what the other found out of itself
 fn twins(f, n): i64 {
     var good = 0;
     var k = 0;
     while (k < n) {
         picture(k);
         vp8_encoder_set_q(f, load64(Got + (k * 8)));
+        if (load64(Keys + (k * 8)) != 0) { vp8_encoder_force_key(f); }
         var len = 0;
         var err = 0;
         var out = vp8_encoder_encode(f, Src, &len, 0, &err);
@@ -385,7 +414,7 @@ fn rated(mode, q, decide, bps): i64 {
 }
 fn plain(decide): i64 {
     var err = 0;
-    return vp8_encoder_new(0, decide, &err);
+    return vp8_encoder_new(0, decide & (VP8ENC_DECIDE_ALL - VP8ENC_DECIDE_SCENE), &err);
 }
 fn control(bps, num, den, left): i64 {
     var r = vp8_rate_new();
@@ -401,6 +430,7 @@ fn modes(): i64 {
     assert_eq(vp8_encoder_set_frames_left(e, 24), DR_OK, "24 pictures to come");
     var bits = code(e, 0, 24);
     within(permille(bits, 24, 120000, 30, 1), 950, 1050, "120 kb/s over 24 pictures, within a twentieth");
+    assert_eq(load64(load64(e + VP8E_RCS) + DRRC_NPIX), W * H, "a picture is so many samples");
     assert_eq(Bares + Recs, 0, "nothing is coded again, nothing is bare");
     assert_eq(replays(control(120000, 30, 1, 24), e, 24, 0), 1, "every index is the controller's");
     assert_eq(twins(plain(VP8ENC_DECIDE_ALL), 24), 24, "and the bytes are those of these indices");
@@ -445,6 +475,7 @@ fn modes(): i64 {
 # a buffer that a cut would run dry
 fn recodes(): i64 {
     test_group("a buffer");
+    Track = 1;
     Cut = 9;
     var e = rated(VP8ENC_RC_CBR, 26, VP8ENC_DECIDE_ALL, 200000);
     assert_eq(vp8_encoder_set_buffer(e, 200, 160), DR_OK, "200 ms of the target, 160 of them there");
@@ -466,6 +497,7 @@ fn recodes(): i64 {
     Share = 1000;
     var k = 0;
     var bare = 0;
+    var most = 0;
     var odd = 0;
     var first = 0;
     while (k < 24) {
@@ -483,20 +515,32 @@ fn recodes(): i64 {
             odd = odd + (vp8_encoder_mbs(e, 2) != 20) + (vp8_encoder_mbs(e, 3) != 20) + (vp8_encoder_mbs(e, 0) != 0);
             if (load64(Lens) > 30) { odd = odd + 1; }
             odd = odd + (same_picture(Pic, Was) == 0);
+            odd = odd + (load64(load64(Dec + VP8D_STATE) + VP8S_LEVEL) != 0);
+            if (load64(Lens) > most) { most = load64(Lens); }
         }
         dr_frame_copy(Was, load64(load64(e + VP8E_DEC) + VP8D_REFS));
         k = k + 1;
     }
     assert_gt(bare, 3, "frames with nothing in them, where 127 is not enough");
-    assert_eq(odd, 0, "each after 127 was tried, all of it the last picture, in at most 30 bytes");
+    assert_lte(most, 21, "...in at most 21 bytes");
+    assert_eq(odd, 0, "each after 127 was tried, all of it the last picture, and without a filter");
     assert_eq(first, 0, "no other frame but the key frame is more than there is");
     Kind = 0;
+    Track = 0;
     return 0;
 }
 
 fn settings(): i64 {
     test_group("settings");
     var err = 0;
+    # without a target a rate is the encoder's to refuse, and is what a later one is counted by
+    var g = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
+    var no = vp8_encoder_set_frame_rate(g, 0, 1) + vp8_encoder_set_frame_rate(g, 1, 0);
+    no = no + vp8_encoder_set_frame_rate(g, DRRC_FPS_MAX + 1, 1) + vp8_encoder_set_frame_rate(g, 1, DRRC_FPS_MAX + 1);
+    assert_eq(no, 4 * DR_ERR_BOUNDS, "no rate of nothing, over nothing, or past 2^20");
+    assert_eq(vp8_encoder_set_frame_rate(g, 5, 2), DR_OK, "five pictures in two seconds");
+    vp8_encoder_set_bitrate(g, 1000);
+    assert_eq(load64(load64(g + VP8E_RCS) + DRRC_BPT), 400, "...of which each has its share of 1000 bits a second");
     var e = vp8_encoder_new(30, VP8ENC_DECIDE_ALL, &err);
     assert_eq(vp8_encoder_set_rc(e, VP8ENC_RC_VBR), DR_ERR_BOUNDS, "no mode but the fixed index without a target,");
     assert_eq(vp8_encoder_set_rc(e, VP8ENC_RC_CBR), DR_ERR_BOUNDS, "none of them");
@@ -534,8 +578,98 @@ fn settings(): i64 {
     assert_eq((vp8_encoder_last_q(0) * 100) + vp8_encoder_last_bare(0) + vp8_encoder_rc_recodes(0), 0 - 100,
       "...and -1, 0 and 0 of it");
     assert_eq((q * 10) + b, 0 - 10, "...with -1 and 0 bits");
+    q = 7;
+    b = 7;
+    vp8_encoder_rc_trial(0, &q, &b);
+    assert_eq((q * 10) + b, 0 - 10, "...nor a trial");
     vp8_encoder_rc_trial(e, &q, &b);
     return assert_eq((q * 10) + b, 0 - 10, "as of a trial that has not been");
+}
+
+# the squared error of the last picture, of all three planes, and what it costs with len bytes by lambda at the index q
+fn cost_of(rec, q, len): i64 {
+    var sum = 0;
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(Src, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(Src, p)) {
+                var d = dr_frame_get(Src, p, x, y) - dr_frame_get(rec, p, x, y);
+                sum = sum + (d * d);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    var f = load16(VP8_T + VP8T_AC_Q + (q * 2));
+    return (sum * 256) + ((((f * f * 74) / 16) * len * 2048) / 256);
+}
+# Another scene: its first picture is a key frame where that costs less than the inter frame, each as an encoder makes
+# it that is told which it has to be
+fn scenes(): i64 {
+    test_group("scenes");
+    var err = 0;
+    Cut = 5;
+    var some = 0;      # the scenes that became key frames, and those that were tried and did not
+    var none = 0;
+    var wrong = 0;
+    var same = 0;
+    var q = 0;
+    while (q < 256) {
+        Plain = q > 127;
+        var at = q & 127;
+        var e = vp8_encoder_new(at, VP8ENC_DECIDE_ALL, &err);
+        var inter = plain(VP8ENC_DECIDE_ALL);
+        var key = plain(VP8ENC_DECIDE_ALL);
+        vp8_encoder_set_q(inter, at);
+        vp8_encoder_set_q(key, at);
+        var k = 0;
+        var is = 0;    # whether the scene began with a key frame
+        while (k < 7) {
+            picture(k);
+            if (k == 5) { vp8_encoder_force_key(key); is = 0; }
+            var len = 0;
+            var ilen = 0;
+            var klen = 0;
+            var irec = 0;
+            var krec = 0;
+            var out = vp8_encoder_encode(e, Src, &len, 0, &err);
+            var iout = vp8_encoder_encode(inter, Src, &ilen, &irec, &err);
+            var kout = vp8_encoder_encode(key, Src, &klen, &krec, &err);
+            var s[32];     # bytes: 4 i64
+            var tried = vp8_encoder_last_scene(e, &s);
+            var a = load64(&s);
+            var b = load64(&s + 8);
+            if ((k != 5) || Plain) { wrong = wrong + (tried != (k == 5)); }
+            if (tried != 0) {
+                wrong = wrong + (a != cost_of(irec, at, ilen)) + (b != cost_of(krec, at, klen));
+                wrong = wrong + (load64(&s + 16) != at) + (load64(&s + 24) != (klen * 8));
+                wrong = wrong + (vp8_encoder_last_key(e) != (b < a));
+                some = some + vp8_encoder_last_key(e);
+                none = none + 1 - vp8_encoder_last_key(e);
+            }
+            if (vp8_encoder_last_key(e) != 0) { is = 1; }
+            if (is && (k > 4)) { same = same + ((len == klen) && memeq(out, kout, len)); }
+            else { same = same + ((len == ilen) && memeq(out, iout, len)); }
+            k = k + 1;
+        }
+        q = q + 32;
+    }
+    Plain = 0;
+    assert_eq(wrong, 0, "tried where the scene changes, and there alone, and what costs less is what stays");
+    assert_gt(some, 2, "a slope behind a texture is a key frame at most indices");
+    assert_gt(none, 0, "a harder texture is not always");
+    assert_eq(same, 8 * 7, "the frames are those of the encoder that was told so, and so are those behind them");
+    # without the decision no frame is tried
+    var e = plain(VP8ENC_DECIDE_ALL);
+    code(e, 0, 8);
+    assert_eq(vp8_encoder_last_key(e) + load64(Keys + 40), 0, "an encoder that does not look has no key frame there");
+    var s[32];
+    assert_eq(vp8_encoder_last_scene(0, &s) + load64(&s + 24), 0, "no encoder: nothing was tried");
+    Cut = 1000;
+    return 0;
 }
 
 # Settings that change between pictures
@@ -628,6 +762,14 @@ fn memory(): i64 {
         k = k + 1;
     }
     assert_eq(dr_alloc_global_bytes(), kept, "behind the twentieth frame nothing is taken");
+    # made while a caller's own memory is in use, all of an encoder outlives that
+    var arena = dr_arena_new(65536);
+    var prev = dr_alloc_scope(arena);
+    e = vp8_encoder_new(0, VP8ENC_DECIDE_ALL, &k);
+    dr_arena_reset(arena);
+    dr_fill(dr_alloc(60000), 0xA5, 60000);
+    dr_alloc_scope(prev);
+    assert_eq(load64(load64(e + VP8E_RCS) + DRRC_QTOP), 127, "the controller, too");
     Cut = 1000;
     var n = 0;
     assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure of an allocation is DR_ERR_OOM, and stays");
@@ -661,6 +803,7 @@ fn main() {
     Got = alloc(64 * 8);
     Outs = alloc(64 * 8);
     Lens = alloc(64 * 8);
+    Keys = alloc(64 * 8);
     Src = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
     Was = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
     Dec = vp8_decoder_new();
@@ -670,9 +813,11 @@ fn main() {
     modes();
     recodes();
     settings();
+    scenes();
     changes();
     long_ones();
     memory();
+    assert_eq(Apart, 0, "the controller's buffer is always the reader's");
     assert_eq(Bad, 0, "every picture is what drishti's decoder makes");
     return assert_summary();
 }

@@ -40,7 +40,7 @@ ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 fwd = load('vp8_fwd_ref', 'scripts', 'refs', 'vp8_fwd_ref.py')
 COST = [2048] + [math.floor(256 * math.log2(256 / n) + 0.5) for n in range(1, 257)]
-Y, SUB, UV, LOOP, P, SPLIT, ALL = 1, 2, 4, 8, 16, 32, 63
+Y, SUB, UV, LOOP, P, SPLIT, SCENE, ALL = 1, 2, 4, 8, 16, 32, 64, 127
 GOLDEN, HEX, TWICE, FAR, LONG = 8, 16, 2, 2046, 32760
 PAD = 20         # samples outside the picture that a prediction's plane has: a macroblock may lie its own size outside
 ROUND, LAMBDA = 43, 74
@@ -717,7 +717,7 @@ def headers(stream, w, h, sets, tables=None):
         key, at = not tag & 1, 3 if tag & 1 else 10
         s.version = tag >> 1 & 7
         s.header(ref.Reader(f[at:at + (tag >> 5)], 0), key)
-        due = n == 1 or not k['decide'] & P or k['force'] and n == k['force'] + 1 or k['keyint'] and since >= k['keyint']
+        due = n == 1 or not k['decide'] & P or k['force'] and n == k['force'] + 1 or k['keyint'] and since >= k['keyint'] or n - 1 in k.get('scenes', ())
         since = 0 if key else since
         golden = not key and k['refs'] > 1 and since % GOLDEN == 0
         since += 1
@@ -756,6 +756,9 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
         for _ in ref.read(one, s):
             pass
         try:
+            own = sum(not m.ref for row in s.mbs for m in row)
+            if not key and 'qs' not in k and k['decide'] & SCENE and (16 * own >= 15 * s.cols * s.rows) != (n in k.get('tried', ())):
+                raise Wrong('%d macroblocks of %d are intra, and it was %stried as a key frame' % (own, s.cols * s.rows, '' if n in k.get('tried', ()) else 'not '))
             if n in k.get('bares', ()):
                 g.nothing(s)
             else:
@@ -772,6 +775,30 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
     if told is not None:
         told += g.kinds + [g.clamped, g.taken, g.sent, g.both, g.bare_subs]
     return g.weighed
+
+
+def tried(said, sets, stream, recon, yuv, w, h):
+    """the driver's lines SCENE: ( the frames that became key frames, those that were tried ), each held to what it says: the one that costs less, which at a
+    fixed index costs what it is said to, by its bytes and, where the picture is whole macroblocks, its squared error; or Wrong"""
+    lines, k = [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith('SCENE ')], dict(DEFAULTS, **sets)
+    if lines and not (k['decide'] & SCENE and k['decide'] & P):
+        raise Wrong('a scene that nobody asked for')
+    frames, size = list(ref.ivf_frames(stream)), w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+    for n, is_key, inter, key, q, bits in lines:
+        if is_key and key >= inter:
+            raise Wrong('frame %d is a key frame for a scene, which costs %d and not %d' % (n, key, inter))
+        if 'qs' not in k and is_key != (key < inter):
+            raise Wrong('frame %d is no key frame for a scene, which costs %d and not %d' % (n, key, inter))
+        if 'qs' not in k:
+            if is_key and bits != 8 * len(frames[n]):
+                raise Wrong('frame %d, a key frame for a scene, has %d bits and not %d' % (n, 8 * len(frames[n]), bits))
+            if not w % 16 and not h % 16:
+                far = sum((a - b) ** 2 for a, b in zip(recon[n * size:(n + 1) * size], yuv[n * size:(n + 1) * size]))
+                f = ref.Tables().ac_q[q]
+                cost = (far << 8) + ((f * f * LAMBDA >> 4) * (len(frames[n]) * 2048) >> 8)
+                if cost != (key if is_key else inter):
+                    raise Wrong('frame %d costs %d, and is said to cost %d' % (n, cost, key if is_key else inter))
+    return [x[0] for x in lines if x[1]], [x[0] for x in lines]
 
 
 def priced(said):

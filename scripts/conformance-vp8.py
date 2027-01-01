@@ -90,7 +90,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 52, 'rate': 14}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 54, 'rate': 16}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -448,7 +448,7 @@ class Own:
     """a clip for drishti's encoder: what ffmpeg makes it of, and the driver's settings (programs/vp8-enc.cyr)"""
     def __init__(self, source, w, h, frames, **sets):
         self.source, self.w, self.h, self.frames, self.sets = source, w, h, frames, sets
-        self.again = self.all = False   # whether it is there to be coded again, a partition being too long; to be judged however long it is
+        self.again = self.all = self.cuts = False   # whether it is there to be coded again, a partition being too long; to be judged however long it is; for its scenes
 
     def judged(self):
         """whether it is small enough to be judged choice by choice: the judge looks for every vector again"""
@@ -462,6 +462,17 @@ class Own:
 OWN_SOURCES = ('testsrc2=s={0}x{1}:r=30', 'mandelbrot=s={0}x{1}:r=30', 'life=s={0}x{1}:r=30:mold=10:ratio=0.1:death_color=#C83232:life_color=#00ff00',
                'cellauto=s={0}x{1}:r=30:rule=110', 'nullsrc=s={0}x{1}:r=30,noise=alls=100:allf=t', 'nullsrc=s={0}x{1}:r=30,noise=alls=12:allf=t',
                'smptebars=s={0}x{1}:r=30', 'gradients=s={0}x{1}:r=30:speed=0.05:seed=1', 'color=c=white:s={0}x{1}:r=30')
+
+
+def joined(frames, *names):
+    """a source of several, so many pictures of each: another scene every so many"""
+    return ''.join('%s=s={0}x{1}:r=30%s,format=yuv420p,trim=end_frame=%d,setpts=PTS-STARTPTS[v%d];' % (
+        name, {'gradients': ':speed=0.05:seed=1', 'zoneplate': ':kx2=200:ky2=150:kt=3'}.get(name, ''), frames, k) for k, name in enumerate(names)) + \
+        ''.join('[v%d]' % k for k in range(len(names))) + 'concat=n=%d[out0]' % len(names)
+
+
+# some of these scenes begin with a key frame, for that costs less, and some do not
+CUTS = joined(7, 'gradients', 'zoneplate', 'mandelbrot', 'testsrc')
 
 
 def own(seed):
@@ -491,6 +502,12 @@ def owns():
     for k, source in enumerate((OWN_SOURCES[0], OWN_SOURCES[2], OWN_SOURCES[5], OWN_SOURCES[7])):
         out.append(Owns('own-long-%d' % k, [Own(source.format(32, 32), 32, 32, 20 + k, q=30 + 20 * k, refs=2 + (k & 1), force=3 * (k > 1))]))
         out[-1].clips[0].all = True
+    # scenes that change, one of them judged choice by choice
+    out.append(Owns('own-scenes', [Own(CUTS.format(w, h), w, h, n, **sets) for w, h, n, sets in ((96, 64, 28, dict(q=30)), (160, 112, 23, dict(q=60, refs=2)), (80, 75, 23, dict(q=80, parts=2)),
+                                                                                                 (64, 64, 16, dict(q=40, keyint=9)), (112, 64, 23, dict(q=30, version=1)))]))
+    out.append(Owns('own-scenes-judged', [Own(joined(8, 'mandelbrot', name).format(32, 32), 32, 32, 11, q=60) for name in ('gradients', 'testsrc')]))
+    for c in out[-2].clips + out[-1].clips:
+        c.cuts, c.all = True, c.w == 32
     return out
 
 
@@ -536,6 +553,15 @@ def driver(at, c, sets):
     return r, last, {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
 
 
+def scened(c, sets, stream, recon, yuv, said):
+    """the settings, and which frames became key frames because a scene begins with them, and were tried for that; or Wrong"""
+    if 'SCENE ' not in said:
+        return sets
+    with open(yuv, 'rb') as f:
+        scenes, tried = choices.tried(said, sets, stream, recon, f.read(), c.w, c.h)
+    return dict(sets, scenes=scenes, tried=tried)
+
+
 def weighed(c, sets, tables, stream, recon, yuv, said):
     """whether each setting has done what it says, and, where the clip is small enough, each choice is the one that costs least: how many macroblocks
     were judged; or Wrong"""
@@ -549,7 +575,7 @@ def weighed(c, sets, tables, stream, recon, yuv, said):
 
 def enc_case(v, wd):
     """drishti's encoder over the clips"""
-    tables, asked, tot, small = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, {}, 0
+    tables, asked, tot, small, cuts = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, {}, 0, 0
     for c in v.clips:
         made = coded(c, wd, tables, asked)
         if isinstance(made, str):
@@ -558,14 +584,18 @@ def enc_case(v, wd):
         if c.again and not choices.priced(said):
             return '%s: it fits, and was to be too long' % c
         try:
-            small += weighed(c, c.sets, tables, stream, recon, yuv, said)
+            sets = scened(c, c.sets, stream, recon, yuv, said)
+            cuts += len(sets.get('scenes', ()))
+            small += weighed(c, sets, tables, stream, recon, yuv, said)
         except choices.Wrong as x:
             return '%s: %s' % (c, x)
         for k, n in got.items():
             tot[k] = tot.get(k, 0) + n
+    if v.clips[0].cuts and not cuts:
+        return "none of its scenes begins with a key frame"
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `everything`)
         json.dump(dict(tot, judged=small), f)
-    return True, '%d frames of %d clips, %d macroblocks judged' % (tot['frames'], len(v.clips), small)
+    return True, '%d frames of %d clips, %d macroblocks judged%s' % (tot['frames'], len(v.clips), small, ', %d scenes' % cuts if cuts else '')
 
 
 # ---- rate control
@@ -586,6 +616,8 @@ RATES = [
     ('late', FOOTAGE, 176, 144, 29, None, dict(bps=45000, q=10, **{'from': 9}, force=20)),
     ('noise-dry', OWN_SOURCES[4], 96, 80, 24, None, dict(bps=60000, rc=CBR, buf=300, init=300, qmax=110)),
     ('cut-again', "testsrc2=s={0}x{1}:r=30,geq=lum='if(lt(N,7),128,lum(X,Y))':cb='cb(X,Y)':cr='cr(X,Y)'", 64, 48, 12, None, dict(bps=40000, rc=CBR, buf=200, init=150, refs=1)),
+    ('scenes', CUTS, 128, 96, 28, 6, dict(bps=200000, told=1)),
+    ('scenes-cbr', CUTS, 96, 64, 24, None, dict(bps=100000, rc=CBR, buf=250, init=200, keyint=19)),
     ('small-dry', OWN_SOURCES[4], 48, 32, 8, None, dict(bps=30000, rc=CBR, buf=200, init=200, refs=2)),
 ]
 
@@ -636,21 +668,26 @@ def rate_case(c, wd):
         if q != sets['q']:
             return 'a frame at %d before there is a target, not at %d' % (q, sets['q'])
         ctl.count(rates.KEY if key else rates.INTER)
-    why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key else rates.INTER, q, bits, bare, gave.get(k, []), 0) for k, (q, bits, bare, key) in enumerate(shown) if k >= first],
-                       trial[0][1:])
+    try:
+        more = scened(c, dict(sets, qs=[x[0] for x in shown], bares=bares), stream, recon, yuv, said)
+    except choices.Wrong as x:
+        return str(x)
+    scenes = {x[0]: x[1:] for x in (tuple(map(int, x)) for x in re.findall(r'^SCENE (\d+) 1 -?\d+ -?\d+ (\d+) (\d+)$', said, re.M))}
+    why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key and k not in scenes else rates.INTER, q, bits, bare, gave.get(k, []), 0, scenes.get(k)) for k, (q, bits, bare, key) in
+                             enumerate(shown) if k >= first], trial[0][1:])
     if why:
         return 'the controller comes to something else: %s' % why
     # the same pictures at the same indices: the same bytes, where none is bare
     if not bares:
         at = os.path.join(wd, 'enc')
         with open(os.path.join(at, 'build', 'vp8-enc.q'), 'wb') as f:
-            f.write(bytes(x[0] for x in shown))
-        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1))
+            f.write(bytes(x[0] + 128 * (k in scenes) for k, x in enumerate(shown)))
+        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
         with open(os.path.join(at, 'build', 'vp8-enc.ivf'), 'rb') as f:
             if r.returncode or f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     try:
-        small = weighed(c, dict(sets, qs=[x[0] for x in shown], bares=bares), ref.Tables(), stream, recon, yuv, said)
+        small = weighed(c, more, ref.Tables(), stream, recon, yuv, said)
     except choices.Wrong as x:
         return str(x)
     bits = [x[1] for x in shown]
@@ -667,9 +704,9 @@ def rate_case(c, wd):
         if dry:
             return '%d frames took more than the buffer held' % dry
     with open(os.path.join(WORK, 'had-' + c.name), 'w') as f:   # (for `all_rates`)
-        json.dump(dict(gave=sum(map(len, gave.values())), bare=len(bares), judged=small, modes=1 << mode), f)
-    return True, '%d frames at %d to %d, %+.2f%% off the target, %d attempts given up, %d bare, %d macroblocks judged' % (
-        len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, sum(map(len, gave.values())), len(bares), small)
+        json.dump(dict(gave=sum(map(len, gave.values())), bare=len(bares), judged=small, scenes=len(scenes), modes=1 << mode), f)
+    return True, '%d frames at %d to %d, %+.2f%% off the target, %d attempts given up, %d bare, %d scenes, %d macroblocks judged' % (
+        len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, sum(map(len, gave.values())), len(bares), len(scenes), small)
 
 
 def all_rates(cases):
@@ -682,11 +719,10 @@ def all_rates(cases):
                 return 'rate', 'rate-all', 'REGRESSED', 'not all of them were judged'
             with open(path) as f:
                 had.append(json.load(f))
-    gave, bare, small = (sum(x[k] for x in had) for k in ('gave', 'bare', 'judged'))
+    gave, bare, small, scenes = (sum(x[k] for x in had) for k in ('gave', 'bare', 'judged', 'scenes'))
     modes = [sum(x['modes'] == 1 << m for x in had) for m in (VBR, CBR, CQ)]
-    if gave - bare < 3 or bare < 3 or small < 100 or not all(modes):
-        return 'rate', 'rate-all', 'REGRESSED', '%d attempts given up, %d bare frames, %d macroblocks judged, modes %s' % (gave, bare, small, modes)
-    return 'rate', 'rate-all', 'MATCHED', '%d attempts given up, %d bare frames, %d macroblocks judged' % (gave, bare, small)
+    how = 'MATCHED' if gave - bare >= 3 and bare >= 3 and small >= 100 and scenes >= 4 and all(modes) else 'REGRESSED'
+    return 'rate', 'rate-all', how, '%d attempts given up, %d bare frames, %d scenes, %d macroblocks judged, modes %s' % (gave, bare, scenes, small, modes)
 
 
 def everything(cases):

@@ -95,7 +95,7 @@ SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
 PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp9-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp9-enc')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 64, 'rate': 14}
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 65, 'rate': 16}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
@@ -640,7 +640,7 @@ def the_same(results):
 class Own(gate8.Own):
     """a clip for drishti's encoder: what ffmpeg makes it of, and the driver's settings (programs/vp9-enc.cyr)"""
     def judged(self):
-        if self.source.startswith('rule='):
+        if self.source.startswith('rule=') or self.all:
             return True
         k = dict(choices.DEFAULTS, **self.sets)
         inter = self.frames - 1 if k['decide'] & choices.INTER and k['keyint'] != 1 else 0   # (which take the port some five times as long)
@@ -680,6 +680,11 @@ def moving(seed):
 def owns():
     out = [gate8.Owns('own-%d' % k, [own(s) for s in range(k * OWN, (k + 1) * OWN)]) for k in range(40)]
     out += [gate8.Owns('moving-%d' % k, [moving(s) for s in range(k * MOVING, (k + 1) * MOVING)]) for k in range(12)]
+    # scenes that change, half of the clips judged choice by choice
+    out.append(gate8.Owns('own-scenes', [Own(gate8.CUTS.format(w, h), w, h, n, **sets) for w, h, n, sets in ((96, 64, 23, dict(q=60)), (128, 96, 23, dict(q=160, refs=2)), (72, 75, 23, dict(q=90)),
+                                                                                                       (32, 24, 23, dict(q=60)), (24, 24, 9, dict(q=150, refs=2)))]))
+    for c in out[-1].clips:
+        c.cuts, c.all = True, c.w == 24
     for w, h, frames, sets in ((640, 360, 2, dict(q=60)), (4100, 66, 3, dict(q=100, decide=65, tiles=1)), (66, 4100, 3, dict(q=140, decide=65, rows=1)), (1024, 576, 3, dict(q=130, decide=101, ahead=2)), (1280, 720, 1, dict(q=120, tiles=2)), (1920, 1080, 1, dict(q=200, tiles=6, rows=2, decide=41)), (3840, 2160, 2, dict(q=40, tiles=1, decide=32)),
                                (4097, 66, 1, dict(q=100, decide=5)), (65536, 8, 1, dict(q=100, tiles=6, decide=1)), (65535, 65, 1, dict(q=180, decide=0)), (9, 65536, 1, dict(q=100, rows=2, decide=1))):
         out.append(gate8.Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (min(w, 4096), min(h, 4096)), w, h, frames, **sets)]))
@@ -739,6 +744,14 @@ def driver(at, c, sets):
     return r, last, dict(re.findall(r'(\w+)=([-\d,]+)', last))
 
 
+def scened(c, sets, stream, recon, yuv, said):
+    """the settings, and which pictures became key frames because a scene begins with them, and were tried for that; or Wrong"""
+    if 'SCENE ' not in said:
+        return sets
+    scenes, tried = choices.tried(said, sets, stream, recon, yuv, c.w, c.h)
+    return dict(sets, scenes=scenes, tried=tried)
+
+
 def weighed(c, sets, tables, stream, recon, yuv):
     """whether each setting has done what it says, and, where the clip is small enough, each choice is the one that costs least: how many blocks were judged, and
     what the judge was told of them; or Wrong"""
@@ -750,12 +763,12 @@ def weighed(c, sets, tables, stream, recon, yuv):
 
 def enc_case(v, wd):
     """drishti's encoder over the clips"""
-    tables, tot, judged, blocks = ref.Tables(), {}, {}, 0
+    tables, tot, judged, blocks, cuts = ref.Tables(), {}, {}, 0, 0
     for c in v.clips:
         made = coded(c, wd)
         if isinstance(made, str):
             return made
-        stream, recon, yuv, _, got = made
+        stream, recon, yuv, said, got = made
         size = len(yuv) // c.frames
         k, shown = dict(choices.DEFAULTS, **c.sets), 0
         for frame in choices.plan(k, c.frames):   # (index 0 loses nothing, and no decoder can say that something was)
@@ -764,7 +777,9 @@ def enc_case(v, wd):
                     return '%s: picture %d is not what it was, at index 0' % (c, shown)
                 shown += 1
         try:
-            n, told = weighed(c, c.sets, tables, stream, recon, yuv)
+            sets = scened(c, c.sets, stream, recon, yuv, said)
+            cuts += len(sets.get('scenes', ()))
+            n, told = weighed(c, sets, tables, stream, recon, yuv)
         except choices.Wrong as x:
             return '%s: %s' % (c, x)
         blocks += n
@@ -772,9 +787,11 @@ def enc_case(v, wd):
             judged[k] = judged.get(k, 0) + n
         for k, n in enumerate(got['blocks'].split(',')):
             tot[k] = tot.get(k, 0) + int(n)
+    if v.clips[0].cuts and not cuts:
+        return "none of its scenes begins with a key frame"
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `everything`)
         json.dump(dict(tot, judged=blocks, **{'judged %d' % k: n for k, n in judged.items()}), f)
-    return True, '%d clips, %d blocks judged' % (len(v.clips), blocks)
+    return True, '%d clips, %d blocks judged%s' % (len(v.clips), blocks, ', %d scenes' % cuts if cuts else '')
 
 
 # ---- rate control
@@ -794,6 +811,8 @@ RATES = [
     ('late', SCENES[1], 96, 96, 20, None, dict(bps=120000, q=60, **{'from': 7}, force=14, ahead=4, aheadq=30)),
     ('noise-dry', OWN_SOURCES[4], 96, 80, 20, None, dict(bps=40000, rc=CBR, buf=150, init=150, qmax=200, ahead=4)),
     ('drops', SCENES[1] + ',noise=alls=30:allf=t', 96, 80, 16, None, dict(bps=8000, rc=CBR, buf=120, init=120, ahead=3)),
+    ('cuts', gate8.CUTS, 128, 96, 28, 8, dict(bps=250000, told=1)),
+    ('cuts-cbr', gate8.CUTS, 96, 64, 24, None, dict(bps=70000, rc=CBR, buf=250, init=200, keyint=13, ahead=5)),
     ('small-dry', 'rule=10', 24, 24, 9, None, dict(bps=9000, rc=CBR, buf=250, init=250, ahead=3)),
     ('small-cut', 'rule=7', 30, 22, 9, None, dict(bps=40000, rc=CBR, buf=300, init=250, refs=2)),
 ]
@@ -832,11 +851,12 @@ def rate_case(c, wd):
     if len(trial) != 1 or trial[0][0] != first:
         return 'the trials are %s, with picture %d there is to be one' % (trial, first)
     chunks, every = list(ref.chunks(stream)), sets.get('ahead', 0)
+    scenes = {x[0]: x[4:] for x in listed('SCENE') if x[1]}
     for k, chunk in enumerate(chunks):
         gave = [[x[2:] for x in listed('GAVE') if x[:2] == (k, ahead)] for ahead in (0, 1)]
         parts, had = ref.superframe(chunk), [0, -1]
         if k in drops:
-            frames.append(('the one ahead of picture %d' % k, rates.AHEAD, gave[1][-1][0], 0, True, gave[1], 1 + min(every - 1, c.frames - 1 - k)))
+            frames.append(('the one ahead of picture %d' % k, rates.AHEAD, gave[1][-1][0], 0, True, gave[1], 1 + min(every - 1, c.frames - 1 - k), None))
         for n, f in enumerate(parts):
             early, again, bits = n + 1 < len(parts), k in bares and n + 1 == len(parts), 8 * len(f)
             if again:
@@ -849,15 +869,16 @@ def rate_case(c, wd):
                 had[early] = s.q
             if not early:
                 bits = 8 * (len(chunk) - sum(map(len, parts[:-1])))
-            t = rates.AHEAD if early else rates.KEY if not again and s.frame_type == ref.KEY else rates.INTER
-            frames.append(('the one ahead of picture %d' % k if early else 'picture %d' % k, t, had[early], bits, again, gave[early], 1 + min(every - 1, c.frames - 1 - k)))
+            t = rates.AHEAD if early else rates.KEY if not again and s.frame_type == ref.KEY and k not in scenes else rates.INTER
+            frames.append(('the one ahead of picture %d' % k if early else 'picture %d' % k, t, had[early], bits, again, gave[early], 1 + min(every - 1, c.frames - 1 - k),
+                           None if early else scenes.get(k)))
         qs.append(tuple(had))
     begin = next(i for i, x in enumerate(frames) if x[0].endswith('picture %d' % first))
     num, den = sets.get('fpsn', 30), sets.get('fpsd', 1)
     ctl = rates.Vp9Controller(c.w, c.h, sets['bps'], num, den, sets.get('qmin', 1), sets.get('qmax', 255), left=c.frames if sets.get('told') else 0,
                               mode={VBR: rates.VBR, CBR: rates.CBR, CQ: rates.CQ}[mode], buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 60)).as_encoder(
                                   1 if not sets.get('decide', 127) & choices.INTER else sets.get('keyint', 0))
-    for name, t, q, _, _, _, n in frames[:begin]:    # (at the encoder's own indices, before the target)
+    for name, t, q, _, _, _, n, _ in frames[:begin]:    # (at the encoder's own indices, before the target)
         if q != (sets['aheadq'] if t == rates.AHEAD else sets['q']):
             return '%s at %d before there is a target' % (name, q)
         if t == rates.AHEAD:
@@ -871,13 +892,13 @@ def rate_case(c, wd):
     if not bares and not drops:
         at = os.path.join(wd, 'enc')
         with open(os.path.join(at, 'build', 'vp9-enc.q'), 'wb') as f:
-            f.write(bytes(max(x, 0) for v in qs for x in v))
-        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1))
+            f.write(bytes(x for k, (q, early) in enumerate(qs) for x in (q, max(early, 0), k in scenes)))
+        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
         with open(os.path.join(at, 'build', 'vp9-enc.ivf'), 'rb') as f:
             if r.returncode or f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     try:
-        small, _ = weighed(c, dict(sets, qs=qs, bares=bares, drops=drops), ref.Tables(), stream, recon, yuv)
+        small, _ = weighed(c, scened(c, dict(sets, qs=qs, bares=bares, drops=drops), stream, recon, yuv, said), ref.Tables(), stream, recon, yuv)
     except choices.Wrong as x:
         return str(x)
     bits = [8 * len(x) for x in chunks]
@@ -895,9 +916,9 @@ def rate_case(c, wd):
     gave = len(listed('GAVE'))
     hidden = sum(len(ref.superframe(x)) > 1 for x in chunks)
     with open(os.path.join(WORK, 'had-' + c.name), 'w') as f:   # (for `all_rates`)
-        json.dump(dict(gave=gave, bare=len(bares), drops=len(drops), hidden=hidden, judged=small, modes=1 << mode), f)
-    return True, '%d pictures at %d to %d, %+.2f%% off the target, %d ahead of their turn, %d attempts given up, %d shown again, %d left out, %d blocks judged' % (
-        len(chunks), min(x[0] for x in qs[first:]), max(x[0] for x in qs), off, hidden, gave, len(bares), len(drops), small)
+        json.dump(dict(gave=gave, bare=len(bares), drops=len(drops), hidden=hidden, judged=small, scenes=len(scenes), modes=1 << mode), f)
+    return True, '%d pictures at %d to %d, %+.2f%% off the target, %d ahead of their turn, %d attempts given up, %d shown again, %d left out, %d scenes, %d blocks judged' % (
+        len(chunks), min(x[0] for x in qs[first:]), max(x[0] for x in qs), off, hidden, gave, len(bares), len(drops), len(scenes), small)
 
 
 def all_rates(cases):
@@ -910,9 +931,9 @@ def all_rates(cases):
                 return 'rate', 'rate-all', 'REGRESSED', 'not all of them were judged'
             with open(path) as f:
                 had.append(json.load(f))
-    tot = {k: sum(x[k] for x in had) for k in ('gave', 'bare', 'drops', 'hidden', 'judged')}
+    tot = {k: sum(x[k] for x in had) for k in ('gave', 'bare', 'drops', 'hidden', 'scenes', 'judged')}
     modes = [sum(x['modes'] == 1 << m for x in had) for m in (VBR, CBR, CQ)]
-    enough = all(n >= dict(gave=10, bare=3, drops=2, hidden=10, judged=60)[k] for k, n in tot.items()) and all(modes)
+    enough = all(n >= dict(gave=10, bare=3, drops=2, hidden=10, scenes=2, judged=60)[k] for k, n in tot.items()) and all(modes)
     return 'rate', 'rate-all', 'MATCHED' if enough else 'REGRESSED', '%s, modes %s' % (', '.join('%s %d' % x for x in tot.items()), modes)
 
 

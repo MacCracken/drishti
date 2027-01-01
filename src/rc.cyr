@@ -161,15 +161,16 @@ enum DrRcOff {
     DRRC_GAVE   = 2400; # the attempts given up that were larger than they might be: how many,
     DRRC_GAVEQ  = 2408; # DRRC_GAVE_MAX i64: their indices,
     DRRC_GAVEB  = 2504; # DRRC_GAVE_MAX i64: and their bits
-    DRRC_BASE   = 2600; # the plan's index, which every type's own is counted from (DRRC_FINE)
+    DRRC_BASE   = 2600; # the plan's index, which every type's own is counted from (DRRC_FINE);
+    DRRC_SURE   = 2608; # 1 for a key frame that has to be one, and is kept where it does not fit
     # of each type of frame, DRRC_TYPES i64:
-    DRRC_S      = 2608; # the model's scale (Q16 log2),
-    DRRC_N      = 2632; # the frames of it that were coded,
-    DRRC_FINE   = 2656; # and how much finer it is coded than the plan's index says (Q16 log2 of the step)
+    DRRC_S      = 2616; # the model's scale (Q16 log2),
+    DRRC_N      = 2640; # the frames of it that were coded,
+    DRRC_FINE   = 2664; # and how much finer it is coded than the plan's index says (Q16 log2 of the step)
     # of the frames ahead of their turn:
-    DRRC_EVERY  = 2680; # there is one every so many pictures, 0: none is foreseen,
-    DRRC_BEHIND = 2688; # and the next picture's distance from that which was the first behind the last one
-    DRRC_SIZE   = 2696;
+    DRRC_EVERY  = 2688; # there is one every so many pictures, 0: none is foreseen,
+    DRRC_BEHIND = 2696; # and the next picture's distance from that which was the first behind the last one
+    DRRC_SIZE   = 2704;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
@@ -688,11 +689,15 @@ fn dr_rc_count(r, t): i64 {
 #     q = dr_rc_open( r, t, npix );  q = dr_rc_again( r, bits );  q = dr_rc_again( r, bits );  ...  DRRC_KEPT
 # Nothing of an attempt may be left when the next one begins.
 #   - THE TRIAL: the first picture that the controller is asked for is coded once to measure the clip, and again at the
-#     index then chosen, when that is another. A key frame or not: a target may be set in the middle of a stream.
+#     index then chosen, when that is another. A key frame or not: a target may be set in the middle of a stream; but no
+#     frame ahead of its turn, which says little of the others.
+#   - ANOTHER SCENE (dr_rc_scene): where the encoder finds that an inter frame is better a key frame, which it has coded
+#     at the same index, that one is the trial of a new beginning: nothing that was learned of the scene before holds,
+#     only the accounts do.
 #   - THE RECODE: a picture that takes more than it may (dr_rc_room: what CBR's buffer holds) is coded again, coarser.
-#     A key frame is not coded past the range's last index, nor bare: it is kept as it is there, and the pictures behind
-#     it pay the debt. Any other goes on to the last index there is, and if that is not enough it is coded bare, with
-#     nothing in it: the picture before it, shown again.
+#     A key frame that has to be one is not coded past the range's last index, nor bare: it is kept as it is there, and
+#     the pictures behind it pay the debt. Any other goes on to the last index there is, and if that is not enough it is
+#     coded bare, with nothing in it: the picture before it, shown again.
 #   - THE LESSON is the first attempt's that may be kept: a later one is coarser than what it is predicted from, comes
 #     out far smaller than its index says of the clip, and the next index would be too low again (0.9.7's review).
 # ================================================================
@@ -700,8 +705,11 @@ fn dr_rc_count(r, t): i64 {
 fn dr_rc_open(r, t, npix): i64 {
     store64(r + DRRC_T, t);
     store64(r + DRRC_NPIX, npix);
+    store64(r + DRRC_SURE, t == DRRC_KEY);
     store64(r + DRRC_STAGE, DRRC_FIRST);
-    if (load64(r + DRRC_TQ) < 0) { store64(r + DRRC_STAGE, DRRC_TRIAL); }
+    if ((t != DRRC_AHEAD) && ((load64(r + DRRC_N) + load64(r + DRRC_N + 8)) == 0)) {
+        store64(r + DRRC_STAGE, DRRC_TRIAL);
+    }
     store64(r + DRRC_TOP, load64(r + DRRC_QMAX));
     store64(r + DRRC_GAVE, 0);
     if ((t != DRRC_AHEAD) && (load64(r + DRRC_BEHIND) >= load64(r + DRRC_EVERY))) { store64(r + DRRC_EVERY, 0); }
@@ -715,6 +723,18 @@ fn dr_rc_choose(r): i64 {
     q = dr_rc_own(r, t, q);
     store64(r + DRRC_Q, q);
     return q;
+}
+# It was opened as an inter frame, and coded at the index q; it is to be a key frame, the first of another scene, which
+# took so many bits at the same index: at which one it is to be now, q where that attempt may stay
+fn dr_rc_scene(r, q, bits): i64 {
+    var m = dr_rc_measure(r, DRRC_KEY, q, load64(r + DRRC_NPIX), bits);
+    store64(r + DRRC_T, DRRC_KEY);
+    store64(r + DRRC_STAGE, DRRC_FIRST);
+    dr_fill(r + DRRC_N, 0, DRRC_TYPES * 8);
+    store64(r + DRRC_S, m);
+    store64(r + DRRC_S + 8, m + load64(r + DRRC_MKI));
+    dr_rc_follow(r);
+    return dr_rc_choose(r);
 }
 # ...and was coded at it in so many bits: DRRC_KEPT, and it is learned and accounted for; or the index to code it at
 # again; or DRRC_BARE
@@ -740,7 +760,7 @@ fn dr_rc_again(r, bits): i64 {
         store64(r + DRRC_STAGE, DRRC_LATER);
     }
     if (load64(r + DRRC_STAGE) != DRRC_EMPTY) {
-        var must = (t != DRRC_KEY) && (bits > dr_rc_room(r));   # it has to fit, at any price
+        var must = (load64(r + DRRC_SURE) == 0) && (bits > dr_rc_room(r));   # it has to fit, at any price
         if (must && (q == load64(r + DRRC_TOP))) { store64(r + DRRC_TOP, load64(r + DRRC_QTOP)); }
         next = dr_rc_recode_to(r, t, q, bits, load64(r + DRRC_TOP));
         var n = load64(r + DRRC_GAVE);
@@ -750,6 +770,7 @@ fn dr_rc_again(r, bits): i64 {
             store64(r + DRRC_GAVE, n + 1);
             if (next == q) {
                 store64(r + DRRC_STAGE, DRRC_EMPTY);
+                store64(r + DRRC_T, load64(r + DRRC_T) + (load64(r + DRRC_T) == DRRC_KEY));   # (no key frame, then)
                 return DRRC_BARE;
             }
             if (n >= DRRC_RECODE_MAX) { next = load64(r + DRRC_TOP); }
@@ -758,7 +779,7 @@ fn dr_rc_again(r, bits): i64 {
             return next;
         }
     }
-    dr_rc_spend(r, t, load64(r + DRRC_BASE), bits);
+    dr_rc_spend(r, load64(r + DRRC_T), load64(r + DRRC_BASE), bits);
     return DRRC_KEPT;
 }
 # The attempts at the last picture that were given up as too large: how many; and the index and the bits of number i,

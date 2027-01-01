@@ -294,9 +294,13 @@ def size(ac, least, kind, k, q, bare):
         return 9000 + 200000 // step
     if kind == 4:                                   # a key frame every ten
         return (3000000 if k % 10 == 0 else 300000 + 9000 * (k % 10)) // step
+    if kind == 6:                                   # another scene at 8 and at 14, harder and easier: a key frame of it, or an inter frame
+        at = (0, 8, 14)[(k >= 8) + (k >= 14)]
+        return ((3200000, 9000000, 700000) if k == at else (200000, 700000, 30000))[(k >= 8) + (k >= 14)] // step
     return 30000 - 100 * q                          # hardly fewer at a coarser index
 
 
+SCENE = 3                                           # a picture that is opened as an inter frame, and becomes the key frame of another scene
 SCENARIOS = [
     # name, w, h, bits a second, pictures a second, the range, the clip's length where it is told, kind, types, the controller's other settings
     ('A rising, 500 kb/s at 30, 24 pictures told', 352, 288, 500000, 30, 1, None, 24, 1, [KEY] + [INTER] * 23, {}),
@@ -320,6 +324,10 @@ SCENARIOS = [
     ('L two ahead of their turn at odd places, where the plan has one every seven', 352, 288, 500000, 30, 1, None, 24, 1,
      [KEY, INTER, INTER, AHEAD, INTER, INTER, INTER, INTER, AHEAD] + [INTER] * 15, dict(fine={AHEAD: 32768}, every=7)),
     ('M one, and none is foreseen', 352, 288, 400000, 30, 1, None, 12, 4, [KEY, INTER, AHEAD] + [INTER] * 9, dict(fine={AHEAD: 20000})),
+    ('O two more scenes, and a key frame at the first picture of each', 352, 288, 900000, 30, 1, None, 24, 6,
+     [KEY] + [INTER if k not in (8, 14) else SCENE for k in range(1, 24)], dict(fine={KEY: 43691})),
+    ('P the same through 30 ms, a range: the first one fits at no index, and there is no key frame', 352, 288, 300000, 30, 1, (0, 60), 0, 6,
+     [KEY] + [INTER if k not in (8, 14) else SCENE for k in range(1, 20)], dict(mode=CBR, buf_ms=30, init_ms=30, keyint=11, fine={KEY: 43691})),
     ('N more bits than there is use for', 352, 288, 90000000, 30, 1, None, 0, 4, [KEY] + [INTER] * 5, {}),
     ('H hardly fewer bits at a coarser index, 200 kb/s through 300 ms', 352, 288, 200000, 30, 1, None, 0, 5, [KEY] + [INTER] * 11,
      dict(mode=CBR, buf_ms=300, init_ms=100)),
@@ -344,7 +352,14 @@ def drive(ctl, types, size_of):
     """Each picture's index, 1000 more for a bare one, and every attempt given up: (picture, index, bits)."""
     out, gave = [], []
     for k, t in enumerate(types):
-        q, bare, lost = ctl.picture(t, lambda at, empty: size_of(k, at, empty))
+        if t == SCENE:                              # (as an inter frame it takes a third more)
+            first = [True]
+
+            def attempt(at, empty):
+                return size_of(k, at, empty) * (4 if first and first.pop() else 3) // 3
+            q, bare, lost = ctl.picture(INTER, attempt, lambda at: size_of(k, at, False))
+        else:
+            q, bare, lost = ctl.picture(t, lambda at, empty: size_of(k, at, empty))
         out.append(q + 1000 * bare)
         gave += [(k, *x) for x in lost]
     return out, gave
@@ -360,13 +375,15 @@ def steep(cls):
 
 def replay(ctl, frames, trial):
     """The controller over what a stream and its driver show. frames: of each in the order of coding ( its name, its type as the controller is told it,
-    its index, its bits, whether there is nothing in it, the attempts at it that were given up [ ( index, bits ) ], and, of one ahead of its turn, how many
-    pictures it is to the next such ); trial: ( the first frame's index as it was coded to measure the clip, its bits ), or None. Returns what is wrong,
-    None for nothing."""
-    for name, t, q, bits, bare, lost, every in frames:
-        todo = ([trial + (False,)] if trial else []) + [(a, b, False) for a, b in lost] + [(q, bits, bare)]
-        if trial and not bare and (trial == (q, bits) and not lost or lost and trial == lost[0]):
-            todo.pop(0)                             # (the trial is the first attempt where the index chosen anew is the same)
+    its index, its bits, whether there is nothing in it, the attempts at it that were given up [ ( index, bits ) ], of one ahead of its turn how many pictures
+    it is to the next such, and, of an inter frame that turned out the first of another scene and better as a key frame, the index at which it was tried and that
+    one's bits, else None ); trial: ( the first frame's index as it was coded to measure the clip, its bits ), or None. Returns what is wrong, None for nothing."""
+    for name, t, q, bits, bare, lost, every, scene in frames:
+        todo = [(a, b, False) for a, b in lost] + [(q, bits, bare)]
+        if scene:                                   # (tried as an inter frame, of bits that nobody says; where the key frame's index is not another it stays)
+            todo = [(scene[0], 1, False)] + todo[todo[0] == scene + (False,):]
+        elif trial:
+            todo = [trial + (False,)] + todo[todo[0] == trial + (False,):]
         trial, asked = None, []
         if t == AHEAD:
             ctl.every = every
@@ -380,7 +397,7 @@ def replay(ctl, frames, trial):
                 raise LookupError('attempt %d at %d%s, not at %d%s' % (len(asked), is_q, ', bare' * is_bare, at, ', bare' * empty))
             return is_bits
         try:
-            got = ctl.picture(t, attempt)
+            got = ctl.picture(t, attempt, scene and (lambda at: scene[1]))
         except LookupError as e:
             return '%s: %s' % (name, e)
         if len(asked) != len(todo) or got != (q, bare, lost):

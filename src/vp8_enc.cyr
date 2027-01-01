@@ -22,6 +22,8 @@
 #   VP8ENC_DECIDE_P      every frame but the key frames (vp8_encoder_set_key_interval) an inter frame: its macroblocks
 #                        are predicted from the pictures before it (src/vp8_enc_p.cyr) where that costs less
 #   VP8ENC_DECIDE_SPLIT  and in several pieces, each by a vector of its own (SPLITMV)
+#   VP8ENC_DECIDE_SCENE  a frame of which fifteen in sixteen macroblocks came out intra is coded as a key frame too, at
+#                        the same index, and is one where that costs less (docs/adr/0005): the first picture of a scene
 #
 # THE COST of a choice is J = D * 256 + lambda * R / 256: D the squared error of its samples before the loop filter, R
 # what its bools cost by the probabilities the frame began with, in 1/256 of a bit (src/vp8_write.cyr; vp8_block_cost
@@ -57,7 +59,8 @@ enum Vp8EncConst {
     VP8ENC_DECIDE_LOOP = 8;
     VP8ENC_DECIDE_P    = 16;
     VP8ENC_DECIDE_SPLIT = 32;
-    VP8ENC_DECIDE_ALL  = 63;
+    VP8ENC_DECIDE_SCENE = 64;
+    VP8ENC_DECIDE_ALL  = 127;
     VP8ENC_GOLDEN = 8;                        # with more than one reference: every so many frames golden is a new one
     VP8ENC_ROUND  = 43;                       # the quantizer's rounding, 1/128 of a step: a third
     VP8ENC_LAMBDA = 74;                       # lambda in 1/4096 of the squared factor
@@ -121,7 +124,12 @@ enum Vp8Enc {
     VP8E_FPSD   = 520;
     VP8E_LASTQ  = 528;    # the index of the frame at work, and behind it of the last frame; -1 before the first
     VP8E_BARE   = 536;    # 1 when that one was coded bare
-    VP8E_SIZE   = 544;
+    VP8E_SCENE  = 544;    # whether the last frame was coded as a key frame too, to see; and what it cost as an inter
+    VP8E_SCENEJ = 552;    # frame, and as a key frame,
+    VP8E_SCENEQ = 568;    # ...at which index, and how many bits it took as a key frame
+    VP8E_SCENEB = 576;
+    VP8E_MARK   = 584;    # what is put aside while it is one: VP8F_OLD's state, and behind it the three references
+    VP8E_SIZE   = 592;
 }
 # The scratch of the search
 enum Vp8EncScr {
@@ -981,30 +989,87 @@ fn vp8_enc_coded(e, key, q, bare, out, out_len): i64 {
     }
     return err;
 }
-# ...at the index that is the encoder's, or at those that the controller asks for
-fn vp8_enc_rated(e, key, out, out_len): i64 {
+# The frame at work is a key frame from here on (key 1), or an inter frame after all (0)
+fn vp8_enc_turn(e, key): i64 {
+    var d = load64(e + VP8E_DEC);
+    var w = load64(e + VP8E_WHOLE);
+    var s = load64(w + VP8F_STATE);
+    var mark = load64(e + VP8E_MARK);
+    store64(e + VP8E_ISKEY, key);
+    if (key == 0) {
+        dr_copy(load64(w + VP8F_OLD), mark, VP8S_SIZE);
+        dr_copy(s, mark, VP8S_SIZE);
+        return dr_copy(d + VP8D_REFS + 8, mark + VP8S_SIZE, 24);
+    }
+    dr_copy(mark, load64(w + VP8F_OLD), VP8S_SIZE);
+    dr_copy(mark + VP8S_SIZE, d + VP8D_REFS + 8, 24);
+    vp8_state_key(s);
+    dr_fill(d + VP8D_REFS + 8, 0, 24);
+    return dr_copy(load64(w + VP8F_OLD), s, VP8S_SIZE);
+}
+# What the frame costs as it was coded last, in len bytes: the squared error of its picture, and its bits
+fn vp8_enc_worth(e, len): i64 {
+    var rec = load64(load64(e + VP8E_DEC) + VP8D_REFS);
+    var src = load64(e + VP8E_SRC);
+    var sum = 0;
+    var p = 0;
+    while (p < 3) {
+        sum = sum + dr_sse(dr_frame_plane_ptr(rec, p), dr_frame_plane_stride(rec, p) * 2, dr_frame_plane_ptr(src, p),
+          dr_frame_plane_stride(src, p) * 2, dr_frame_plane_width(src, p), dr_frame_plane_height(src, p));
+        p = p + 1;
+    }
+    return vp8_enc_cost(e, sum, len * 2048);
+}
+# An inter frame that was coded at the index q and seems to be the first of another scene: coded as a key frame, too,
+# and then as what costs less. VP8E_ISKEY says which
+fn vp8_enc_scene(e, q, out, out_len): i64 {
+    store64(e + VP8E_SCENE, 1);
+    store64(e + VP8E_SCENEQ, q);
+    store64(e + VP8E_SCENEJ, vp8_enc_worth(e, load64(out_len)));
+    vp8_enc_turn(e, 1);
+    var err = vp8_enc_coded(e, 1, q, 0, out, out_len);
+    if (err != DR_OK) { return err; }
+    store64(e + VP8E_SCENEJ + 8, vp8_enc_worth(e, load64(out_len)));
+    store64(e + VP8E_SCENEB, load64(out_len) * 8);
+    if (load64(e + VP8E_SCENEJ + 8) < load64(e + VP8E_SCENEJ)) { return DR_OK; }
+    vp8_enc_turn(e, 0);
+    return vp8_enc_coded(e, 0, q, 0, out, out_len);
+}
+# ...at the index that is the encoder's, or at those that the controller asks for; an inter frame, unless VP8E_ISKEY
+# says that it has to be a key frame
+fn vp8_enc_rated(e, out, out_len): i64 {
     var r = load64(e + VP8E_RCS);
+    var fixed = load64(e + VP8E_RC) == VP8ENC_RC_FIXED;
+    var q = load64(e + VP8E_Q);
     var t = DRRC_INTER;
-    if (key != 0) { t = DRRC_KEY; }
-    if (load64(e + VP8E_RC) == VP8ENC_RC_FIXED) {
-        var err = vp8_enc_coded(e, key, load64(e + VP8E_Q), 0, out, out_len);
-        if (err == DR_OK) { dr_rc_count(r, t); }   # (for a target that may follow: its bits are held against nobody)
-        return err;
-    }
-    var q = dr_rc_open(r, t, load64(e + VP8E_W) * load64(e + VP8E_H));
-    while (1) {
-        var err = vp8_enc_coded(e, key, q, 0, out, out_len);
+    if (load64(e + VP8E_ISKEY) != 0) { t = DRRC_KEY; }
+    if (fixed == 0) { q = dr_rc_open(r, t, load64(e + VP8E_W) * load64(e + VP8E_H)); }
+    var look = (t == DRRC_INTER) && ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_SCENE) != 0);
+    var all = load64(load64(e + VP8E_WHOLE) + VP8F_COLS) * load64(load64(e + VP8E_WHOLE) + VP8F_ROWS);
+    store64(e + VP8E_SCENE, 0);
+    while (q >= 0) {
+        var err = vp8_enc_coded(e, load64(e + VP8E_ISKEY), q, 0, out, out_len);
         if (err != DR_OK) { return err; }
-        var next = dr_rc_again(r, load64(out_len) * 8);
-        if (next == DRRC_BARE) {
-            err = vp8_enc_coded(e, key, q, 1, out, out_len);
+        var at = q;
+        if (look && ((16 * (load64(e + VP8E_STATS) + load64(e + VP8E_STATS + 8))) >= (15 * all))) {
+            err = vp8_enc_scene(e, q, out, out_len);
             if (err != DR_OK) { return err; }
-            next = dr_rc_again(r, load64(out_len) * 8);
+            if (load64(e + VP8E_ISKEY) != 0) {
+                t = DRRC_KEY;
+                if (fixed == 0) { at = dr_rc_scene(r, q, load64(out_len) * 8); }
+            }
         }
-        if (next == DRRC_KEPT) { return DR_OK; }
-        q = next;
+        look = 0;
+        # (at a fixed index it is counted for a target that may follow; its bits are held against nobody)
+        if (fixed) { return dr_rc_count(r, t); }
+        if (at == q) { q = dr_rc_again(r, load64(out_len) * 8); } else { q = at; }
     }
-    return DR_OK;
+    if (q == DRRC_KEPT) { return DR_OK; }
+    # (DRRC_BARE)
+    if (load64(e + VP8E_ISKEY) != 0) { vp8_enc_turn(e, 0); }
+    var err = vp8_enc_coded(e, 0, load64(e + VP8E_LASTQ), 1, out, out_len);
+    if (err == DR_OK) { dr_rc_again(r, load64(out_len) * 8); }
+    return err;
 }
 # What the next frame has of this one, once it is the one that stays: its vectors, its filter's level, and how often it
 # skipped, was intra, and who it was predicted from; of a bare one, the vectors alone
@@ -1048,12 +1113,13 @@ fn vp8_enc_frame(e, out, out_len): i64 {
     if (rec == 0) { return err; }
     store64(d + VP8D_REFS, rec);
     store64(w + VP8F_SHOW, 1);
-    err = vp8_enc_rated(e, key, out, out_len);
+    store64(e + VP8E_ISKEY, key);
+    err = vp8_enc_rated(e, out, out_len);
     if (err != DR_OK) { return err; }
+    key = load64(e + VP8E_ISKEY);              # (it may have become one)
     vp8_enc_left(e, key);
     vp8_state_end(s);
     vp8_dec_refer(d);
-    store64(e + VP8E_ISKEY, key);
     store64(e + VP8E_FORCE, 0);
     store64(e + VP8E_SINCE, (load64(e + VP8E_SINCE) * (1 - key)) + 1);
     return DR_OK;
@@ -1089,6 +1155,8 @@ fn vp8_encoder_new(q, decide, out_err): i64 {
     store64(e + VP8E_SCR, dr_alloc_keep(VP8ES_SIZE));
     store64(e + VP8E_MVS, dr_alloc_keep(8192));
     store64(e + VP8E_MVP, dr_alloc_keep(40));
+    store64(e + VP8E_MARK, dr_alloc_keep(VP8S_SIZE + 24));
+    if (load64(e + VP8E_MARK) == 0) { return 0; }
     store64(e + VP8E_REFS, 3);
     store64(e + VP8E_EST, 128);        # (until there is an inter frame to go by)
     store64(e + VP8E_EST + 8, 32);
@@ -1237,6 +1305,16 @@ fn vp8_encoder_last_q(e): i64 {
 fn vp8_encoder_last_bare(e): i64 {
     if (e == 0) { return 0; }
     return load64(e + VP8E_BARE);
+}
+# Whether the last frame was coded as an inter frame and as a key frame, nearly all of it having come out intra
+# (VP8ENC_DECIDE_SCENE): what it cost as each, the index of both, and the bits of the key frame, into the four i64 at
+# out, which are 0 where it was not; it is a key frame where that cost less
+fn vp8_encoder_last_scene(e, out): i64 {
+    dr_fill(out, 0, 32);
+    if (e == 0) { return 0; }
+    if (load64(e + VP8E_SCENE) == 0) { return 0; }
+    dr_copy(out, e + VP8E_SCENEJ, 32);
+    return 1;
 }
 # What the stream does not show of the controller, and who would run it again needs. The trial, the frame that was coded
 # once to measure the clip: its index and its bits, -1 and 0 before there was one. And the attempts at the last frame

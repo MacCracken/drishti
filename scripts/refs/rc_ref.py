@@ -469,20 +469,34 @@ class Controller:
         self.n[t] = n + 1
         self.follow()
 
-    def picture(self, t, attempt):
+    def picture(self, t, attempt, scene=None):
         """ONE PICTURE of type t, as VP8's and VP9's encoders have it (0.11.8; src/rc.cyr dr_rc_open, dr_rc_again). attempt(
         q, bare ) codes it at index q, or with nothing in it, and says its bits. Returns the index of the one that stays,
         whether it is bare, and the attempts given up as too large, (q, bits) each. The rules: the first picture of all is
         coded once to measure the clip, and the scales are set by it, its own type's from what it came to; then it is coded at
-        the index chosen anew, unless that is the same one. What is learned is the first attempt that could stay. While a
+        the index chosen anew, unless that is the same one. (One ahead of its turn is no trial.) Another scene: scene( q ), asked of an inter
+        frame behind its first attempt, says None, or how many bits the key frame has that it is better coded as, at the same index: the scales are
+        set by that as by a trial, no frame has been coded yet, and it is chosen for anew. What is learned is the first attempt that could stay. While a
         picture has more bits than it may have, it is coded again, coarser: a key frame up to the range's last index as far as
         the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index."""
         if t != AHEAD and self.behind >= self.every:
             self.every = 0                                # (the one that was foreseen has not come)
         plan = self.pick(t)
         q = self.own(t, plan)
-        bits = None
-        if self.trial is None:
+        bits, sure = None, t == KEY
+        if t == INTER and scene:
+            first = attempt(q, False)
+            there = scene(q)
+            if there is not None:
+                m = self.measure(KEY, q, there)
+                self.n, self.S[:2], t = [0, 0, 0], [m, m + self.ki], KEY
+                self.follow()
+                plan = self.pick(t)
+                bits = there if self.own(t, plan) == q else attempt(self.own(t, plan), False)
+                q = self.own(t, plan)
+            else:
+                was, attempt = attempt, lambda at, empty, left=[first]: left.pop() if left else was(at, empty)
+        if bits is None and t != AHEAD and not self.n[KEY] + self.n[INTER]:
             self.trial = (q, attempt(q, False))
             m = self.measure(t, *self.trial)
             self.S[:2] = [m, m + self.ki] if t == KEY else [m - self.ki, m]
@@ -497,11 +511,11 @@ class Controller:
         top, gave, bare = self.qmax, [], False
         while self.room() is not None and bits > self.room():
             if q == top:
-                if t == KEY:
+                if sure:
                     break
                 if q == self.qtop:
                     gave.append((q, bits))
-                    bits, bare = attempt(q, True), True
+                    bits, bare, t = attempt(q, True), True, t if t == AHEAD else INTER
                     break
                 top = self.qtop
             gave.append((q, bits))

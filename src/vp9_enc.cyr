@@ -22,6 +22,8 @@
 #   VP9ENC_DECIDE_UV     the chroma mode
 #   VP9ENC_DECIDE_LOOP   the loop filter's level, the one of those tried that leaves the least error
 #   VP9ENC_DECIDE_P      which blocks come from earlier pictures, and how; without it every frame is a key frame
+#   VP9ENC_DECIDE_SCENE  a frame that came out intra, all but a sixteenth of it, is coded as a key frame too, at the
+#                        same index, and is one where that costs less (docs/adr/0005): the first picture of a scene
 #   VP9ENC_DECIDE_FULL   (not in VP9ENC_DECIDE_ALL) weigh every mode with every transform size, which takes more than
 #                        twice the time and saves some 0.6% of the bits
 #
@@ -59,9 +61,10 @@ enum Vp9EncConst {
     VP9ENC_DECIDE_UV   = 16;
     VP9ENC_DECIDE_LOOP = 32;
     VP9ENC_DECIDE_P    = 64;
-    VP9ENC_DECIDE_ALL  = 127;
     VP9ENC_DECIDE_FULL = 256;
-    VP9ENC_DECIDE_MOST = 383;
+    VP9ENC_DECIDE_SCENE = 512;
+    VP9ENC_DECIDE_ALL  = 639;
+    VP9ENC_DECIDE_MOST = 895;
     VP9ENC_FINE   = 200;                      # vectors have eighths of a sample below this quantizer index
     VP9ENC_YMODES   = 4;                      # how many modes are weighed: of a block's luma,
     VP9ENC_SUBMODES = 5;                      # of one of its 4x4, 4x8 or 8x4,
@@ -137,7 +140,11 @@ enum Vp9Enc {
     # the encoder has of it, VP9E_GOLD to VP9E_HINTS and VP9E_AHEAD to VP9E_AGE
     VP9E_GAVE   = 584;    # the attempts at the last frame ahead of its turn that were given up: how many,
     VP9E_GAVEQ  = 592;    # and the indices and the bits of them, DRRC_GAVE_MAX i64 each
-    VP9E_SIZE   = 784;
+    VP9E_SCENE  = 784;    # whether the last frame was coded as a key frame too, to see; and what it cost as an inter
+    VP9E_SCENEJ = 792;    # frame, and as a key frame,
+    VP9E_SCENEQ = 808;    # ...at which index, and how many bits it took as a key frame
+    VP9E_SCENEB = 816;
+    VP9E_SIZE   = 824;
 }
 # The scratch of the search
 enum Vp9EncScr {
@@ -1232,6 +1239,19 @@ fn vp9_enc_filter(e, f, level): i64 {
     while (i < n) { vp9_loop_says(t, load64(load64(t + VP9TL_GRID) + (i * 8))); i = i + 1; }
     return vp9_loop_picture(s, f, load64(t + VP9TL_GRID));
 }
+# The squared error between two pictures, all planes, of so many 8x8 of luma across and down
+fn vp9_enc_apart(a, b, cols, rows): i64 {
+    var sum = 0;
+    var n = 8;
+    var c = 0;
+    while (c < 3) {
+        sum = sum + dr_sse(dr_frame_plane_ptr(a, c), dr_frame_plane_stride(a, c) * 2, dr_frame_plane_ptr(b, c),
+          dr_frame_plane_stride(b, c) * 2, cols * n, rows * n);
+        n = 4;
+        c = c + 1;
+    }
+    return sum;
+}
 # The squared error behind the loop filter at the level `at`, tried on a copy; none for a level there is not
 fn vp9_enc_behind(e, at): i64 {
     if ((at < 0) || (at > 63)) { return VP9ENC_MOST; }
@@ -1246,16 +1266,7 @@ fn vp9_enc_behind(e, at): i64 {
         c = c + 1;
     }
     vp9_enc_filter(e, try, at);
-    var sum = 0;
-    var n = 8;
-    c = 0;
-    while (c < 3) {
-        sum = sum + dr_sse(dr_frame_plane_ptr(try, c), dr_frame_plane_stride(try, c) * 2, dr_frame_plane_ptr(src, c),
-          dr_frame_plane_stride(src, c) * 2, load64(s + VP9S_COLS) * n, load64(s + VP9S_ROWS) * n);
-        n = 4;
-        c = c + 1;
-    }
-    return sum;
+    return vp9_enc_apart(try, src, load64(s + VP9S_COLS), load64(s + VP9S_ROWS));
 }
 # The level of the loop filter, looked for by that error from three sixteenths of the quantizer index on: sixteen up and
 # down, then eight, four, two and one around the best so far (which is as good as trying them all)
@@ -1432,30 +1443,78 @@ fn vp9_enc_mark(e, back): i64 {
     }
     return 0;
 }
+# What the frame costs as it was coded last, in len bytes: the squared error of its picture, and its bits
+fn vp9_enc_worth(e, len): i64 {
+    var s = load64(e + VP9E_STATE);
+    var f = load64(load64(e + VP9E_DEC) + VP9D_FRAME);
+    return vp9_enc_cost(e, vp9_enc_apart(f, load64(e + VP9E_SRC), load64(s + VP9S_COLS), load64(s + VP9S_ROWS)),
+      len * 2048);
+}
+# Whether the frame that was coded last came out intra, all but a sixteenth of it
+fn vp9_enc_strange(e): i64 {
+    var s = load64(e + VP9E_STATE);
+    var n = load64(s + VP9S_COLS) * load64(s + VP9S_ROWS);
+    var grid = load64(load64(e + VP9E_TILE) + VP9TL_GRID);
+    var own = 0;
+    var i = 0;
+    while (i < n) { own = own + (load8(load64(grid + (i * 8)) + VP9MI_REF) == 0); i = i + 1; }
+    return (16 * own) >= (15 * n);
+}
+# An inter frame that was coded at the index q and seems to be the first of another scene: coded as a key frame, too,
+# and then as what costs less; 1 for a key frame, 0, or what is wrong. The state before it is marked
+fn vp9_enc_scene(e, q, out, out_len, out_err): i64 {
+    store64(e + VP9E_SCENE, 1);
+    store64(e + VP9E_SCENEQ, q);
+    store64(e + VP9E_SCENEJ, vp9_enc_worth(e, load64(out_len)));
+    vp9_enc_mark(e, 1);
+    store64(out_err, vp9_enc_attempt(e, 1, 1, q, out, out_len));
+    if (load64(out_err) != DR_OK) { return 0; }
+    store64(e + VP9E_SCENEJ + 8, vp9_enc_worth(e, load64(out_len)));
+    store64(e + VP9E_SCENEB, load64(out_len) * 8);
+    if (load64(e + VP9E_SCENEJ + 8) < load64(e + VP9E_SCENEJ)) { return 1; }
+    vp9_enc_mark(e, 1);
+    store64(out_err, vp9_enc_attempt(e, 1, 0, q, out, out_len));
+    return 0;
+}
 # ...at the index that is the encoder's, or at those that the controller asks for, of which the last one stays; *out 0
-# where a hidden one was too large at any. before: the bytes of a hidden frame that goes into the same chunk (Annex B),
-# 0 without one
-fn vp9_enc_rated(e, show, key, before, out, out_len): i64 {
+# where a hidden one was too large at any. An inter frame, unless VP9E_ISKEY says that it has to be a key frame; it says
+# then which it became. before: the bytes of a hidden frame that goes into the same chunk (Annex B), 0 without one
+fn vp9_enc_rated(e, show, before, out, out_len): i64 {
     var r = load64(e + VP9E_RCS);
+    var fixed = load64(e + VP9E_RC) == VP9ENC_RC_FIXED;
+    var q = load64(e + VP9E_Q);
+    var key = show && (load64(e + VP9E_ISKEY) != 0);
     var t = DRRC_INTER;
     if (key != 0) { t = DRRC_KEY; }
     if (show == 0) { t = DRRC_AHEAD; }
     store64(e + VP9E_BARE, 0);
-    if (load64(e + VP9E_RC) == VP9ENC_RC_FIXED) {
-        var q = load64(e + VP9E_Q);
-        if ((show == 0) && (load64(e + VP9E_AHEADQ) >= 0)) { q = load64(e + VP9E_AHEADQ); }
-        var err = vp9_enc_attempt(e, show, key, q, out, out_len);
-        if (err != DR_OK) { return err; }
-        vp9_enc_stays(e);
-        if (show != 0) { dr_rc_count(r, t); }   # (for a target that may follow: its bits are held against nobody)
-        return DR_OK;
-    }
+    store64(e + VP9E_SCENE, 0);
     vp9_enc_mark(e, 0);
-    var q = dr_rc_open(r, t, load64(e + VP9E_W) * load64(e + VP9E_H));
+    if (fixed == 0) { q = dr_rc_open(r, t, load64(e + VP9E_W) * load64(e + VP9E_H)); }
+    elif ((show == 0) && (load64(e + VP9E_AHEADQ) >= 0)) { q = load64(e + VP9E_AHEADQ); }
+    # (behind a hidden one in the same chunk no scene begins: it may well be of the next)
+    var look = (t == DRRC_INTER) && (before == 0) && ((load64(e + VP9E_DECIDE) & VP9ENC_DECIDE_SCENE) != 0);
     while (q >= 0) {
         var err = vp9_enc_attempt(e, show, key, q, out, out_len);
         if (err != DR_OK) { return err; }
-        q = dr_rc_again(r, (load64(out_len) + vp9_superframe_more(before, load64(out_len))) * 8);
+        var at = q;
+        if (look) {
+            if (vp9_enc_strange(e) != 0) {
+                key = vp9_enc_scene(e, q, out, out_len, &err);
+                if (err != DR_OK) { return err; }
+                store64(e + VP9E_ISKEY, key);
+                if ((key != 0) && (fixed == 0)) { at = dr_rc_scene(r, q, load64(out_len) * 8); }
+            }
+        }
+        look = 0;
+        if (fixed) {
+            vp9_enc_stays(e);
+            # (counted for a target that may follow: its bits are held against nobody)
+            if (show != 0) { dr_rc_count(r, 1 - key); }
+            return DR_OK;
+        }
+        if (at == q) { q = dr_rc_again(r, (load64(out_len) + vp9_superframe_more(before, load64(out_len))) * 8); }
+        else { q = at; }
         if (q != DRRC_KEPT) { vp9_enc_mark(e, 1); }
     }
     if (q == DRRC_KEPT) { vp9_enc_stays(e); return DR_OK; }
@@ -1471,6 +1530,7 @@ fn vp9_enc_bare(e, show, before, out, out_len): i64 {
         store8(load64(out), VP9ENC_AGAIN);
         store64(out_len, 1);
         store64(e + VP9E_BARE, 1);
+        store64(e + VP9E_ISKEY, 0);
         store64(load64(e + VP9E_DEC) + VP9D_FRAME, load64(load64(e + VP9E_STATE) + VP9S_SLOTS + VP9SL_FRAME));
     }
     var bytes = load64(out_len);
@@ -1480,14 +1540,13 @@ fn vp9_enc_bare(e, show, before, out, out_len): i64 {
 }
 # The source, padded already, as the next frame: its bytes at *out, *out_len of them
 fn vp9_enc_frame(e, show, before, out, out_len): i64 {
-    var key = (show != 0) && (vp9_enc_key_due(e) != 0);
-    var err = vp9_enc_rated(e, show, key, before, out, out_len);
+    if (show != 0) { store64(e + VP9E_ISKEY, vp9_enc_key_due(e)); }
+    var err = vp9_enc_rated(e, show, before, out, out_len);
     if ((err != DR_OK) || (show == 0)) { return err; }
     store64(e + VP9E_LEFT, load64(e + VP9E_LEFT) - 1);
     store64(e + VP9E_AGE, load64(e + VP9E_AGE) + 1);
-    store64(e + VP9E_ISKEY, key);
     store64(e + VP9E_FORCE, 0);
-    store64(e + VP9E_SINCE, (load64(e + VP9E_SINCE) * (1 - key)) + 1);
+    store64(e + VP9E_SINCE, (load64(e + VP9E_SINCE) * (1 - load64(e + VP9E_ISKEY))) + 1);
     return DR_OK;
 }
 
@@ -1669,6 +1728,16 @@ fn vp9_encoder_last_ahead_q(e): i64 {
 fn vp9_encoder_last_bare(e): i64 {
     if (e == 0) { return 0; }
     return load64(e + VP9E_BARE);
+}
+# Whether the last frame was coded as an inter frame and as a key frame, nearly all of it having come out intra
+# (VP9ENC_DECIDE_SCENE): what it cost as each, the index of both, and the bits of the key frame, into the four i64 at
+# out, which are 0 where it was not; it is a key frame where that cost less
+fn vp9_encoder_last_scene(e, out): i64 {
+    dr_fill(out, 0, 32);
+    if (e == 0) { return 0; }
+    if (load64(e + VP9E_SCENE) == 0) { return 0; }
+    dr_copy(out, e + VP9E_SCENEJ, 32);
+    return 1;
 }
 # What the stream does not show of the controller, and who would run it again needs. The trial, the frame that was
 # coded once to measure the clip: its index and its bits, -1 and 0 before there was one. And the attempts at the last
