@@ -8,16 +8,17 @@
 
 **0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
 frames where scenes begin; VP9's lookahead, and the bar. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
-of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9 8.1% fewer.
+of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahead, 10.3% fewer.
 - **One controller for four encoders** (`src/rc.cyr`, ADR 0004). What is VP8's and VP9's of it is a model, fitted to 21 curves each, and the steps of their indices. New in it: a picture attempt
   by attempt (`dr_rc_open`, `dr_rc_again`), so that no encoder writes the loop again; a key frame finer than the plan (two thirds of a doubling: 4.4% fewer bits); a frame ahead of its turn,
   with bits of its own; a scene that begins with a key frame measures the clip anew.
 - **A picture that fits at no index** is the last one again: these formats have no levels, so CBR's buffer is all that limits one. In VP9 that is one byte.
 - **VP9 chooses by itself which pictures to code ahead** (`src/vp9_look.cyr`; the user's wish, 2026-12-31): the last of every group of eight, but where the light changes. Of 56 groups 40 gain;
-  a fade loses in every one, and its blocks all go the same way, which no cut and no motion does. 10% fewer bits than without.
+  a fade loses in every one, and its blocks all go the same way, which no cut and no motion does. 12% fewer bits than without. Until the hidden picture is shown, none is coded finer than it: two seconds of a still scene were 18% over their target by one picture at the
+  end that was.
 - **Key frames where scenes begin**: a picture whose inter frame came out intra, fifteen sixteenths of it, is weighed as a key frame too. At a half, as in AV1, a fade lost 10%.
 - **The bar** (`scripts/vpx-bd.py`, the gates' section `bd`): on average no more bits than vpxenc, for no clip a quarter more, and for none more than it needed when it was pinned. The user was told of it
-  and did not ask for another; two numbers in the script say it. The worst today: VP8 21.7% on `calendar`, VP9 3.8% on `cuts`.
+  and did not ask for another; two numbers in the script say it. The worst today: VP8 21.7% on `calendar`, VP9 0.4% on `cuts`.
 - **What planted faults and two fresh reviews found.** XXFAULTS The first review ran 820 drawn streams, 16,700 pictures, every setter with drawn values, and found no stream
   that decoders read differently and no byte touched that was not the encoder's. What it did find: two faults of the controller that AV1 and H.264 have had since 0.8.10 and 0.9.7 (a lowered target was ignored for as
   long as the old one's savings lasted, twentyfold at worst; a long clip that was told its length only ran up debts where scenes change), a chunk two bytes larger than the buffer held, and four places
@@ -2986,7 +2987,7 @@ already (`enc`, `rate`), the reviewers' programs draw settings that change betwe
 - A hidden picture 8 ahead beats 12 and 16; three quarters of a doubling finer beats a half and a whole one. In three of eight clips the first group behind the key frame took 17 to 24% more bits
   with one ahead: whether to leave it out there is not tried.
 - VP8 loses to vpxenc where little moves and there is much detail (`calendar` +21.7%, `square` +14.7%); vpxenc has altref pictures there.
-- A clip whose length is told is planned four seconds ahead at most. A scene's key frame is still not foreseen: a clip with a scene every 12 pictures is 8% over its target.
+- The plan looks two seconds ahead, also where the clip's length is told. A scene's key frame is still not foreseen: a long clip with a scene every 12 pictures is 4% over its target.
 
 **What is known of the encoders' insides** (0.11.7):
 - Behind each frame VP9's encoder has a decoder's state, all of it but the pictures' addresses: `tests/vp9_enc.tcyr` compares them (`state`). Keep that.

@@ -305,18 +305,28 @@ The Bjontegaard difference in bits at equal luma PSNR, on ffmpeg's decode of bot
 
 | clip | VP8's targets, kb/s | VP8 | VP9's targets, kb/s | VP9 |
 |---|---|---:|---|---:|
-| foreman (352x288): a man who talks, a camera held in the hand | 532, 402, 251, 121 | -24.3% | 493, 311, 129, 53 | -13.2% |
-| calendar (352x288): a toy train before a calendar | 1730, 1173, 658, 283 | +21.7% | 1464, 780, 323, 121 | -11.8% |
+| foreman (352x288): a man who talks, a camera held in the hand | 532, 402, 251, 121 | -24.3% | 493, 311, 129, 53 | -13.4% |
+| calendar (352x288): a toy train before a calendar | 1730, 1173, 658, 283 | +21.7% | 1464, 780, 323, 121 | -12.3% |
 | horses (416x240): riders, a camera that follows | 1347, 947, 543, 261 | -8.1% | 1126, 652, 293, 126 | -11.8% |
-| bubbles (416x240): children and soap bubbles | 1109, 798, 471, 219 | -3.6% | 818, 524, 249, 94 | -7.2% |
+| bubbles (416x240): children and soap bubbles | 1109, 798, 471, 219 | -3.6% | 818, 524, 249, 94 | -8.0% |
 | basket (416x240): a basketball game | 593, 411, 234, 109 | -9.2% | 498, 285, 123, 51 | -12.8% |
-| square (416x240): tables on a square, from above | 1358, 905, 464, 172 | +14.7% | 921, 472, 171, 70 | +1.6% |
+| square (416x240): tables on a square, from above | 1358, 905, 464, 172 | +14.7% | 921, 472, 171, 70 | -11.2% |
 | fade (416x240): a hillside that goes dark | 190, 139, 93, 53 | -8.7% | 117, 71, 36, 18 | -13.4% |
-| cuts (416x240): five pieces of these, one after another | 1064, 762, 446, 209 | +9.3% | 849, 510, 238, 101 | +3.8% |
-| **on average** | | **-1.0%** | | **-8.1%** |
+| cuts (416x240): five pieces of these, one after another | 1064, 762, 446, 209 | +9.3% | 849, 510, 238, 101 | +0.4% |
+| **on average** | | **-1.0%** | | **-10.3%** |
 
 **The bar** (0.11.8): on average no more bits than vpxenc, and for no clip a quarter more. vpxenc sees all of a clip before it codes any of it; drishti goes through it once.
 Where VP8 loses, `calendar` and `square`, little moves and there is much detail: altref pictures out of what is to come, which drishti's VP8 encoder does not have, pay there. VP9 without its
 lookahead takes 4.6% more bits than vpxenc on average, and 38% more on `square`.
 
-SPEED
+**What it costs**, in instructions, which no load changes, at the second target of `foreman` and of `basket`, beside both passes of the same vpxenc built without its SIMD:
+
+| | drishti, a picture | over vpxenc |
+|---|---:|---:|
+| VP8, foreman | 1.76 billion | 4.2x |
+| VP8, basket | 1.45 billion | 4.3x |
+| VP9, foreman | 9.9 billion | 1.24x |
+| VP9, basket | 6.4 billion | 1.01x |
+
+There is one speed: every decision weighed by what it costs and what it loses. `--cpu-used=0` is vpxenc's slowest and best but for `--best`. Its SIMD, which drishti has none of before v1.0, makes VP9's
+five times as fast and VP8's twice (one clip, the same bytes).

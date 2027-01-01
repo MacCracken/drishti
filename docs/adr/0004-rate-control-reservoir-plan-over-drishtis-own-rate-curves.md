@@ -41,7 +41,7 @@ neither libaom's 1 nor one rav1e exponent.
   the clip-to-clip spread, up to 1.5 log2, is what S absorbs.
 - **The plan (rav1e).** Each frame's qindex is the one at which the model predicts the pictures still to come to cost
   their share of the target plus the bits not yet spent. When the clip's length is known (`av1_encoder_encode_ivf`
-  tells it), the window is the clip's rest, so a known clip is planned to its end. Otherwise it is two seconds'
+  tells it), the window is the clip's rest, so a known clip is planned to its end (two seconds at most since 0.11.8). Otherwise it is two seconds'
   worth. The closer of the two qindices around the budget wins (libaom's `find_closest_qindex_by_rate`).
 - **The trial (rav1e).** Nothing measures a clip before its first picture, and the key frame's prior was off by up to
   1.3 log2. So the key frame is coded once at the prior's choice, the model is calibrated on its size, and it is coded
@@ -213,19 +213,23 @@ H.264's. What is new:
 - **A frame ahead of its turn is a type of its own** (`DRRC_AHEAD`): its scale is learned apart, it is three quarters of a doubling finer than the plan, its bits are
   counted in the plan beside those of the pictures, and the channel brings nothing for it. (Against half a doubling, which was the first guess, three quarters save 1.7% over eight clips, a whole one 1.6%
   and nothing at all costs 10% over four.) It leaves eleven bytes of CBR's buffer, for what is shown with it takes that much at least; without them a chunk ran the buffer dry by 16 bits (the release's review).
+  Until it is shown, no picture is coded finer than it: those before it are predicted from it and cost little, so the plan's model takes a finer index for cheap, and it is not. Two seconds of a scene that stands
+  still ended 18% over their target by one picture of 30,000 bits, the last but one, and end 3% under it with the rule. It saves 2.1% over the eight clips, 11.9% of that one.
 - **VP9's encoder looks ahead by itself** (`vp9_encoder_set_lookahead`), so the decision above ("no lookahead") holds for the controller alone: it still learns of a picture when it is coded. The last
   picture of every group of eight is coded ahead. Of 56 groups of eight pictures in eight clips, coded both ways and compared at equal error, 40 took fewer bits so. Nine took over 10% more: five of them in the
   one clip that is a fade, which lost in every one of its groups, up to 64%; three the first groups of their clips, 17 to 24%; and one more. In the fade the light changes: 98 to 100% of a picture's 16x16 blocks go the same way, against 76% at the hardest cut and about half elsewhere. That is the whole of the test (`vp9_look_light`).
 
 Two rules changed for every family (the release's review, with long clips):
 
-- **A new target is a new account** in VBR and CQ. The bits off the old one were carried over as they were. Where the old target had been out of reach they were worth many seconds of the new
-  one: after 2 Mb/s, 20 kb/s were overspent twentyfold for as long as anybody looked. CBR's buffer keeps what it holds.
-- **The window is four seconds at most** where the length is told. It was the clip's rest, so a debt was paid back over all of it; with key frames that nobody foresees, at scenes, every one of
-  them added to a debt that was never due. Of a clip of 20,000 pictures the first 480, a scene every 12, 24 and 48 pictures: 137%, 119% and 108% of the target; with four seconds 108%, 103% and 100%, with two 104%,
-  101% and 99%. In clips of 300 pictures the error at the same bits is lower with four seconds than without them where scenes change (by 1% to 18%), the same in steady footage, and 2% higher where a still
-  half comes before a moving one; two seconds cost 7 to 12% there.
+- **A new target takes over two seconds of the account at most** in VBR and CQ, of savings as of debts. The bits off the old one were carried over as they were. Where the old target had been out of reach they were worth many seconds of the new
+  one: after 2 Mb/s, 20 kb/s were overspent twentyfold for as long as anybody looked. Nothing of the account at all was the first repair, and worse: a caller who
+  sets a target before every picture, a little other each time, then never paid a debt, and came to five times the target. CBR's buffer keeps what it holds.
+- **The window is two seconds at most**, the length told or not. It was the clip's rest where that was told, so a debt was paid back over all of it; with key frames that nobody foresees, at scenes, every one of
+  them added to a debt that was never due. Of a clip told to have 20,000 pictures the first 480, a scene every 12, 24 and 48 pictures: 137%, 119% and 108% of the target; with two seconds 104%, 101% and 99%. In
+  clips of 150 to 360 pictures (VP8, eight lengths, squared error times bits) two seconds are 17% better than none where a scene comes every 12 pictures and 31% where one comes every three, at every length;
+  four seconds 4% worse and 12% better, ten 4% and 1% better. In steady footage they all are the same within 0.5%. What it costs: where a still half comes before a moving one, 7 to 12% more error, for less of what
+  the still half saved is left. A told length still counts at the end, where the window shrinks with the pictures and the bits come out even. CBR, where the length is not told, looks as far as its buffer, as before.
 
-What it comes to, eight clips of 60 pictures, each at four targets, the length told: VP8 within 2.1%, VP9 0.4% off on average and 1.3% at most, 1.4% on
-average with one picture of every eight ahead of its turn (12% at most, on a scene that stands still). vpxenc's two passes, same targets: 5.1% on average.
-At equal quality drishti's VP8 takes 1.0% fewer bits than they do and its VP9 8.1% fewer (`scripts/vpx-bd.py`; the gates hold both to it).
+What it comes to, eight clips of 60 pictures, each at four targets, the length told: VP8 within 2.1%, VP9 0.4% off on average and 1.3% at most, 1.3% on
+average where it looks ahead (5.6% under at most, on the clip of cuts). vpxenc's two passes, same targets: 5.1% on average.
+At equal quality drishti's VP8 takes 1.0% fewer bits than they do and its VP9 10.3% fewer (`scripts/vpx-bd.py`; the gates hold both to it).

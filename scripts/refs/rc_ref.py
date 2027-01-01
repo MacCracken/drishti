@@ -292,7 +292,7 @@ class Controller:
         self.left = left
         self.C, self.B, s0, self.ki, self.step_max = self.model()
         self.S = [s0, s0 + self.ki, s0 + self.ki + 65536]
-        self.fine, self.every, self.behind = [0] * 3, 0, 0
+        self.fine, self.every, self.behind, self.hidden = [0] * 3, 0, 0, 0   # (hidden: the last one ahead of its turn, its index)
         self.limit = None       # the most bits the next picture may take beside CBR's buffer (0.9.7: H.264's levels)
         self.n = [0] * 3
         self.off = 0
@@ -337,15 +337,8 @@ class Controller:
         return min(exp2_q16(self.S[t] + lnpix + self.shape(t, self.lq(q))), BITS_MAX)
 
     def window(self):
-        w = self.left
-        if w == 0:
-            w = 2 * self.fpsn // self.fpsd
-            if self.mode == CBR:
-                w = self.buf_bits() // self.bpt
-            w = max(w, WIN_MIN)
-        else:                   # (0.11.8: of a clip whose length is told at most four seconds)
-            w = min(w, max(4 * self.fpsn // self.fpsd, WIN_MIN))
-        return min(w, WIN_MAX)
+        w = max(self.buf_bits() // self.bpt if self.mode == CBR and not self.left else 2 * self.fpsn // self.fpsd, WIN_MIN)
+        return min(w, WIN_MAX, self.left or w)            # (0.11.8: of a clip whose length is told no more than that)
 
     def window_keys(self, t, w):
         """the window's key frames (bite 6): this one when it is, and the interval's ahead — the pictures j = 1 .. w - 1
@@ -381,6 +374,9 @@ class Controller:
                 lo += 1
             while hi > lo and self.lq(hi) > l0 + self.step_max:
                 hi -= 1
+
+        if t == INTER and self.every:                     # (before one ahead of its turn is shown: no finer than that one)
+            lo = max(lo, min(self.hidden, hi))
 
         def tot(q):
             return sum(n * self.bits(of, self.own(of, q), lnpix) for of, n in ((KEY, nk), (INTER, ni), (AHEAD, na)) if n)
@@ -481,7 +477,7 @@ class Controller:
         frame behind its first attempt, says None, or how many bits the key frame has that it is better coded as, at the same index: the scales are
         set by that as by a trial, no frame has been coded yet, and it is chosen for anew. What is learned is the first attempt that could stay. While a
         picture has more bits than it may have, it is coded again, coarser: a key frame up to the range's last index as far as
-        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index."""
+        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index. An inter frame between one ahead of its turn and its turn is no finer than that."""
         if t != AHEAD and self.behind >= self.every:
             self.every = 0                                # (the one that was foreseen has not come)
         plan = self.pick(t)
@@ -527,6 +523,8 @@ class Controller:
             q = top if len(gave) > RECODE_MAX else self.recode_q(t, q, bits, top)
             bits = attempt(q, False)
             plan = max(plan, q)
+        if t != INTER:
+            self.hidden = q if t == AHEAD and not bare else 0
         self.spend(t, plan, bits)
         return q, bare, gave
 

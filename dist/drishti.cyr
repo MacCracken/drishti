@@ -3284,9 +3284,9 @@ fn dr_root(x): i64 {
 #     q^-e): their exponent grows with the step, on every clip and both frame types; the quadratic fits them. B and C
 #     are fitted to the family's own curves; only the scale S adapts to the clip.
 #   - THE PLAN (rav1e's reservoir planning). The next frame's index is the one at which the model predicts the
-#     window — the pictures still to come: the clip's rest when told (dr_rc_set_left), but no more than four seconds'
-#     worth, else two; at least 12 — to cost the budget: the window's share of the target, plus the bits left unspent
-#     (negative when overspent). (Without the four seconds, until 0.11.8, a debt was spread over all of a long clip, and
+#     window — the next two seconds' pictures, at least 12, or the clip's rest where it is told and shorter
+#     (dr_rc_set_left) — to cost the budget: the window's share of the target, plus the bits left unspent (negative when
+#     overspent). (Until 0.11.8 a told clip's rest was the window however long: a debt was spread over all of it, and
 #     with a scene every 12 pictures, whose key frames nobody foresees, it only grew: 37% over the target.) A binary
 #     search over [ qmin, qmax ], then the nearer of the two indices around the budget (libaom's
 #     find_closest_qindex_by_rate). One index for key and inter frames alike: both families measured a finer key frame
@@ -3443,8 +3443,9 @@ enum DrRcOff {
     # of the frames ahead of their turn:
     DRRC_EVERY  = 2688; # there is one every so many pictures, 0: none is foreseen,
     DRRC_BEHIND = 2696; # and the next picture's distance from that which was the first behind the last one
-    DRRC_SPARE  = 2704; # and the bits that it leaves of CBR's buffer, for what comes with it (dr_rc_set_spare)
-    DRRC_SIZE   = 2712;
+    DRRC_SPARE  = 2704; # the bits that it leaves of CBR's buffer, for what comes with it (dr_rc_set_spare),
+    DRRC_HIDQ   = 2712; # and the index of the last one, where it is still to be shown; 0 where there is none
+    DRRC_SIZE   = 2720;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
@@ -3649,9 +3650,11 @@ fn dr_rc_set_step(r, q, l): i64 { return store64(r + DRRC_LQ + (q * 8), l); }
 # The target: bps bits a second (1..2^40) at fps_num / fps_den pictures a second (each 1..2^20); at least one bit a
 # picture, and at most DRRC_BPT_MAX (2^40: the plan's budget, the window's share and the bits off target, stays
 # representable — 0.8.12 P(-1); 2^40 at 1 / 2^20 made 2^60 a picture, and the budget wrapped past 2^63). Another one
-# than before counts from the next picture on: what the last one was over or under is forgotten, but for what CBR's
-# buffer holds (until 0.11.8 a clip that had spent a hundredth of 2 Mb/s went on so when 20 kb/s were asked for). DR_OK,
-# or DR_ERR_BOUNDS leaving the controller as it was.
+# than before counts from the next picture on, and of what the last one was over or under two seconds' worth of the new
+# one stays at most, twelve pictures' at least; CBR's buffer keeps what it holds. (Until 0.11.8 all of it stayed: a clip
+# that had no use for 2 Mb/s went on at the finest index when it was asked for 20 kb/s. With none of it, who sets a
+# target before every picture would never pay a debt: five times the target.) DR_OK, or DR_ERR_BOUNDS leaving the
+# controller as it was.
 fn dr_rc_set_target(r, bps, fps_num, fps_den): i64 {
     if ((r == 0) || (bps < 1) || (bps > DRRC_BPS_MAX) || (fps_num < 1) || (fps_num > DRRC_FPS_MAX)
       || (fps_den < 1) || (fps_den > DRRC_FPS_MAX)) {
@@ -3660,7 +3663,13 @@ fn dr_rc_set_target(r, bps, fps_num, fps_den): i64 {
     var bpt = (bps * fps_den) / fps_num;    # below 2^60: each factor checked above
     if ((bpt < 1) || (bpt > DRRC_BPT_MAX)) { return DR_ERR_BOUNDS; }
     var held = dr_rc_fullness(r);
-    if (bpt != load64(r + DRRC_BPT)) { store64(r + DRRC_OFF, 0); }      # (CBR's: dr_rc_rebuffer)
+    var most = (2 * fps_num) / fps_den;
+    if (most < DRRC_WIN_MIN) { most = DRRC_WIN_MIN; }
+    most = most * bpt;                       # (two seconds' of at most 2^40, or twelve times 2^40)
+    if (bpt != load64(r + DRRC_BPT)) {       # (CBR's: dr_rc_rebuffer)
+        if (load64(r + DRRC_OFF) > most) { store64(r + DRRC_OFF, most); }
+        if (load64(r + DRRC_OFF) < (0 - most)) { store64(r + DRRC_OFF, 0 - most); }
+    }
     store64(r + DRRC_BPS, bps);
     store64(r + DRRC_FPSN, fps_num);
     store64(r + DRRC_FPSD, fps_den);
@@ -3775,13 +3784,12 @@ fn dr_rc_window_all(r, nk, ni, na, q, lnpix): i64 {
     if (na != 0) { sum = sum + (na * dr_rc_own_bits(r, DRRC_AHEAD, q, lnpix)); }
     return sum;
 }
-# the pictures the plan spans: those left in the clip when known, but at most four seconds' worth; else two seconds' —
-# CBR's buffer's worth; four and two at least DRRC_WIN_MIN
+# the pictures the plan spans: two seconds' worth, at least DRRC_WIN_MIN; or those left in the clip, when that is known
+# and they are fewer. In CBR, when it is not known, its buffer's worth
 fn dr_rc_window(r): i64 {
     var w = (2 * load64(r + DRRC_FPSN)) / load64(r + DRRC_FPSD);
     var left = load64(r + DRRC_LEFT);
-    if (left != 0) { w = (4 * load64(r + DRRC_FPSN)) / load64(r + DRRC_FPSD); }
-    elif (load64(r + DRRC_MODE) == DRRC_CBR) { w = dr_rc_buf_bits(r) / load64(r + DRRC_BPT); }
+    if ((left == 0) && (load64(r + DRRC_MODE) == DRRC_CBR)) { w = dr_rc_buf_bits(r) / load64(r + DRRC_BPT); }
     if (w < DRRC_WIN_MIN) { w = DRRC_WIN_MIN; }
     if ((left != 0) && (left < w)) { w = left; }
     if (w > DRRC_WIN_MAX) { w = DRRC_WIN_MAX; }
@@ -3839,6 +3847,13 @@ fn dr_rc_pick(r, t, npix): i64 {
         var l0 = load64(lq + (load64(r + DRRC_QPREV) * 8));
         while ((lo < hi) && (load64(lq + (lo * 8)) < (l0 - most))) { lo = lo + 1; }
         while ((hi > lo) && (load64(lq + (hi * 8)) > (l0 + most))) { hi = hi - 1; }
+    }
+    # before a frame that is ahead of its turn is shown: no finer than that one, which has more of the picture already
+    # than they can add. (At a clip's end, a few small frames before it, the plan had bits left for an index far finer:
+    # one of them took 30,000, and two seconds were 18% over their target.)
+    if ((t == DRRC_INTER) && (load64(r + DRRC_EVERY) != 0) && (lo < load64(r + DRRC_HIDQ))) {
+        lo = load64(r + DRRC_HIDQ);
+        if (lo > hi) { lo = hi; }
     }
     # the smallest index in [ lo, hi ] whose window fits the budget (the prediction falls as q rises), then the one
     # below it when that comes closer
@@ -4064,7 +4079,10 @@ fn dr_rc_again(r, bits): i64 {
             return next;
         }
     }
-    dr_rc_spend(r, load64(r + DRRC_T), load64(r + DRRC_BASE), bits);
+    t = load64(r + DRRC_T);
+    if (t == DRRC_AHEAD) { store64(r + DRRC_HIDQ, load64(r + DRRC_Q) * (load64(r + DRRC_STAGE) != DRRC_EMPTY)); }
+    if (t == DRRC_KEY) { store64(r + DRRC_HIDQ, 0); }          # (nothing behind it refers to what was before)
+    dr_rc_spend(r, t, load64(r + DRRC_BASE), bits);
     return DRRC_KEPT;
 }
 # The attempts at the last picture that were given up as too large: how many; and the index and the bits of number i,
@@ -46872,7 +46890,7 @@ fn av1_encoder_encode_ivf(e, srcs, count, out_len, out_recons, out_err): i64 {
     var force = load64(e + AV1E_FORCE);
     var left = load64(rcs + DRRC_LEFT);
     if (coded != 0) { store64(e + AV1E_FORCE, 1); }   # (an encoder's first picture is a key frame anyway)
-    # a rate controller not told the clip's length plans to its end (at a qindex of the caller's nothing is planned)
+    # a rate controller not told the clip's length is told it here (at a qindex of the caller's nothing is planned)
     if (av1_encoder_rc_on(e) && (left == 0)) { dr_rc_set_left(rcs, count); }
     var buf = av1_enc_clip(e, iw, srcs, count, out_len, out_recons, out_err);
     if (buf == 0) {

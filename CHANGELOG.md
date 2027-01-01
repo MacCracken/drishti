@@ -6,16 +6,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Both encoders take a target in the three modes that AV1's and H.264's have, and
 begin a new scene with a key frame where that costs less. Against two passes of `vpxenc --good --cpu-used=0` at the same targets, over eight clips of real footage, VP8
-takes 1.0% fewer bits at equal quality, and VP9, which now looks ahead by itself, 8.1% fewer. Both gates hold them to that.
+takes 1.0% fewer bits at equal quality, and VP9, which can look ahead now (`vp9_encoder_set_lookahead(enc, 8)`), 10.3% fewer. Both gates hold them to that.
 
 ### Added
 
 - **Rate control in `vp8_encoder_*` and `vp9_encoder_*`**: `_set_bitrate`, `_set_rc` (`_RC_FIXED`, `_VBR`, `_CBR`, `_CQ`), `_set_frame_rate`, `_set_frames_left`,
   `_set_q_range`, `_set_buffer`; and asked after: `_last_q`, `_last_bare`, `_rc_trial`, `_rc_recodes`, `_rc_recode`. With the clip's length told VP8 comes within
-  2.1% of its target and VP9 within 1.3%, over eight clips at four rates each. CBR's buffer never runs dry, but where a key frame that has to be one is larger than what it
+  2.1% of its target and VP9 within 1.3%, or 5.6% where it looks ahead, over eight clips at four rates each. CBR's buffer never runs dry, but where a key frame that has to be one is larger than what it
   holds: a picture that fits at no index is the last one shown again.
 - **VP9 looks ahead** (`vp9_encoder_set_lookahead`, `vp9_encoder_held`; `src/vp9_look.cyr`): it holds back up to fifteen pictures and chooses by itself which are coded ahead of their turn:
-  the last of every group of eight, but where the light changes, as in a fade, which took more bits so in every group. 10% fewer bits than without, over eight clips at the same targets.
+  the last of every group of eight, but where the light changes, as in a fade, which took more bits so in every group. 12% fewer bits than without, over eight clips at the same targets.
 - **Key frames where a scene begins** (`VP8ENC_DECIDE_SCENE`, `VP9ENC_DECIDE_SCENE`, in `_DECIDE_ALL`): a picture that came out intra, nearly all of it, is weighed as a
   key frame too; `vp8_encoder_last_scene` and `vp9_encoder_last_scene` say how.
 - With a target a key frame is finer than the plan says, which saves 4% of the bits on average and up to 19% where little moves, and so is a VP9 picture that is coded ahead
@@ -23,15 +23,15 @@ takes 1.0% fewer bits at equal quality, and VP9, which now looks ahead by itself
 - Under it: what is each codec's of the rate controller (`src/vp8_rate.cyr`, `src/vp9_rate.cyr`), and in the shared one a picture attempt by attempt (`dr_rc_open`,
   `dr_rc_again`, `dr_rc_scene`).
 - `scripts/vpx-bd.py` and the section `bd` in both gates: eight clips of footage at four targets each, beside vpxenc's two passes at the same. The bar: no more bits than vpxenc on average, and no
-  clip a quarter more (today's worst: VP8 21.7%, VP9 3.8%).
+  clip a quarter more (today's worst: VP8 21.7%, VP9 0.4%).
 - `scripts/refs/vpx_rate_ref.py`, a second controller in Python, and the section `rate` in `make conformance-vp8` and `make conformance-vp9`, which holds every index, trial and
   attempt of real streams to it, and the same indices without a target to the same bytes.
 
 ### Changed
 
-- **The controller of all four encoders, AV1's and H.264's among them.** A target that changes in the middle of a clip begins a new account in VBR and CQ: until now a clip that had been
-  given 2 Mb/s and could not use them went on at the finest index when it was asked for 20 kb/s, and spent twenty times that. And a clip whose length is told is planned for four seconds
-  ahead at most, not to its end: a clip of 20,000 pictures with a scene every 12 took 37% more than its target, and takes 8% more. Shorter clips come out as they did.
+- **The controller of all four encoders, AV1's and H.264's among them.** Where the target changes in the middle of a clip, VBR and CQ keep of what was spent too little or too much two seconds' worth of the new
+  one at most: until now a clip that had been given 2 Mb/s and could not use them went on at the finest index when it was asked for 20 kb/s, and spent twenty times that. And a clip whose length is told is planned for two seconds
+  ahead at most, not to its end: a clip of 20,000 pictures with a scene every 12 took 37% more than its target, and takes 4% more. Clips of up to two seconds come out as they did.
 - `VP8ENC_DECIDE_ALL` is 127 and `VP9ENC_DECIDE_ALL` 639: with the new bit for scenes. At a fixed index, and without that bit, both encoders' streams are byte for byte what
   they were.
 
