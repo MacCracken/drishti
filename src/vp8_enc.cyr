@@ -1073,19 +1073,46 @@ fn vp8_enc_strange(e): i64 {
     return (16 * own) >= (15 * load64(w + VP8F_COLS) * load64(w + VP8F_ROWS));
 }
 # An inter frame that was coded at the index q and seems to be the first of another scene: coded as a key frame, too,
-# and then as what costs less. VP8E_ISKEY says which
+# into another picture, and then it is what costs less. VP8E_ISKEY says which. What it was as an inter frame is kept
+# meanwhile: its state, its macroblocks and how many of each kind, what a bit weighed, and its picture
 fn vp8_enc_scene(e, q, out, out_len): i64 {
+    var d = load64(e + VP8E_DEC);
+    var w = load64(e + VP8E_WHOLE);
+    var mbs = (load64(w + VP8F_COLS) + 1) * (load64(w + VP8F_ROWS) + 1) * VP8MB_SIZE;
+    var rec = load64(d + VP8D_REFS);
+    var was = load64(out);
+    var len = load64(out_len);
+    var dear = load64(e + VP8E_DEAR);
+    var counts = VP8E_LAMM - VP8E_STATS;      # (VP8E_STATS to VP8E_FROM)
     store64(e + VP8E_SCENE, 1);
     store64(e + VP8E_SCENEQ, q);
-    store64(e + VP8E_SCENEJ, vp8_enc_worth(e, load64(out_len)));
+    store64(e + VP8E_SCENEJ, vp8_enc_worth(e, len));
+    var kept = dr_alloc(VP8S_SIZE + counts + mbs);
+    if (kept == 0) { return DR_ERR_OOM; }
+    dr_copy(kept, load64(w + VP8F_STATE), VP8S_SIZE);
+    dr_copy(kept + VP8S_SIZE, e + VP8E_STATS, counts);
+    dr_copy(kept + VP8S_SIZE + counts, load64(w + VP8F_MBS), mbs);
+    var err = DR_OK;
+    store64(d + VP8D_HELD, rec);
+    var key = vp8_dec_frame_take(d, &err);
+    store64(d + VP8D_HELD, 0);
+    if (key == 0) { return err; }
+    store64(d + VP8D_REFS, key);
     vp8_enc_turn(e, 1);
-    var err = vp8_enc_coded(e, 1, q, 0, out, out_len);
+    err = vp8_enc_coded(e, 1, q, 0, out, out_len);
     if (err != DR_OK) { return err; }
     store64(e + VP8E_SCENEJ + 8, vp8_enc_worth(e, load64(out_len)));
     store64(e + VP8E_SCENEB, load64(out_len) * 8);
     if (load64(e + VP8E_SCENEJ + 8) < load64(e + VP8E_SCENEJ)) { return DR_OK; }
     vp8_enc_turn(e, 0);
-    return vp8_enc_coded(e, 0, q, 0, out, out_len);
+    dr_copy(load64(w + VP8F_STATE), kept, VP8S_SIZE);
+    dr_copy(e + VP8E_STATS, kept + VP8S_SIZE, counts);
+    dr_copy(load64(w + VP8F_MBS), kept + VP8S_SIZE + counts, mbs);
+    store64(d + VP8D_REFS, rec);
+    store64(e + VP8E_DEAR, dear);
+    store64(out, was);
+    store64(out_len, len);
+    return DR_OK;
 }
 # ...at the index that is the encoder's, or at those that the controller asks for; an inter frame, unless VP8E_ISKEY
 # says that it has to be a key frame

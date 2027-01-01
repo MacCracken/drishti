@@ -665,6 +665,71 @@ fn cost_of(rec, q, len): i64 {
     var f = load16(VP8_T + VP8T_AC_Q + (q * 2));
     return (sum * 256) + ((((f * f * 74) / 16) * len * 2048) / 256);
 }
+# Noise, and one macroblock that is the last picture's, moved: each picture comes out intra and is tried as a key frame,
+# which costs more. What it was as an inter frame is there still and not coded a third time: the encoder asks for memory
+# as often as one that codes inter frames and one that codes key frames together, and once more to keep it in. first:
+# the most bytes of the first partition, 0 what its size can say
+fn strange(first): i64 {
+    test_group("a clip whose pictures have nothing in common");
+    var err = 0;
+    var src = dr_frame_new(80, 64, 3, 1, 1, 8, 0, &err);
+    var e = vp8_encoder_new(60, VP8ENC_DECIDE_ALL, &err);
+    var inter = vp8_encoder_new(60, VP8ENC_DECIDE_ALL - VP8ENC_DECIDE_SCENE, &err);
+    var key = vp8_encoder_new(60, VP8ENC_DECIDE_ALL - VP8ENC_DECIDE_SCENE, &err);
+    store64(load64(e + VP8E_WHOLE) + VP8F_FIRST, first);
+    store64(load64(inter + VP8E_WHOLE) + VP8F_FIRST, first);
+    store64(load64(key + VP8E_WHOLE) + VP8F_FIRST, first);
+    var v = 1;
+    var same = 0;
+    var lost = 0;
+    var thrice = 0;
+    var dear = 0;
+    var k = 0;
+    while (k < 6) {
+        var i = 0;
+        while (i < 7680) {                         # 80 x 64, and twice 40 x 32
+            v = ((v * 1103515245) + 12345) & 0x7FFFFFFF;
+            var p = (i >= 5120) + (i >= 6400);
+            var n = i;
+            var wide = 80 >> (p > 0);
+            if (p > 0) { n = (i - 5120) % 1280; }
+            var x = n % wide;
+            var y = n / wide;
+            var at = v >> 23;
+            var side = 16 >> (p > 0);                # (the macroblock at 48, 16 was at 48 + 8, 16)
+            if ((k > 0) && ((x / side) == 3) && ((y / side) == 1)) { at = dr_frame_get(src, p, x + (side >> 1), y); }
+            dr_frame_set(src, p, x, y, at);
+            i = i + 1;
+        }
+        var len = 0;
+        var ilen = 0;
+        var klen = 0;
+        var n = dr_alloc_count();
+        var out = vp8_encoder_encode(e, src, &len, 0, &err);
+        n = dr_alloc_count() - n;
+        var two = dr_alloc_count();
+        var iout = vp8_encoder_encode(inter, src, &ilen, 0, &err);
+        vp8_encoder_force_key(key);
+        vp8_encoder_encode(key, src, &klen, 0, &err);
+        two = dr_alloc_count() - two;
+        var s[32];     # bytes: 4 i64
+        lost = lost + (vp8_encoder_last_scene(e, &s) && (vp8_encoder_last_key(e) == 0));
+        same = same + ((len == ilen) && memeq(out, iout, len));
+        var kinds = 0;
+        i = 0;
+        while (i < VP8ENC_KINDS) { kinds = kinds + (vp8_encoder_mbs(e, i) == vp8_encoder_mbs(inter, i)); i = i + 1; }
+        same = same + (kinds == VP8ENC_KINDS) + memeq(load64(e + VP8E_HINTS), load64(inter + VP8E_HINTS), 80);
+        same = same + (load64(e + VP8E_DEAR) == load64(inter + VP8E_DEAR));
+        dear = dear + (load64(inter + VP8E_DEAR) != load64(key + VP8E_DEAR));
+        if (k > 2) { thrice = thrice + (n != (two + 1)); }    # (by then each has all the pictures it needs)
+        k = k + 1;
+    }
+    assert_eq(lost, 5, "tried five times, and never a key frame");
+    assert_eq(same, 24, "the frames are those of an encoder that does not try, and so is all that is left of them");
+    if (first == 0) { assert_eq(thrice, 0, "and each was coded twice, not three times"); }
+    else { assert_gt(dear, 0, "(a bit of the first partition weighed otherwise as a key frame)"); }
+    return 0;
+}
 # Another scene: its first picture is a key frame where that costs less than the inter frame, each as an encoder makes
 # it that is told which it has to be
 fn scenes(): i64 {
@@ -947,6 +1012,8 @@ fn main() {
     recodes();
     settings();
     scenes();
+    strange(0);
+    strange(260);
     changes();
     long_ones();
     memory();
