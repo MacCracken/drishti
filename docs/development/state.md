@@ -7,7 +7,7 @@
 ## Version
 
 **0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
-frames where scenes begin; VP9's lookahead, and the bar. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
+frames where scenes begin; VP9's lookahead, and the bar; what the reviews found. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
 of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahead, 10.3% fewer.
 - **One controller for four encoders** (`src/rc.cyr`, ADR 0004). What is VP8's and VP9's of it is a model, fitted to 21 curves each, and the steps of their indices. New in it: a picture attempt
   by attempt (`dr_rc_open`, `dr_rc_again`), so that no encoder writes the loop again; a key frame finer than the plan (two thirds of a doubling: 4.4% fewer bits); a frame ahead of its turn,
@@ -19,13 +19,20 @@ of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahe
 - **Key frames where scenes begin**: a picture whose inter frame came out intra, fifteen sixteenths of it, is weighed as a key frame too. At a half, as in AV1, a fade lost 10%.
 - **The bar** (`scripts/vpx-bd.py`, the gates' section `bd`): on average no more bits than vpxenc, for no clip a quarter more, and for none more than it needed when it was pinned. The user was told of it
   and did not ask for another; two numbers in the script say it. The worst today: VP8 21.7% on `calendar`, VP9 0.4% on `cuts`.
-- **What planted faults and two fresh reviews found.** XXFAULTS The first review ran 820 drawn streams, 16,700 pictures, every setter with drawn values, and found no stream
-  that decoders read differently and no byte touched that was not the encoder's. What it did find: two faults of the controller that AV1 and H.264 have had since 0.8.10 and 0.9.7 (a lowered target was ignored for as
-  long as the old one's savings lasted, twentyfold at worst; a long clip that was told its length only ran up debts where scenes change), a chunk two bytes larger than the buffer held, and four places
-  where the gates judged wrongly or not at all. All of it is repaired. Planted faults in the lookahead showed that its copies were taken from wherever the caller's memory came from, and lost when the caller
-  used that again; no other test would have. XXSECOND
+- **What planted faults and two looks by a fresh reviewer found.** Of some 2,100 small faults each that lived was looked at, and noticed since or shown to change nothing. One of them, in the lookahead, showed
+  that its copies were taken from wherever the caller's memory came from, and lost when the caller used that again. The reviewer's first look ran 820 drawn streams, 16,700 pictures, every setter with drawn values, and found no
+  stream that decoders read differently and no byte touched that was not the encoder's. It did find two faults of the controller that AV1 and H.264 have had since 0.8.10 and 0.9.7: savings under a target that was out of
+  reach were spent under the next one, twentyfold at worst, and a long clip that was told its length only ran up debts where scenes change; a chunk two bytes larger than the buffer held; and four places where the gates judged
+  wrongly or not at all. The second look (642 streams that look ahead, 157 failed allocations, 3.2 billion loads and stores: nothing) found that **the repair of the first was worse than the fault**: with a new account at every
+  new target, who sets one before each picture came to five times of it. And that **seven of the gates' 25 sources drew other pictures at every run** (`life` and `cellauto` without a seed, `gradients` without
+  colours, `nullsrc` under noise), since 0.11.5: a case was red or green by chance. All of it is repaired, each with a test that was red before.
+- **A number that did not fit led to the best gain.** One clip came out 18% over its target where the gate had only asked for equal quality: the plan had coded a last picture finer than the hidden one it refers to.
+  Without that VP9 went from 8.1% to 10.3% fewer bits than vpxenc.
+- **How far ahead the plan looks** was guessed twice (to the clip's end, then four seconds) and measured once: over eight lengths and three kinds of footage two seconds are best, by 17 to 31% where scenes change.
 - **What was tried and left out**: finer golden pictures (the best strength for each clip and index, known beforehand, would save 0.65%); a hidden picture 12 or 16 ahead (13% and 8% more bits than 8).
-- **Gates at the cut:** XXGATES
+- **Gates at the cut:** make test XXSUITES; fuzz XXFUZZ; `make conformance-vp9` XXVP9 and `make conformance-vp8` XXVP8; `make conformance` XXAV1, `make
+  conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy of bite 3, after which the controller changed (`src/rc.cyr`): XXRATE on the released sources; `make
+  bench-vpx` XXBENCH; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.7** — cut 2026-12-31. **drishti emits VP9 inter pictures that others decode**, and what they make of them is the encoder's own
 reconstruction. Bites, each committed as it landed: a motion search and blocks from one earlier picture; small blocks, the mean of two
