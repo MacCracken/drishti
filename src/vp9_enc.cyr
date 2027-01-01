@@ -1554,7 +1554,7 @@ fn vp9_enc_rated(e, show, before, out, out_len): i64 {
         if (fixed) {
             vp9_enc_stays(e);
             # (counted for a target that may follow: its bits are held against nobody)
-            if (show != 0) { dr_rc_count(r, 1 - key); }
+            if (show != 0) { dr_rc_count(r, 1 - key); } else { dr_rc_hidden(r, q); }
             return DR_OK;
         }
         if (at == q) { q = dr_rc_again(r, (load64(out_len) + vp9_superframe_more(before, load64(out_len))) * 8); }
@@ -1688,9 +1688,9 @@ fn vp9_encoder_set_frame_rate(e, num, den): i64 {
     return DR_OK;
 }
 # The indices that the controller may choose, 1 <= least <= most <= 255, all of them until set; how many pictures are
-# still to come, the next one among them, over which it plans (0, the default: not known); and the buffer of
-# VP9ENC_RC_CBR: size_ms milliseconds of the target, 1 to 1000000, with initial_ms of them in it at the start; 6000 and
-# 4000 until set
+# still to come, the next one among them and those that a lookahead holds, over which it plans (0, the default: not
+# known); and the buffer of VP9ENC_RC_CBR: size_ms milliseconds of the target, 1 to 1000000, with initial_ms of them in
+# it at the start; 6000 and 4000 until set
 fn vp9_encoder_set_q_range(e, least, most): i64 {
     if ((e == 0) || (least < 1)) { return DR_ERR_BOUNDS; }
     return dr_rc_set_range(load64(e + VP9E_RCS), least, most);
@@ -1906,12 +1906,16 @@ fn vp9_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
 # The same, with a picture that is shown later, n pictures behind src: it is coded first and hidden, so that this one
 # and those until then may be predicted from it as from the past ones; the two are one chunk, a superframe (Annex B).
 # When its turn comes it is handed in as src, like every other, and is little more than a reference to it. later 0:
-# none. Nor is it coded where src is a key frame, or where fewer than three pictures may be referred to:
-# vp9_encoder_last_ahead says so. DR_ERR_BOUNDS of an encoder that looks ahead by itself
+# none. Nor is it coded where src is a key frame, where fewer than three pictures may be referred to, or where src is
+# the first picture that has a target: vp9_encoder_last_ahead says so. DR_ERR_BOUNDS of an encoder that looks ahead by
+# itself
 fn vp9_encoder_encode_ahead(e, src, later, n, out_len, out_recon, out_err): i64 {
     if (e != 0) { if (load64(e + VP9E_LOOK) != 0) { src = 0; } }
     return vp9_enc_next(e, src, later, n, out_len, out_recon, out_err);
 }
+# Whether there is a target and nothing was measured yet: a frame ahead of its turn is no trial, and would be coded at
+# an index that nothing speaks for (0.11.10: one took thirteen pictures' bits)
+fn vp9_enc_blind(e): i64 { return (load64(e + VP9E_RC) != VP9ENC_RC_FIXED) && dr_rc_blind(load64(e + VP9E_RCS)); }
 fn vp9_enc_next(e, src, later, n, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     if (out_recon != 0) { store64(out_recon, 0); }
@@ -1937,7 +1941,7 @@ fn vp9_enc_next(e, src, later, n, out_len, out_recon, out_err): i64 {
         var size = 0;
         store64(e + VP9E_HIDDEN, 0);
         store64(e + VP9E_GAVE, 0);
-        if ((later != 0) && (load64(e + VP9E_REFS) == 3) && (vp9_enc_key_due(e) == 0)) {
+        if ((later != 0) && (load64(e + VP9E_REFS) == 3) && (vp9_enc_key_due(e) == 0) && (vp9_enc_blind(e) == 0)) {
             dr_frame_spread(later, load64(e + VP9E_SRC));
             dr_rc_set_ahead(load64(e + VP9E_RCS), n + 1);   # (the plan: the next comes behind this one's turn)
             rc = vp9_enc_frame(e, 0, 0, &first, &size);

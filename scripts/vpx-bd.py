@@ -73,8 +73,8 @@ VPXENC = {
 }
 # and what drishti needs beside that, in percent
 PINS = {
-    'vp8': {'foreman': -24.26, 'calendar': 21.71, 'horses': -8.07, 'bubbles': -3.56, 'basket': -9.18, 'square': 14.65, 'fade': -8.72, 'cuts': 9.31},
-    'vp9': {'foreman': -13.40, 'calendar': -12.35, 'horses': -11.78, 'bubbles': -7.99, 'basket': -12.79, 'square': -11.20, 'fade': -13.42, 'cuts': 0.38},
+    'vp8': {'foreman': -23.78, 'calendar': 21.18, 'horses': -8.15, 'bubbles': -2.97, 'basket': -8.81, 'square': 15.77, 'fade': -9.32, 'cuts': 8.52},
+    'vp9': {'foreman': -12.69, 'calendar': -12.18, 'horses': -12.26, 'bubbles': -8.12, 'basket': -13.50, 'square': -11.21, 'fade': -14.11, 'cuts': 0.11},
 }
 
 

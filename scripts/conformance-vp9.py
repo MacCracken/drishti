@@ -847,7 +847,7 @@ RATES = [
     ('look', FOOTAGE, 130, 132, 9, 13, dict(bps=150000, told=1, look=4)),
     ('look-fade', FADE, 96, 64, 30, None, dict(bps=150000, look=7, keyint=20)),
     ('small-look', 'rule=10', 24, 24, 9, None, dict(bps=30000, rc=CBR, buf=250, init=250, look=3)),
-    # a target that begins with a hidden frame, and a scene that is better a key frame and fits nowhere
+    # a target that begins where a frame would be coded ahead of its turn, and is not, and a scene that is better a key frame and fits nowhere
     ('late-ahead', SCENES[1], 96, 80, 14, None, dict(bps=150000, q=90, **{'from': 5}, ahead=4)),
     ('scene-dry', SCENES[1], 118, 85, 16, None, dict(bps=3000, rc=CBR, q=161, told=1, buf=500, init=0, ahead=5)),
     ('small-dry', 'rule=10', 24, 24, 9, None, dict(bps=9000, rc=CBR, buf=250, init=250, ahead=3)),
@@ -880,16 +880,16 @@ def followed(c, made, wd):
     listed = lambda what: [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith(what + ' ')]
     bares, drops = ([x[0] for x in listed(what)] for what in ('BARE', 'DROP'))
     trial, first, at = listed('TRIAL'), next(k for k, m in enumerate(mode) if m), sets.get('at', {})
-    if len(trial) != 1 or trial[0][0] != first or not {x[0] for x in listed('GAVE')} | set(bares + drops) <= {k for k, m in enumerate(mode) if m}:
-        return 'the trials are %s, with picture %d there is to be one; attempts at %s, bare %s, left out %s' % (trial, first, [x[:2] for x in listed('GAVE')], bares, drops)
+    if not {x[0] for x in listed('GAVE')} | set(bares + drops) <= {k for k, m in enumerate(mode) if m}:
+        return 'attempts at %s, bare %s, left out %s' % ([x[:2] for x in listed('GAVE')], bares, drops)
     chunks = list(ref.chunks(stream))
     scenes = {x[0]: x[4:] for x in listed('SCENE') if x[3] < x[2]}     # (those that were better key frames,
     begins = [k for k in scenes if k not in bares]                    # and which of them are: of one that fitted nowhere there is nothing)
-    plain = lit(c, sets, yuv)
+    plain = dict(lit(c, sets, yuv), blind=trial[0][0] if trial else None)
     behind, inter = choices.early(dict(choices.DEFAULTS, **dict(plain, scenes=begins)), c.frames), sets.get('decide', 127) & choices.INTER
     ctl = rates.Vp9Controller(c.w, c.h, sets['bps'], sets.get('fpsn', 30), sets.get('fpsd', 1), sets.get('qmin', 1), sets.get('qmax', 255), left=c.frames if sets.get('told') else 0,
                               buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 60)).as_encoder(sets.get('keyint', 0) if inter else 1)
-    left, own, pending, dry, bits = gate8.Buffer(sets, 0), choices.over(dict(choices.DEFAULTS, **sets), c.frames), trial[0][1:], 0, [8 * len(x) for x in chunks]
+    left, own, pending, dry, bits = gate8.Buffer(sets, 0), choices.over(dict(choices.DEFAULTS, **sets), c.frames), [], 0, [8 * len(x) for x in chunks]
     for k, chunk in enumerate(chunks):
         gave, n = [[x[2:] for x in listed('GAVE') if x[:2] == (k, ahead)] for ahead in (0, 1)], 1 + behind.get(k, 0)
         parts, had, frames, key = ref.superframe(chunk), [0, -1], [], False
@@ -922,14 +922,21 @@ def followed(c, made, wd):
                 return 'picture %d at %s without a target, and not at %s' % (k, had, want)
             if len(parts) > 1:
                 ctl.every = n
+                ctl.early(had[1])
             ctl.count(rates.KEY if key else rates.INTER)
             continue
-        why = rates.replay(ctl, frames, pending)
+        # (the first picture there is a target for is coded once to measure the clip, but not one that is there already, coded ahead of its turn)
+        if not pending and not ctl.shown(frames[-1][1]):
+            pending.append(k)
+            if [x[0] for x in trial] != pending:
+                return 'the trials are %s, with picture %d there is to be one' % (trial, k)
+        why = rates.replay(ctl, frames, trial[0][1:] if pending == [k] else None)
         if why:
             return 'the controller comes to something else: %s' % why
-        pending = None
         # (a byte alone shows a picture again, and nothing is smaller)
         dry += left.take(bits[k]) and mode[k] == CBR and not (k in bares and bits[k] == 8) and not (key and k not in scenes)
+    if trial and not pending:
+        return 'the trials are %s, and there is to be none' % trial
     if dry:
         return '%d chunks took more than the buffer held' % dry
     bad = lossy(recon, yuv, c.frames, lambda k: not mode[k] and not qs[k][0])
@@ -944,7 +951,7 @@ def followed(c, made, wd):
         with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'rb') as f:
             if r.returncode or f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
-    once = [k for k in range(c.frames) if not any(x[:2] == (k, 0) for x in listed('GAVE')) and (k != first or trial[0][1] == qs[k][0])]
+    once = [k for k in range(c.frames) if not any(x[:2] == (k, 0) for x in listed('GAVE')) and (k not in pending or trial[0][1] == qs[k][0])]
     try:
         small, _ = weighed(c, scened(c, dict(plain, qs=qs, bares=bares, drops=drops, once=once), stream, recon, yuv, said), ref.Tables(), stream, recon, yuv)
     except choices.Wrong as x:

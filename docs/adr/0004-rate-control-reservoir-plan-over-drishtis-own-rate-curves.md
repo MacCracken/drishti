@@ -230,6 +230,17 @@ Two rules changed for every family (the release's review, with long clips):
   four seconds 4% worse and 12% better, ten 4% and 1% better. In steady footage they all are the same within 0.5%. What it costs: where a still half comes before a moving one, 7 to 12% more error, for less of what
   the still half saved is left. A told length still counts at the end, where the window shrinks with the pictures and the bits come out even. CBR, where the length is not told, looks as far as its buffer, as before.
 
+Three rules were changed by the P(-1) pass (0.11.10), for these two families alone:
+
+- **The scale has no momentum** (`dr_rc_lesson`). The follower is of the second order: after its input turns it goes on for some frames the way it went. Where a picture's bits fall much faster with the index than the model says,
+  that and the plan drove each other on: of a still picture with a sensor's noise at 30 kb/s (64x64) one picture had 200 bits and another 3,000, the index between 16 and 32 in VP8, every nine pictures, for as long as 1,200 pictures were
+  looked at. Now the scale ends between what it was and what the frame measures. The index moves a fifth as much there and a fifth less over footage, for the same bits at equal quality (`scripts/vpx-bd.py`: VP8 0.1% more, VP9 0.2% fewer).
+- **The index of the hidden picture holds those before it only as long as the target is the same.** A target raised twentyfold in the middle of a group changed nothing until its end.
+- **Nothing is measured by a picture that is there already, and nothing is coded ahead before there is a measure.** A target that came just before such a showing had 128 bits for its trial, and 37 pictures' bits went into one frame.
+
+And one that was noted at 0.11.9: a hidden picture that is left out is no frame, so the next one's step is counted from the one before it. Tried and left: to learn nothing of the showings of hidden pictures, which are a
+few bytes each and pull the scale down in every group. The index swings less then, and the eight clips take 0.9% more bits.
+
 What it comes to, eight clips of 60 pictures, each at four targets, the length told: VP8 within 2.1%, VP9 0.4% off on average and 1.3% at most, 1.3% on
 average where it looks ahead (5.6% under at most, on the clip of cuts). vpxenc's two passes, same targets: 5.1% on average.
 At equal quality drishti's VP8 takes 1.0% fewer bits than they do and its VP9 10.3% fewer (`scripts/vpx-bd.py`; the gates hold both to it).

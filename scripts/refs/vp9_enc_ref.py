@@ -1117,7 +1117,8 @@ def light(yuv, w, h, a, b):
 def plan(k, pictures):
     """the frames that the settings ask for, in the order they are coded. Of a stream with a target k has, too: qs, of each picture its frame's index and that of the
     one ahead of its turn; bares, the pictures that are the one before shown again; drops, those with which a frame ahead of its turn was left out; once, those whose first attempt is the one that stayed. Where it looks ahead by
-    itself (look) k has light, which says of two pictures whether the light changes from the one to the other"""
+    itself (look) k has light, which says of two pictures whether the light changes from the one to the other. blind: the picture that measures the clip for a new target, with
+    which none is coded ahead"""
     group = 0                                                  # how many pictures of the group are still to come
     out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
     keys = forced(k)
@@ -1131,8 +1132,12 @@ def plan(k, pictures):
         if k['look']:
             if not group:                                      # (without a third picture to refer to there are none)
                 group = 1 if now['refs'] < 3 else min([k['look'], pictures - n] + [x - n for x in keys if x > n] + [now['keyint'] - since] * (now['keyint'] > 0))
+                if n == k.get('blind'):
+                    group = 1
                 behind = group - 1 if group > 2 and not k['light'](n, n + group - 1) else 0
             group -= 1
+        if n == k.get('blind'):
+            behind = 0
         if behind > 0 and n not in k.get('drops', ()):
             slot, left = True, behind
             out.append(Coded(n + left, 0, False, early if early >= 0 else q, [0, gold, 3 - gold], 8, now))

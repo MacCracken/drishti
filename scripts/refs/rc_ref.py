@@ -278,6 +278,7 @@ def tdiv(a, b):
 class Controller:
     qtop = 255                  # the last index there is
     trial = None                # the frame coded once to measure the clip: (index, bits)
+    free = False                # whether the pictures before one ahead of its turn is shown may be finer than it: its index is another plan's, or nobody's (0.11.10)
     spare = 0                   # what a frame ahead of its turn leaves of CBR's buffer (0.11.8)
 
     def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0, mode=VBR, buf_ms=BUFMS0,
@@ -324,6 +325,8 @@ class Controller:
         held, was = self.fullness(), self.bpt
         self.bps, self.fpsn, self.fpsd, self.bpt = bps, fps_num, fps_den, bps * fps_den // fps_num
         assert 1 <= self.bpt <= 2**40
+        if self.bpt != was:
+            self.free = True                              # (0.11.10: and no picture is held any more to the index of the one ahead of its turn)
         if self.mode == CBR:
             self.refill(held)
         elif self.bpt != was:
@@ -386,6 +389,10 @@ class Controller:
         d = 0 if t == AHEAD else self.behind
         return (t == AHEAD) + sum((d + j) % self.every == 0 for j in range(1, w)) if self.every else int(t == AHEAD)
 
+    def shown(self, t):
+        """whether the next picture, of type t, is the one that was coded ahead of its turn, which is there but for its showing (0.11.10)"""
+        return t == INTER and self.hidden and self.every and self.behind == self.every - 1
+
     def pick(self, t):
         lnpix = log2_q16(self.npix)
         w = self.window()
@@ -403,7 +410,8 @@ class Controller:
             while hi > lo and self.lq(hi) > l0 + self.step_max:
                 hi -= 1
 
-        if t == INTER and self.every:                     # (before one ahead of its turn is shown: no finer than that one)
+        blind = not self.n[KEY] + self.n[INTER]
+        if t == INTER and self.every and (not self.free or blind and self.shown(t)):   # (before one ahead of its turn is shown: no finer than that one)
             lo = max(lo, min(self.hidden, hi))
 
         def tot(q):
@@ -469,7 +477,7 @@ class Controller:
         self.learn(t, q, bits)
         self.spend(t, q, bits)
 
-    def learn(self, t, q, bits):
+    def learn(self, t, q, bits, between=False):
         m = self.measure(t, q, bits)
         n = self.n[t]
         if t != INTER:
@@ -491,7 +499,11 @@ class Controller:
                 if self.delay < DELAY_MAX and n >= self.delay:
                     self.delay += 1
                     self.c = follower_params(self.delay)
-                s = self.step(m << 8) >> 8
+                was = self.y[0]
+                s = self.step(m << 8)
+                if between:                               # (0.11.10: VP8's and VP9's never goes past what is measured, nor the other way)
+                    s = self.y[0] = sorted((was, s, m << 8))[1]
+                s >>= 8
             self.S[INTER] = s
         self.n[t] = n + 1
         self.follow()
@@ -505,7 +517,9 @@ class Controller:
         frame behind its first attempt, says None, or how many bits the key frame has that it is better coded as, at the same index: the scales are
         set by that as by a trial, no frame has been coded yet, and it is chosen for anew. What is learned is the first attempt that could stay. While a
         picture has more bits than it may have, it is coded again, coarser: a key frame up to the range's last index as far as
-        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index. An inter frame between one ahead of its turn and its turn is no finer than that."""
+        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index. An inter frame between one ahead of its turn and its turn is no finer than that.
+        The picture that was coded ahead of its turn is no trial when it is shown, nor learned of before there was one. An inter frame leaves its scale between what that was and
+        what the frame measures. Of a frame ahead of its turn that was left out the accounts keep nothing but that."""
         if t != AHEAD and self.behind >= self.every:
             self.every = 0                                # (the one that was foreseen has not come)
         plan = self.pick(t)
@@ -516,7 +530,7 @@ class Controller:
             there = scene(q)
             if there is not None:
                 m = self.measure(KEY, q, there)
-                if not self.n[KEY] + self.n[INTER]:
+                if not self.n[KEY] + self.n[INTER] and not self.shown(t):
                     self.trial = (q, there)
                 self.n, self.S[:2], t = [0, 0, 0], [m, m + self.ki], KEY
                 self.follow()
@@ -525,7 +539,8 @@ class Controller:
                 q = self.own(t, plan)
             else:
                 was, attempt = attempt, lambda at, empty, left=[first]: left.pop() if left else was(at, empty)
-        if bits is None and t != AHEAD and not self.n[KEY] + self.n[INTER]:
+        shown = self.shown(t) and not self.n[KEY] + self.n[INTER]
+        if bits is None and t != AHEAD and not shown and not self.n[KEY] + self.n[INTER]:
             self.trial = (q, attempt(q, False))
             m = self.measure(t, *self.trial)
             self.S[:2] = [m, m + self.ki] if t == KEY else [m - self.ki, m]
@@ -536,7 +551,8 @@ class Controller:
             q = self.own(t, plan)
         if bits is None:
             bits = attempt(q, False)
-        self.learn(t, q, bits)
+        if not shown:
+            self.learn(t, q, bits, True)
         top, gave, bare = self.qmax, [], False
         while self.room(t) is not None and bits > self.room(t):
             if q == top:
@@ -551,9 +567,9 @@ class Controller:
             q = top if len(gave) > RECODE_MAX else self.recode_q(t, q, bits, top)
             bits = attempt(q, False)
             plan = max(plan, q)
-        if t != INTER:
-            self.hidden = q if t == AHEAD and not bare else 0
-        self.spend(t, plan, bits)
+        if t == AHEAD:
+            self.hidden, self.free = 0 if bare else q, False
+        self.spend(t, self.qprev if t == AHEAD and bare else plan, bits)
         return q, bare, gave
 
     def spend(self, t, q, bits):
@@ -574,7 +590,12 @@ class Controller:
         if self.left > 0:
             self.left -= 1
         self.since = 1 if t == KEY else self.since + 1
+        self.hidden = 0 if t == KEY else self.hidden
         self.behind += 1
+
+    def early(self, q):
+        """a frame ahead of its turn, at the encoder's own index, which no picture of the controller's is held to, but its own showing where nothing was measured yet"""
+        self.behind, self.hidden, self.free = 0, max(q, 1), True
 
 
 # ---------------------------------------------------------------- H.264 (0.9.7)

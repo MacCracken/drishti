@@ -302,6 +302,8 @@ def size(ac, least, kind, k, q, bare):
         return 600000 + 3600000 // step if k == 5 else (3200000 if k == 0 else 300000) // step
     if kind == 9:                                   # six that take more than their due at any index, and then easy ones
         return 650000 + 1000000 // step if k < 6 else 900000 // step
+    if kind == 10:                                  # a still picture with a sensor's noise: eight times as steep as a model has it
+        return 3200000 // step if k == 0 else 200 + (300000000 // step ** 4) ** 2 // 4000
     return 30000 - 100 * q                          # hardly fewer at a coarser index
 
 
@@ -340,6 +342,11 @@ SCENARIOS = [
      [KEY] + [INTER] * 4 + [AHEAD] + [INTER] * 12, dict(mode=CBR, buf_ms=300, init_ms=200, fine={AHEAD: 32768}, every=9)),
     ('T two pictures a second, then a tenth of the target, and more to come than was told', 352, 288, 1000000, 2, 1, None, 9, 9,
      [KEY] + [INTER] * 19, dict(change=(6, 100000, 14))),
+    ('U a still picture with the noise of a sensor: the index comes to rest', 352, 288, 100000, 30, 1, None, 0, 10, [KEY] + [INTER] * 35, {}),
+    ('V ten times the target between one ahead of its turn and its turn, and no picture is held to its index', 352, 288, 200000, 30, 1, None, 0, 1,
+     [KEY, AHEAD] + [INTER] * 9, dict(fine={AHEAD: 32768}, every=8, change=(4, 2000000, 0))),
+    ('W a key frame between one ahead of its turn and its turn, which has nothing of it then', 352, 288, 400000, 30, 1, None, 11, 4,
+     [KEY, AHEAD, INTER, INTER, KEY] + [INTER] * 7, dict(fine={AHEAD: 32768}, every=5)),
     ('N more bits than there is use for', 352, 288, 90000000, 30, 1, None, 0, 4, [KEY] + [INTER] * 5, {}),
     ('H hardly fewer bits at a coarser index, 200 kb/s through 300 ms', 352, 288, 200000, 30, 1, None, 0, 5, [KEY] + [INTER] * 11,
      dict(mode=CBR, buf_ms=300, init_ms=100)),
