@@ -959,6 +959,8 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 
     # what is not looked at any more must not have been the best (0.11.10): an inter macroblock that is best as a skipped one though its tokens alone are
     # too dear, a B_PRED one without a token, a column of samples that ends below the picture
     (316, 16, 64, 2, 6, 90, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (816, 48, 64, 9, 2, 50, 0, 54, -1, 0, 1, 0, 0, 0, 2, -1, 0), (601, 32, 32, 5, 2, 8, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
+    # ...nor what is left before its residue is made: one that is best without its tokens, which alone are too dear
+    (980, 36, 3, 8, 6, 0, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0),
 ]
 
 
