@@ -24,12 +24,22 @@
 #      corners on that side.
 # The cost is the sum * 256 + the root of lambda * the bits of the vector's difference / 64 (src/vp9_enc.cyr). What of
 # the block is outside the frame's 8x8 does not count.
+#
+# NOTHING TWICE (0.11.10). A vector that was tried cannot be better than the best one since, so a search remembers the
+# last 64 (VP9ME_SEEN) and passes by those that come again. And the vectors around a centre lie in three columns, each
+# of which goes through the filter along the rows once (VP9ME_ROWS), however many of its three need it.
 
 enum Vp9MeConst {
     VP9ME_HEX  = 16;
     VP9ME_SUB  = 2;
     VP9ME_LONG = 16376;                 # 2047 samples
     VP9ME_MOST = 4611686018427387904;   # 2^62: no candidate yet
+    # the columns (vp9_me_close): [ 4 ], 72 rows of 64 samples each: three above the block, four below, and one for the
+    # cross. They are in VP9ME_WORK, where no search needs room: behind what is gathered past the picture's edge, 72
+    # rows of VP9IP_EDGE_ROW at most, to 352 bytes before its end
+    VP9ME_ROWS = 24576;                 # where the first begins,
+    VP9ME_WIDE = 128;                   # the bytes from a row to the next,
+    VP9ME_SLOT = 9216;                  # and from a column to the next
 }
 # What the vectors' differences cost by a frame's probabilities (VP9MC_SIZE bytes), 1/256 of a bit, 16 bits each
 enum Vp9MvCost {
@@ -65,7 +75,12 @@ enum Vp9Me {
     VP9ME_ROW  = 192;    # the best one, and its cost
     VP9ME_COL  = 200;
     VP9ME_J    = 208;
-    VP9ME_SIZE = 216;
+    VP9ME_TURN = 216;    # one more for each search and each of its two measures: what is of another turn is not there
+    VP9ME_SEEN = 224;    # the vectors tried, each in the place of its own low bits, [ 64 ] i64: the turn, 32 bits of it
+    VP9ME_TOP  = 736;    # the row of samples, from the block's first one, that VP9ME_ROWS begin with; and how far apart
+    VP9ME_STEP = 744;    # the three columns are, log2
+    VP9ME_HAVE = 752;    # which column's are there: the turn, VP9ME_TOP and the vector's column, [ 4 ] i64
+    VP9ME_SIZE = 784;
 }
 
 # What the value v of the tree `tree` costs by the probabilities at p
@@ -226,9 +241,47 @@ fn vp9_me_far(m, row, col, most): i64 {
     return vp9_me_satd(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), to, ts, w, h, most);
 }
 
+# The search begins to measure, again or otherwise: there is no best one, and none that was tried
+fn vp9_me_anew(m): i64 {
+    store64(m + VP9ME_TURN, load64(m + VP9ME_TURN) + 1);
+    return store64(m + VP9ME_J, VP9ME_MOST);
+}
+# What the vectors around row, `step` away (4, 2, 1), read of the other picture begins with
+fn vp9_me_top(m, row, step): i64 {
+    store64(m + VP9ME_STEP, step >> 1);
+    return store64(m + VP9ME_TOP, ((row - step) >>> 3) - 3);
+}
+# vp9_me_far of one of them: the same, for less work where the filter goes both ways
+fn vp9_me_close(m, row, col, most): i64 {
+    var mx = (col & 7) * 2;
+    var my = (row & 7) * 2;
+    if ((mx == 0) || (my == 0)) { return vp9_me_far(m, row, col, most); }
+    var w = load64(m + VP9ME_W);
+    var h = load64(m + VP9ME_H);
+    var top = load64(m + VP9ME_TOP);
+    var k = (col >> load64(m + VP9ME_STEP)) & 3;
+    var tag = (load64(m + VP9ME_TURN) << 32) | vp9_mv_of(top, col);
+    var rows = load64(m + VP9ME_WORK) + VP9ME_ROWS + (k * VP9ME_SLOT);
+    var filter = VP9_T + VP9T_FILTERS;
+    if (load64(m + VP9ME_HAVE + (k * 8)) != tag) {
+        store64(m + VP9ME_HAVE + (k * 8), tag);
+        vp9_mc(load64(m + VP9ME_REF), 0, (load64(m + VP9ME_X) * 16) + (col * 2), (load64(m + VP9ME_Y) + top) * 16, 16,
+          16, w, h + 8, filter, rows, VP9ME_WIDE, 0, 8, load64(m + VP9ME_WORK));
+    }
+    rows = rows + (((row >>> 3) - 3 - top) * VP9ME_WIDE);
+    var to = load64(m + VP9ME_TO);
+    vp9_mc_down(rows, VP9ME_WIDE, to, load64(m + VP9ME_TS), w, h, filter, my, 16, 8);
+    return vp9_me_satd(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), to, load64(m + VP9ME_TS), w, h, most);
+}
+
 # The vector row, col, tried: 1 where it is the best now. A whole one by SAD (whole 1), any by SATD of its prediction
 fn vp9_me_try(m, row, col, whole): i64 {
     if (vp9_me_inside(m, row, col) == 0) { return 0; }
+    var place = whole * 3;
+    place = m + VP9ME_SEEN + (((((row >> place) & 7) << 3) | ((col >> place) & 7)) * 8);
+    var tag = (load64(m + VP9ME_TURN) << 32) | vp9_mv_of(row, col);
+    if (load64(place) == tag) { return 0; }
+    store64(place, tag);
     var least = load64(m + VP9ME_J);
     var rate = (load64(m + VP9ME_ROOT) * vp9_me_say(m, row, col)) >> 6;
     if (rate >= least) { return 0; }
@@ -249,7 +302,7 @@ fn vp9_me_try(m, row, col, whole): i64 {
         }
         j = vp9_me_sad(load64(m + VP9ME_SRC), load64(m + VP9ME_SS), at, rs, w, h, most);
     } else {
-        j = vp9_me_far(m, row, col, most);
+        j = vp9_me_close(m, row, col, most);
     }
     j = (j << 8) + rate;
     if (j >= least) { return 0; }
@@ -288,7 +341,7 @@ fn vp9_me_cross(m, row, col, step): i64 {
 }
 # The best vector of whole samples into VP9ME_ROW and _COL, and its cost, which comes back
 fn vp9_me_wholes(m): i64 {
-    store64(m + VP9ME_J, VP9ME_MOST);
+    vp9_me_anew(m);
     var i = 0;
     while (i < load64(m + VP9ME_N)) {
         var v = load32(m + VP9ME_V + (i * 4));
@@ -315,13 +368,14 @@ fn vp9_me_wholes(m): i64 {
 # ...and from there on the best one there is, by the other measure, into the same place
 fn vp9_me_parts(m): i64 {
     var i = 0;
-    store64(m + VP9ME_J, VP9ME_MOST);
+    vp9_me_anew(m);
     vp9_me_try(m, load64(m + VP9ME_ROW), load64(m + VP9ME_COL), 0);
     var step = 4;
     while (step > (1 - load64(m + VP9ME_FINE))) {
         i = 0;
         while (i < VP9ME_SUB) {
             i = i + 1;
+            vp9_me_top(m, load64(m + VP9ME_ROW), step);
             if (vp9_me_cross(m, load64(m + VP9ME_ROW), load64(m + VP9ME_COL), step) == 0) { i = VP9ME_SUB; }
         }
         step = step >> 1;

@@ -151,7 +151,7 @@ enum Vp8EncScr {
     VP8ES_LEVD = 4848;
     VP8ES_KEEP = 5648;
     VP8ES_ME   = 5744;
-    VP8ES_SIZE = 5976;
+    VP8ES_SIZE = 9360;
 }
 # A choice for a macroblock's luma, or for its chroma (VP8C_SIZE bytes)
 enum Vp8Choice {
@@ -496,8 +496,10 @@ fn vp8_enc_better(e, planes, one, two, at): i64 {
 }
 
 # B_PRED as a choice: each block's mode by itself, over the blocks before it as they come to be. limit: a J that is no
-# good any more. The modes are in the macroblock's record behind it.
-fn vp8_enc_subs(e, mode, limit, ch): i64 {
+# good any more; most: one of the whole macroblock with the chroma uv that is none either, the rest of its bools costing
+# `say`. The modes are in the macroblock's record behind it.
+fn vp8_enc_subs(e, mode, limit, ch, uv, say_mb, most): i64 {
+    say_mb = say_mb + load64(uv + VP8C_RATE);
     var s = load64(e + VP8E_SCR);
     var m = load64(e + VP8E_MB);
     var wide = (load64(load64(e + VP8E_WHOLE) + VP8F_COLS) + 1) * VP8MB_SIZE;
@@ -578,7 +580,10 @@ fn vp8_enc_subs(e, mode, limit, ch): i64 {
         rate = rate + one_rate;
         say = say + (load16(modes + (load8(m + VP8MB_BMODES + i) * 2)) * dear);
         store64(ch + VP8C_J, vp8_enc_cost(e, sse, rate));
-        if (load64(ch + VP8C_J) >= limit) { return store64(ch + VP8C_J, VP8ENC_MOST); }
+        var j = say + load64(uv + VP8C_SAY);         # (while there is no token the macroblock may yet be a skipped one)
+        if ((has | load64(uv + VP8C_HAS)) != 0) { j = say_mb + rate; }
+        j = vp8_enc_cost(e, sse + load64(uv + VP8C_SSE), j);
+        if ((load64(ch + VP8C_J) >= limit) || (j >= most)) { return store64(ch + VP8C_J, VP8ENC_MOST); }
         i = i + 1;
     }
     dr_fill(load64(ch + VP8C_LEV) + (VP8TK_Y2 * 2), 0, 32);
@@ -591,8 +596,9 @@ fn vp8_enc_subs(e, mode, limit, ch): i64 {
 
 # The macroblock predicted from its own picture: the best chroma mode into uv and the best luma mode into y, each with
 # its samples in the reconstruction; two choices more to work with behind each. ky, kuv: where in the scratch the best
-# ones' samples are kept
-fn vp8_enc_intra(e, y, uv, ky, kuv): i64 {
+# ones' samples are kept. most: a J of the whole macroblock, the rest of its bools costing `say`, that is no good any
+# more: where no choice is below it, the best may stay unfound
+fn vp8_enc_intra(e, y, uv, ky, kuv, say, most): i64 {
     var s = load64(e + VP8E_SCR);
     ky = s + ky;
     kuv = s + kuv;
@@ -630,7 +636,9 @@ fn vp8_enc_intra(e, y, uv, ky, kuv): i64 {
         mode = mode + 1;
     }
     if ((decide & VP8ENC_DECIDE_SUB) != 0) {
-        vp8_enc_subs(e, vp8_enc_ymode(e, key, VP8_B_PRED), load64(y + VP8C_J), two);
+        # (where this luma would win the macroblock B_PRED is weighed to its end: it may be the better one, and lose it)
+        if (vp8_enc_sum(e, y, uv, say) < most) { most = VP8ENC_MOST; }
+        vp8_enc_subs(e, vp8_enc_ymode(e, key, VP8_B_PRED), load64(y + VP8C_J), two, uv, say, most);
         vp8_enc_better(e, 1, y, two, ky);
     }
     return vp8_enc_samples(e, 1, ky, 1);
@@ -724,18 +732,18 @@ fn vp8_enc_probs(e, s): i64 {
     return DR_OK;
 }
 
-# all of the planes of the picture f, whole macroblocks, into another of the same make
-fn vp8_enc_whole(to, f): i64 {
-    var c = 0;
-    while (c < 3) {
-        dr_copy(dr_frame_plane_ptr(to, c), dr_frame_plane_ptr(f, c),
-          dr_frame_plane_stride(f, c) * dr_frame_plane_alloc_h(f, c) * 2);
-        c = c + 1;
+# the first `planes` planes of the picture f, whole macroblocks, into another of the same make
+fn vp8_enc_whole(to, f, planes): i64 {
+    while (planes > 0) {
+        planes = planes - 1;
+        dr_copy(dr_frame_plane_ptr(to, planes), dr_frame_plane_ptr(f, planes),
+          dr_frame_plane_stride(f, planes) * dr_frame_plane_alloc_h(f, planes) * 2);
     }
     return 0;
 }
-# The picture f through the loop filter at the level of the state s: vp8_loop_byte of every macroblock, and the filter
-fn vp8_enc_filter(e, f): i64 {
+# The picture f, so many of its planes, through the loop filter at the level of the state s: vp8_loop_byte of every
+# macroblock, and the filter
+fn vp8_enc_filter(e, f, planes): i64 {
     var w = load64(e + VP8E_WHOLE);
     var s = load64(w + VP8F_STATE);
     var cols = load64(w + VP8F_COLS);
@@ -752,7 +760,7 @@ fn vp8_enc_filter(e, f): i64 {
         }
         y = y + 1;
     }
-    return vp8_loop_picture(s, f, bytes, cols, rows);
+    return vp8_loop_picture(s, f, bytes, cols, rows, planes);
 }
 # The squared error of luma behind the loop filter at the level `at`, tried on a copy; none for a level there is not
 fn vp8_enc_behind(e, at): i64 {
@@ -760,9 +768,9 @@ fn vp8_enc_behind(e, at): i64 {
     var w = load64(e + VP8E_WHOLE);
     var src = load64(e + VP8E_SRC);
     var try = load64(e + VP8E_TRY);
-    vp8_enc_whole(try, load64(load64(e + VP8E_DEC) + VP8D_REFS));
+    vp8_enc_whole(try, load64(load64(e + VP8E_DEC) + VP8D_REFS), 1);
     store64(load64(w + VP8F_STATE) + VP8S_LEVEL, at);
-    vp8_enc_filter(e, try);
+    vp8_enc_filter(e, try, 1);
     return dr_sse(dr_frame_plane_ptr(try, 0), dr_frame_plane_stride(try, 0) * 2, dr_frame_plane_ptr(src, 0),
       dr_frame_plane_stride(src, 0) * 2, load64(w + VP8F_COLS) * 16, load64(w + VP8F_ROWS) * 16);
 }
@@ -819,7 +827,7 @@ fn vp8_enc_macroblocks(e): i64 {
             vp8_enc_place(e, x, y);
             store64(e + VP8E_ABOVE, load64(d + VP8D_ABOVE) + (x * 16));
             if (key != 0) {
-                vp8_enc_intra(e, &c, &c + (2 * VP8C_SIZE), VP8ES_KY, VP8ES_KUV);
+                vp8_enc_intra(e, &c, &c + (2 * VP8C_SIZE), VP8ES_KY, VP8ES_KUV, 0, VP8ENC_MOST);
                 vp8_enc_is_intra(e, key, &c, &c + (2 * VP8C_SIZE));
             } else { vp8_enc_p_mb(e, &c); }
             x = x + 1;
@@ -934,13 +942,7 @@ fn vp8_enc_bare(e): i64 {
     store64(e + VP8E_FROM + 8, all);
     var to = load64(d + VP8D_REFS);
     var from = load64(d + VP8D_REFS + 8);
-    i = 0;
-    while (i < 3) {
-        dr_copy(dr_frame_plane_ptr(to, i), dr_frame_plane_ptr(from, i),
-          dr_frame_plane_stride(to, i) * dr_frame_plane_alloc_h(to, i) * 2);
-        i = i + 1;
-    }
-    return 0;
+    return vp8_enc_whole(to, from, 3);
 }
 # The source, padded already, as a frame, key frame or not, in so many token partitions: its bytes at *out, *out_len of
 # them, and its picture, filtered. DR_ERR_OVERSIZE where a partition is too long: it may be coded again, for nothing
@@ -970,7 +972,7 @@ fn vp8_enc_attempt(e, key, parts, out, out_len): i64 {
         store64(s + VP8S_LEVEL, (load64(e + VP8E_LASTQ) * 3) >> 3);
         if ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_LOOP) != 0) { store64(s + VP8S_LEVEL, vp8_enc_level(e)); }
     }
-    vp8_enc_filter(e, rec);
+    vp8_enc_filter(e, rec, 3);
     store64(out, vp8_write_frame(w, out_len, &err));
     return err;
 }

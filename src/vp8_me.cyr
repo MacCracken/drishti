@@ -22,6 +22,11 @@
 #      samples around it, the eight quarters around the best of those, each eight once more around a new centre.
 # The cost is the sum * 256 + lambda * the bits of the vector's difference; lambda is the root of the one that weighs
 # bits against squared errors (src/vp8_enc.cyr).
+#
+# NOTHING TWICE (0.11.10). A vector that was tried cannot be better than the best one since, so a search remembers the
+# last 64 (VP8ME_SEEN) and passes by those that come again, which half of a second ring does. And the vectors of a ring
+# lie in three columns, each of which goes through the filter along the rows once (VP8ME_ROWS), however many of its
+# three need it: the decoder's prediction, sample by sample, for less work.
 
 enum Vp8MeConst {
     VP8ME_HEX  = 16;
@@ -30,6 +35,7 @@ enum Vp8MeConst {
     VP8ME_LONG = 32760;                 # and the longest
     VP8ME_MOST = 4611686018427387904;   # 2^62: no candidate yet
     VP8ME_HAND = 8;                     # vectors handed over at most
+    VP8ME_WIDE = 32;                    # bytes from a row to the next of VP8ME_ROWS
 }
 # One search (VP8ME_SIZE bytes)
 enum Vp8Me {
@@ -59,7 +65,13 @@ enum Vp8Me {
     VP8ME_ROW  = 208;    # the best one, and its cost
     VP8ME_COL  = 216;
     VP8ME_J    = 224;
-    VP8ME_SIZE = 232;
+    VP8ME_TURN = 232;    # one more for each search and each of its two measures: what is of another turn is not there
+    VP8ME_SEEN = 240;    # the vectors tried, each in the place of its own low bits, [ 64 ] i64: the turn, 32 bits of it
+    VP8ME_TOP  = 752;    # the row of samples, from the block's first one, that VP8ME_ROWS begin with; and how far apart
+    VP8ME_STEP = 760;    # the three columns are, log2
+    VP8ME_HAVE = 768;    # which column's are there: the turn, VP8ME_TOP and the vector's column, [ 4 ] i64
+    VP8ME_ROWS = 800;    # [ 4 ], 22 rows of 16 samples each: two above the block, three below, and one for the ring
+    VP8ME_SIZE = 3616;
 }
 
 # What each component costs by the probabilities at p (VP8P_MV's), 1/256 of a bit: into t [ row, column ][ 2048 ], 16
@@ -121,9 +133,76 @@ fn vp8_me_hand(m, v): i64 {
     return store64(m + VP8ME_N, n + 1);
 }
 
+# The search begins to measure, again or otherwise: there is no best one, and none that was tried
+fn vp8_me_anew(m): i64 {
+    store64(m + VP8ME_TURN, load64(m + VP8ME_TURN) + 1);
+    return store64(m + VP8ME_J, VP8ME_MOST);
+}
+# What a ring around row, `step` away (4 or 2), reads of the other picture begins with
+fn vp8_me_top(m, row, step): i64 {
+    store64(m + VP8ME_STEP, step >> 1);
+    return store64(m + VP8ME_TOP, ((row - step) >>> 3) - 2);
+}
+# How far the block lies from what a decoder predicts by the vector row, col, by transformed differences; or `most` or
+# more. row: of the ring that VP8ME_TOP is of
+fn vp8_me_far(m, row, col, most): i64 {
+    var rs = load64(m + VP8ME_RS);
+    var w = load64(m + VP8ME_W);
+    var h = load64(m + VP8ME_H);
+    var to = load64(m + VP8ME_TO);
+    if (load64(m + VP8ME_VERSION) != 0) {
+        vp8_predict(to, load64(m + VP8ME_REF), rs, load64(m + VP8ME_PW), load64(m + VP8ME_PH), load64(m + VP8ME_X),
+          load64(m + VP8ME_Y), w, h, vp8_mv(row, col), load64(m + VP8ME_VERSION), load64(m + VP8ME_WORK));
+        return dr_satd(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), to, rs, w, h, most);
+    }
+    var top = load64(m + VP8ME_TOP);
+    var mx = col & 7;
+    var my = row & 7;
+    var x = load64(m + VP8ME_X) + (col >>> 3);
+    var y = load64(m + VP8ME_Y) + top;
+    var at = load64(m + VP8ME_REF) + (y * rs) + (x * 2);   # the column's samples, from row `top` on, and how they lie
+    var from = rs;
+    var out = (y < 0) || ((y + h + 6) > load64(m + VP8ME_PH));
+    if (out == 0) { out = (x < 2) || ((x + w + 3) > load64(m + VP8ME_PW)); }
+    if ((mx | out) != 0) {
+        var k = (col >> load64(m + VP8ME_STEP)) & 3;
+        var tag = (load64(m + VP8ME_TURN) << 32) | vp8_mv(top, col);
+        var rows = m + VP8ME_ROWS + (k * 704);
+        if (load64(m + VP8ME_HAVE + (k * 8)) != tag) {
+            store64(m + VP8ME_HAVE + (k * 8), tag);
+            if (out != 0) {
+                at = load64(m + VP8ME_WORK);
+                dr_frame_edge(load64(m + VP8ME_REF), rs, load64(m + VP8ME_PW), load64(m + VP8ME_PH), x - 2, y, w + 5,
+                  h + 6, at, VP8R_ACROSS);
+                at = at + 4;
+                from = VP8R_ACROSS;
+            }
+            if (mx != 0) {
+                vp8_six_across(rows, VP8ME_WIDE, at, from, w, h + 6, mx);
+            } else {
+                vp8_enc_copy(rows, VP8ME_WIDE, at, from, w, h + 6);
+            }
+        }
+        at = rows;
+        from = VP8ME_WIDE;
+    }
+    at = at + (((row >>> 3) - top) * from);
+    if (my != 0) {
+        vp8_six_down(to, rs, at, from, w, h, my);
+        at = to;
+        from = rs;
+    }
+    return dr_satd(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), at, from, w, h, most);
+}
+
 # The vector row, col, tried: 1 where it is the best now. A whole one by SAD (whole 1), any by SATD of its prediction
 fn vp8_me_try(m, row, col, whole): i64 {
     if (vp8_me_inside(m, row, col) == 0) { return 0; }
+    var place = 1 + (whole * 2);
+    place = m + VP8ME_SEEN + (((((row >> place) & 7) << 3) | ((col >> place) & 7)) * 8);
+    var tag = (load64(m + VP8ME_TURN) << 32) | vp8_mv(row, col);
+    if (load64(place) == tag) { return 0; }
+    store64(place, tag);
     var least = load64(m + VP8ME_J);
     var rate = vp8_me_rate(m, row, col);
     if (rate >= least) { return 0; }
@@ -144,10 +223,7 @@ fn vp8_me_try(m, row, col, whole): i64 {
         }
         j = dr_sad(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), at, rs, w, h, most);
     } else {
-        vp8_predict(load64(m + VP8ME_TO), load64(m + VP8ME_REF), rs, load64(m + VP8ME_PW), load64(m + VP8ME_PH),
-          load64(m + VP8ME_X), load64(m + VP8ME_Y), w, h, vp8_mv(row, col), load64(m + VP8ME_VERSION),
-          load64(m + VP8ME_WORK));
-        j = dr_satd(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), load64(m + VP8ME_TO), rs, w, h, most);
+        j = vp8_me_far(m, row, col, most);
     }
     j = (j << 8) + rate;
     if (j >= least) { return 0; }
@@ -169,7 +245,7 @@ fn vp8_me_ring(m, row, col, step, whole): i64 {
 }
 # The best vector into VP8ME_ROW and _COL, and its cost, which comes back
 fn vp8_me_search(m): i64 {
-    store64(m + VP8ME_J, VP8ME_MOST);
+    vp8_me_anew(m);
     var i = 0;
     while (i < load64(m + VP8ME_N)) {
         var v = load32(m + VP8ME_V + (i * 4));
@@ -193,13 +269,15 @@ fn vp8_me_search(m): i64 {
         if (moved == 0) { i = VP8ME_HEX; }
     }
     vp8_me_ring(m, load64(m + VP8ME_ROW), load64(m + VP8ME_COL), 8, 1);
-    store64(m + VP8ME_J, VP8ME_MOST);   # (the other measure from here on)
+    vp8_me_anew(m);   # (the other measure from here on)
+    vp8_me_top(m, load64(m + VP8ME_ROW), 4);
     vp8_me_try(m, load64(m + VP8ME_ROW), load64(m + VP8ME_COL), 0);
     var step = 4;
     while (step > 1) {
         i = 0;
         while (i < VP8ME_SUB) {
             i = i + 1;
+            vp8_me_top(m, load64(m + VP8ME_ROW), step);
             if (vp8_me_ring(m, load64(m + VP8ME_ROW), load64(m + VP8ME_COL), step, 0) == 0) { i = VP8ME_SUB; }
         }
         step = step >> 1;

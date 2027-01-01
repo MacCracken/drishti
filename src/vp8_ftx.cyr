@@ -55,51 +55,77 @@ fn vp8_quant_set(q, dc, ac, per, round): i64 {
     return store64(q + VP8Q_T, (ac * per) - load64(q + VP8Q_NEXT + VP8Q_R));
 }
 
-# One way of the transform over the four words at t, each the sum of its lanes; what comes out is laid on its side for
-# the other way, 32768 more in each lane. up: 1 for the first way, whose results are four times as large, 0 for the
-# second
-fn vp8_fdct_way(t, up): i64 {
-    var a = load64(t) + load64(t + 24);
-    var b = load64(t + 8) + load64(t + 16);
-    var c = load64(t + 8) - load64(t + 16) + VP8R_TOPS;   # (now lanes, 32768 more in each)
-    var d = load64(t) - load64(t + 24) + VP8R_TOPS;
+# What one way of the transform (sh bits shifted out of the products) adds and keeps in its lanes of 32 bits: to
+# d * C + c * S and to d * S - c * C, c and d 32768 more than they are, so much that 2^30 more is left, and the half of
+# what is shifted out; 32 - sh bits; and what makes 32768 of the 2^( 30 - sh ) that are too much, in four lanes
+enum Vp8FtxWay {
+    VP8F1_PLUS = 0x04DF080004DF0800;   # the first way, 12 bits: its results are four times as large
+    VP8F1_LESS = 0x587E0800587E0800;
+    VP8F1_LOW  = 0x000FFFFF000FFFFF;
+    VP8F1_BACK = 0x7FFC7FFC7FFC8000;
+    VP8F2_PLUS = 0x04DF200004DF2000;   # the second, 14
+    VP8F2_LESS = 0x587E2000587E2000;
+    VP8F2_LOW  = 0x0003FFFF0003FFFF;
+    VP8F2_BACK = 0x7FFF7FFF7FFF8000;
+}
+# 8 W of the 4x4 samples at src less those at p, their rows ss and ps bytes apart, into the four words at t: rows, each
+# lane 32768 more. Each way is over four words, each the sum of its lanes, and lays what comes out on its side for the
+# other (dr_turn4, in place).
+fn vp8_fdct(src, ss, p, ps, t): i64 {
+    var r0 = load64(src) - load64(p);
+    var r1 = load64(src + ss) - load64(p + ps);
+    src = src + (ss << 1);
+    p = p + (ps << 1);
+    var r2 = load64(src) - load64(p);
+    var r3 = load64(src + ss) - load64(p + ps);
+    var a = r0 + r3;
+    var b = r1 + r2;
+    var c = r1 - r2 + VP8R_TOPS;   # (now lanes, 32768 more in each)
+    var d = r0 - r3 + VP8R_TOPS;
     var e = c & VP8FT_EVEN;
     var f = d & VP8FT_EVEN;
     c = (c >> 16) & VP8FT_EVEN;
     d = (d >> 16) & VP8FT_EVEN;
-    var sh = 14 - (2 * up);
-    # d * C + c * S and d * S - c * C, 2^30 more, and the half of what is shifted out
-    var half = (1 << (sh - 1)) * VP8FT_ONES;
-    var plus = half + ((1073741824 - (32768 * (VP8FT_C + VP8FT_S))) * VP8FT_ONES);
-    var less = half + ((1073741824 + (32768 * (VP8FT_C - VP8FT_S))) * VP8FT_ONES);
-    var low = ((1 << (32 - sh)) - 1) * VP8FT_ONES;
-    var bias = (1 << (30 - sh)) * VP8FT_ONES;
-    var x1 = ((((f * VP8FT_C) + (e * VP8FT_S) + plus) >> sh) & low) - bias;
-    var x3 = ((((f * VP8FT_S) - (e * VP8FT_C) + less) >> sh) & low) - bias;
-    x1 = x1 + (((((((d * VP8FT_C) + (c * VP8FT_S)) + plus) >> sh) & low) - bias) << 16);
-    x3 = x3 + (((((((d * VP8FT_S) - (c * VP8FT_C)) + less) >> sh) & low) - bias) << 16);
-    e = 1 + (3 * up);
-    store64(t, ((a + b) * e) + VP8R_TOPS);
-    store64(t + 8, x1 + VP8R_TOPS);
-    store64(t + 16, ((a - b) * e) + VP8R_TOPS);
-    store64(t + 24, x3 + VP8R_TOPS);
-    return dr_turn4(t, 8, t, 8);
-}
-# 8 W of the 4x4 samples at src less those at p, their rows ss and ps bytes apart, into the four words at t: rows, each
-# lane 32768 more
-fn vp8_fdct(src, ss, p, ps, t): i64 {
-    store64(t, load64(src) - load64(p));
-    store64(t + 8, load64(src + ss) - load64(p + ps));
-    src = src + (2 * ss);
-    p = p + (2 * ps);
-    store64(t + 16, load64(src) - load64(p));
-    store64(t + 24, load64(src + ss) - load64(p + ps));
-    vp8_fdct_way(t, 1);
-    store64(t, load64(t) - VP8R_TOPS);
-    store64(t + 8, load64(t + 8) - VP8R_TOPS);
-    store64(t + 16, load64(t + 16) - VP8R_TOPS);
-    store64(t + 24, load64(t + 24) - VP8R_TOPS);
-    return vp8_fdct_way(t, 0);
+    r1 = ((f * VP8FT_C) + (e * VP8FT_S) + VP8F1_PLUS) >> 12 & VP8F1_LOW;
+    r1 = r1 + ((((d * VP8FT_C) + (c * VP8FT_S) + VP8F1_PLUS) >> 12 & VP8F1_LOW) << 16) + VP8F1_BACK;
+    r3 = ((f * VP8FT_S) - (e * VP8FT_C) + VP8F1_LESS) >> 12 & VP8F1_LOW;
+    r3 = r3 + ((((d * VP8FT_S) - (c * VP8FT_C) + VP8F1_LESS) >> 12 & VP8F1_LOW) << 16) + VP8F1_BACK;
+    r0 = ((a + b) << 2) + VP8R_TOPS;
+    r2 = ((a - b) << 2) + VP8R_TOPS;
+    a = ((r0 >> 16) ^ r1) & VP8FT_EVEN;
+    b = r1 ^ a;
+    a = r0 ^ (a << 16);
+    c = ((r2 >> 16) ^ r3) & VP8FT_EVEN;
+    d = r3 ^ c;
+    c = r2 ^ (c << 16);
+    r0 = ((a << 32 >> 32) | (c << 32)) - VP8R_TOPS;
+    r1 = ((b << 32 >> 32) | (d << 32)) - VP8R_TOPS;
+    r2 = ((a >> 32) | (c >> 32 << 32)) - VP8R_TOPS;
+    r3 = ((b >> 32) | (d >> 32 << 32)) - VP8R_TOPS;
+    a = r0 + r3;
+    b = r1 + r2;
+    c = r1 - r2 + VP8R_TOPS;
+    d = r0 - r3 + VP8R_TOPS;
+    e = c & VP8FT_EVEN;
+    f = d & VP8FT_EVEN;
+    c = (c >> 16) & VP8FT_EVEN;
+    d = (d >> 16) & VP8FT_EVEN;
+    r1 = ((f * VP8FT_C) + (e * VP8FT_S) + VP8F2_PLUS) >> 14 & VP8F2_LOW;
+    r1 = r1 + ((((d * VP8FT_C) + (c * VP8FT_S) + VP8F2_PLUS) >> 14 & VP8F2_LOW) << 16) + VP8F2_BACK;
+    r3 = ((f * VP8FT_S) - (e * VP8FT_C) + VP8F2_LESS) >> 14 & VP8F2_LOW;
+    r3 = r3 + ((((d * VP8FT_S) - (c * VP8FT_C) + VP8F2_LESS) >> 14 & VP8F2_LOW) << 16) + VP8F2_BACK;
+    r0 = a + b + VP8R_TOPS;
+    r2 = a - b + VP8R_TOPS;
+    a = ((r0 >> 16) ^ r1) & VP8FT_EVEN;
+    b = r1 ^ a;
+    a = r0 ^ (a << 16);
+    c = ((r2 >> 16) ^ r3) & VP8FT_EVEN;
+    d = r3 ^ c;
+    c = r2 ^ (c << 16);
+    store64(t, (a << 32 >> 32) | (c << 32));
+    store64(t + 8, (b << 32 >> 32) | (d << 32));
+    store64(t + 16, (a >> 32) | (c >> 32 << 32));
+    return store64(t + 24, (b >> 32) | (d >> 32 << 32));
 }
 
 # The words t of vp8_fdct (or 32768 and a number in each lane, of 8 units to one of the coefficient) by the quantizer q:

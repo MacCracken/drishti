@@ -442,6 +442,72 @@ fn vectors() {
     return 0;
 }
 
+# Around a centre the search takes a block's samples out of columns that several vectors share (vp9_me_close): each is
+# as far from the block as when it is predicted by itself (vp9_me_far), at every size, over each edge, in any order
+fn columns() {
+    test_group("the vectors around a centre");
+    var m = alloc(VP9ME_SIZE);
+    var ref = alloc(VP9RF_SIZE);
+    var src = alloc(8192);          # bytes: 64 x 64 samples, as the prediction
+    var to = alloc(8192);
+    var one = alloc(VP9IP_WORK);
+    var two = alloc(VP9IP_WORK);
+    var old = alloc(25600);         # 128 x 100 samples
+    var i = 0;
+    while (i < 12800) { store16(old + (i * 2), (mix(i & 127, i >> 7, 31) >> ((i >> 9) & 7)) & 255); i = i + 1; }
+    i = 0;
+    while (i < 4096) { store16(src + (i * 2), mix(i & 63, i >> 6, 32) & 255); i = i + 1; }
+    dr_fill(m, 0, VP9ME_SIZE);
+    store64(ref + VP9RF_PLANES, old);
+    store64(ref + VP9RF_STRIDES, 256);
+    store64(ref + VP9RF_W, 125);
+    store64(ref + VP9RF_H, 99);
+    store64(m + VP9ME_SRC, src);
+    store64(m + VP9ME_SS, 128);
+    store64(m + VP9ME_REF, ref);
+    store64(m + VP9ME_TO, to);
+    store64(m + VP9ME_TS, 128);
+    var bad = 0;
+    var n = 0;
+    var k = 0;
+    while (k < 600) {
+        var w = 4 << (k % 5);
+        var h = 4 << ((k / 5) % 5);
+        var x = mix(k, 1, 33) & 63;
+        var y = mix(k, 2, 33) & 63;
+        store64(m + VP9ME_W, w);
+        store64(m + VP9ME_H, h);
+        store64(m + VP9ME_X, x);
+        store64(m + VP9ME_Y, y);
+        # (so that the block lies inside, or up to its own size over an edge)
+        var row = (((mix(k, 3, 33) << 8) | mix(k, 5, 33)) % ((99 + h) * 8)) - ((y + h) * 8);
+        var col = (((mix(k, 4, 33) << 8) | mix(k, 6, 33)) % ((125 + w) * 8)) - ((x + w) * 8);
+        var step = 4;
+        vp9_me_anew(m);
+        while (step > 0) {
+            vp9_me_top(m, row, step);
+            i = 0;
+            while (i < 9) {          # (the centre, then what is around it: the first column comes again last)
+                var at = (i * 4) % 9;
+                var r = row + (((at / 3) - 1) * step);
+                var c = col + (((at % 3) - 1) * step);
+                store64(m + VP9ME_WORK, one);
+                var close = vp9_me_close(m, r, c, DR_MOST);
+                store64(m + VP9ME_WORK, two);
+                bad = bad + (close != vp9_me_far(m, r, c, DR_MOST));
+                n = n + 1;
+                i = i + 1;
+            }
+            row = row + step;
+            step = step >> 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(n, 16200, "(so many were tried)");
+    assert_eq(bad, 0, "each is as far as by itself");
+    return 0;
+}
+
 # The order of the modes: by 256 times what is guessed and the root of lambda times what they cost over 64; of two that
 # are alike the first is first
 fn ranks() {
@@ -1066,6 +1132,7 @@ fn main() {
     assert_eq(Clips, n, "as many as there are");
     assert_eq(States, Frames, "and behind each frame the encoder has what a decoder has");
     vectors();
+    columns();
     ranks();
     odds();
     ve_choices();

@@ -198,49 +198,29 @@ fn vp8_dec_partitions(d, p, end): i64 {
     return DR_OK;
 }
 
-# The samples of the macroblock m at x, y (in macroblocks) of the picture f, without their residue but for B_PRED, whose
-# blocks are predicted from it. c: its coefficients, got: VP8TK_*
-fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
+# The luma samples of the macroblock m at x, y (in macroblocks) of the picture f, without their residue but for B_PRED,
+# whose blocks are predicted from it. c: its coefficients, got: VP8TK_*
+fn vp8_dec_predict_y(d, f, m, x, y, c, got): i64 {
     var stride = dr_frame_plane_stride(f, 0) * 2;
     var p = dr_frame_plane_ptr(f, 0) + (y * 16 * stride) + (x * 32);
-    var ss = dr_frame_plane_stride(f, 1) * 2;
-    var at = (y * 8 * ss) + (x * 16);
-    var u = dr_frame_plane_ptr(f, 1) + at;
-    var v = dr_frame_plane_ptr(f, 2) + at;
     var mode = load8(m + VP8MB_YMODE);
     var r = load8(m + VP8MB_REF);
     if (r == 0) {
-        var up = y > 0;
-        var left = x > 0;
-        if (mode == VP8_B_PRED) {
-            var last = x == (load64(d + VP8D_COLS) - 1);
-            vp8_intra_subs(p, stride, m + VP8MB_BMODES, up, left, last, c, got);
-        } else { vp8_intra(p, stride, 16, mode, up, left); }
-        vp8_intra(u, ss, 8, load8(m + VP8MB_UVMODE), up, left);
-        return vp8_intra(v, ss, 8, load8(m + VP8MB_UVMODE), up, left);
+        if (mode != VP8_B_PRED) { return vp8_intra(p, stride, 16, mode, y > 0, x > 0); }
+        var last = x == (load64(d + VP8D_COLS) - 1);
+        return vp8_intra_subs(p, stride, m + VP8MB_BMODES, y > 0, x > 0, last, c, got);
     }
-    var ref = load64(d + VP8D_REFS + (r * 8));
-    var y0 = dr_frame_plane_ptr(ref, 0);
-    var u0 = dr_frame_plane_ptr(ref, 1);
-    var v0 = dr_frame_plane_ptr(ref, 2);
+    var ref = dr_frame_plane_ptr(load64(d + VP8D_REFS + (r * 8)), 0);
     var pw = load64(d + VP8D_COLS) * 16;
     var ph = load64(d + VP8D_ROWS) * 16;
-    var cw = pw >> 1;
-    var ch = ph >> 1;
     var version = load64(load64(d + VP8D_STATE) + VP8S_VERSION);
     var work = load64(d + VP8D_WORK) + (VP8TK_COEFS * 2);
     x = x * 16;
     y = y * 16;
     if (mode != VP8_SPLITMV) {
-        var mv = load32(m + VP8MB_MV);
-        vp8_predict(p, y0, stride, pw, ph, x, y, 16, 16, mv, version, work);
-        mv = vp8_uv_mv(mv, mv, mv, mv, version);
-        vp8_predict(u, u0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
-        return vp8_predict(v, v0, ss, cw, ch, x >> 1, y >> 1, 8, 8, mv, version, work);
+        return vp8_predict(p, ref, stride, pw, ph, x, y, 16, 16, load32(m + VP8MB_MV), version, work);
     }
     var mvs = m + VP8MB_MVS;
-    var one = 0;
-    var two = 0;
     var i = 0;
     var across = 0;
     var down = 0;
@@ -248,31 +228,58 @@ fn vp8_dec_predict(d, f, m, x, y, c, got): i64 {
         while (i < 4) {
             across = (i & 1) * 8;
             down = (i >> 1) * 8;
-            vp8_predict(p + (down * stride) + (across * 2), y0, stride, pw, ph, x + across, y + down, 8, 8,
+            vp8_predict(p + (down * stride) + (across * 2), ref, stride, pw, ph, x + across, y + down, 8, 8,
               load32(mvs + (down * 4) + across), version, work);
             i = i + 1;
         }
-    } else {
-        while (i < 16) {   # (two side by side by one vector are one prediction)
-            across = (i & 3) * 4;
-            down = (i >> 2) * 4;
-            one = load32(mvs + (i * 4));
-            two = load32(mvs + (i * 4) + 4);
-            at = (down * stride) + (across * 2);
-            vp8_predict(p + at, y0, stride, pw, ph, x + across, y + down, 4 << (one == two), 4, one, version, work);
-            if (one != two) {
-                vp8_predict(p + at + 8, y0, stride, pw, ph, x + across + 4, y + down, 4, 4, two, version, work);
-            }
-            i = i + 2;
-        }
+        return 0;
     }
-    x = x >> 1;
-    y = y >> 1;
-    i = 0;
+    while (i < 16) {   # (two side by side by one vector are one prediction)
+        across = (i & 3) * 4;
+        down = (i >> 2) * 4;
+        var one = load32(mvs + (i * 4));
+        var two = load32(mvs + (i * 4) + 4);
+        var at = (down * stride) + (across * 2);
+        vp8_predict(p + at, ref, stride, pw, ph, x + across, y + down, 4 << (one == two), 4, one, version, work);
+        if (one != two) {
+            vp8_predict(p + at + 8, ref, stride, pw, ph, x + across + 4, y + down, 4, 4, two, version, work);
+        }
+        i = i + 2;
+    }
+    return 0;
+}
+# ...and the chroma samples
+fn vp8_dec_predict_uv(d, f, m, x, y): i64 {
+    var ss = dr_frame_plane_stride(f, 1) * 2;
+    var at = (y * 8 * ss) + (x * 16);
+    var u = dr_frame_plane_ptr(f, 1) + at;
+    var v = dr_frame_plane_ptr(f, 2) + at;
+    var r = load8(m + VP8MB_REF);
+    if (r == 0) {
+        vp8_intra(u, ss, 8, load8(m + VP8MB_UVMODE), y > 0, x > 0);
+        return vp8_intra(v, ss, 8, load8(m + VP8MB_UVMODE), y > 0, x > 0);
+    }
+    var ref = load64(d + VP8D_REFS + (r * 8));
+    var u0 = dr_frame_plane_ptr(ref, 1);
+    var v0 = dr_frame_plane_ptr(ref, 2);
+    var cw = load64(d + VP8D_COLS) * 8;
+    var ch = load64(d + VP8D_ROWS) * 8;
+    var version = load64(load64(d + VP8D_STATE) + VP8S_VERSION);
+    var work = load64(d + VP8D_WORK) + (VP8TK_COEFS * 2);
+    x = x * 8;
+    y = y * 8;
+    if (load8(m + VP8MB_YMODE) != VP8_SPLITMV) {
+        var mv = load32(m + VP8MB_MV);
+        mv = vp8_uv_mv(mv, mv, mv, mv, version);
+        vp8_predict(u, u0, ss, cw, ch, x, y, 8, 8, mv, version, work);
+        return vp8_predict(v, v0, ss, cw, ch, x, y, 8, 8, mv, version, work);
+    }
+    var mvs = m + VP8MB_MVS;
+    var i = 0;
     while (i < 2) {   # each by the four luma vectors over it
-        one = vp8_uv_mv(load32(mvs), load32(mvs + 4), load32(mvs + 16), load32(mvs + 20), version);
-        two = vp8_uv_mv(load32(mvs + 8), load32(mvs + 12), load32(mvs + 24), load32(mvs + 28), version);
-        across = 4 << (one == two);
+        var one = vp8_uv_mv(load32(mvs), load32(mvs + 4), load32(mvs + 16), load32(mvs + 20), version);
+        var two = vp8_uv_mv(load32(mvs + 8), load32(mvs + 12), load32(mvs + 24), load32(mvs + 28), version);
+        var across = 4 << (one == two);
         vp8_predict(u, u0, ss, cw, ch, x, y, across, 4, one, version, work);
         vp8_predict(v, v0, ss, cw, ch, x, y, across, 4, one, version, work);
         if (one != two) {
@@ -329,7 +336,8 @@ fn vp8_dec_row(d, f, y): i64 {
             got = vp8_read_tokens(t, s + VP8S_PROBS + VP8P_COEF, has, &left, y2,
               d + VP8D_FACTORS + (load8(map) * 48), c);
         }
-        vp8_dec_predict(d, f, m, x, y, c, got);
+        vp8_dec_predict_y(d, f, m, x, y, c, got);
+        vp8_dec_predict_uv(d, f, m, x, y);
         if (got != 0) { vp8_dec_residue(f, m, x, y, c, got); }   # (the coefficients are all 0 again behind it)
         store8(loops, vp8_loop_byte(s, m, load8(map), got));
         m = m + VP8MB_SIZE;
@@ -395,7 +403,7 @@ fn vp8_dec_frame(d, buf, len): i64 {
         if (e != DR_OK) { return e; }
         y = y + 1;
     }
-    vp8_loop_picture(s, f, load64(d + VP8D_MAP) + (cols * rows), cols, rows);
+    vp8_loop_picture(s, f, load64(d + VP8D_MAP) + (cols * rows), cols, rows, 3);
     vp8_state_end(s);
     vp8_dec_refer(d);
     store64(d + VP8D_KEY, key);

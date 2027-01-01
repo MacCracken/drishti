@@ -24,13 +24,15 @@ enum DrMetric {
 # the same answer as from the whole sum; one that wants the sum gives a `most` no sum reaches.)
 
 # The sum of absolute differences of two w x h blocks of u16 samples of 0 .. 255 (w and h 4, 8 or 16). Four at a time:
-# t = a + 256 - b in each lane, bit 8 set where a >= b; there t's low byte is the difference, elsewhere 256 - t is. A
-# lane sums 64 of them at most, 16320, and all four 65280.
+# t = a + 256 - b in each lane, and p, its bit 8, is set where a >= b. t with its nine bits turned over where p is set
+# is 255 - | a - b | there and 256 - | a - b | elsewhere, so that with p it is 256 less the difference: 16384 a lane at
+# the most, of the 64 words of a block. The four lanes' sum has 16 bits, and so has that of the differences, 65280 at
+# most: it is 256 for each sample less the one, in 16 bits.
 fn dr_sad(a, as, b, bs, w, h, most): i64 {
     var acc = 0;
     var sum = 0;
     var t = 0;
-    var n = 0;
+    var p = 0;
     var y = 0;
     var wide = w * 2;
     while (y < h) {
@@ -39,30 +41,30 @@ fn dr_sad(a, as, b, bs, w, h, most): i64 {
             var pa = a + x;
             var pb = b + x;
             t = (load64(pa) + DR_LANE_100) - load64(pb);
-            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
-            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            p = (t >> 8) & DR_LANE_ONE;
+            acc = acc + (t ^ (p * 511)) + p;
             pa = pa + as;
             pb = pb + bs;
             t = (load64(pa) + DR_LANE_100) - load64(pb);
-            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
-            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            p = (t >> 8) & DR_LANE_ONE;
+            acc = acc + (t ^ (p * 511)) + p;
             pa = pa + as;
             pb = pb + bs;
             t = (load64(pa) + DR_LANE_100) - load64(pb);
-            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
-            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            p = (t >> 8) & DR_LANE_ONE;
+            acc = acc + (t ^ (p * 511)) + p;
             pa = pa + as;
             pb = pb + bs;
             t = (load64(pa) + DR_LANE_100) - load64(pb);
-            n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
-            acc = acc + ((t ^ (n * 511)) & DR_LANE_FF) + n;
+            p = (t >> 8) & DR_LANE_ONE;
+            acc = acc + (t ^ (p * 511)) + p;
             x = x + 8;
         }
-        sum = (acc * DR_LANE_ONE) >> 48;
+        y = y + 4;
+        sum = (((y * w) << 8) - ((acc * DR_LANE_ONE) >> 48)) & 65535;
         if (sum >= most) { return sum; }
         a = a + (4 * as);
         b = b + (4 * bs);
-        y = y + 4;
     }
     return sum;
 }
@@ -112,11 +114,13 @@ fn dr_satd(a, as, b, bs, w, h, most): i64 {
             d1 = s0 - s1;
             d2 = s2 + s3;
             d3 = s2 - s3;
-            # the even lanes of a sum and a difference, and the odd ones
-            s0 = (d0 & DR_LANE_EVEN) | ((d1 & DR_LANE_EVEN) << 16);
-            s1 = ((d0 >> 16) & DR_LANE_EVEN) | (d1 & (DR_LANE_EVEN << 16));
-            s2 = (d2 & DR_LANE_EVEN) | ((d3 & DR_LANE_EVEN) << 16);
-            s3 = ((d2 >> 16) & DR_LANE_EVEN) | (d3 & (DR_LANE_EVEN << 16));
+            # the even lanes of a sum and a difference, and the odd ones (what changes places is how the two differ)
+            s2 = ((d0 >> 16) ^ d1) & DR_LANE_EVEN;
+            s1 = d1 ^ s2;
+            s0 = d0 ^ (s2 << 16);
+            s2 = ((d2 >> 16) ^ d3) & DR_LANE_EVEN;
+            s3 = d3 ^ s2;
+            s2 = d2 ^ (s2 << 16);
             d0 = s0 + s1 + DR_SATD_UP;
             d1 = (s0 - s1) + DR_LANE_TOP;
             d2 = s2 + s3 + DR_SATD_UP;
@@ -138,38 +142,56 @@ fn dr_satd(a, as, b, bs, w, h, most): i64 {
     return sum;
 }
 
-# The squared error of two w x h blocks. Two of a word's four differences at a time: y = | d0 | + | d1 | * 2^21
-# squared is d0^2 + 2 | d0 d1 | * 2^21 + d1^2 * 2^42, whose middle part stays out of the third one for sixteen of
-# them, 16 * 130050 below 2^21, and the first out of the middle.
+# The squared error of two w x h blocks, w and h any multiples of 4. t = a + 256 - b in each lane, 1 to 511, whose
+# square is that of the difference, 512 t less 65536 more. Two of a word's at a time: x = t0 + t1 * 2^32 by itself with
+# its halves changed about is t0 t1 + ( t0^2 + t1^2 ) * 2^32, in 64 bits.
 fn dr_sse(a, as, b, bs, w, h): i64 {
     var acc = 0;
     var t = 0;
-    var n = 0;
-    var sum = 0;
-    var wide = w * 2;
+    var ts = 0;
+    var pa = 0;
+    var pb = 0;
+    var sum = (w * h) << 16;
+    var as4 = as * 4;
+    var bs4 = bs * 4;
     while (h > 0) {
-        var x = 0;
-        while (x < wide) {   # a column of four words: eight squares, each of two
-            var pa = a + x;
-            var pb = b + x;
-            var k = 4;
-            acc = 0;
-            while (k > 0) {
-                t = (load64(pa) + DR_LANE_100) - load64(pb);   # (dr_sad's)
-                n = ((t >> 8) & DR_LANE_ONE) ^ DR_LANE_ONE;
-                t = ((t ^ (n * 511)) & DR_LANE_FF) + n;
-                n = (t & 255) | ((t & 0xFF0000) << 5);
-                t = ((t >> 32) & 255) | ((t >> 48) << 21);
-                acc = acc + (n * n) + (t * t);
-                pa = pa + as;
-                pb = pb + bs;
-                k = k - 1;
-            }
-            sum = sum + (acc & 0x1FFFFF) + (acc >> 42);
-            x = x + 8;
+        var x = w;
+        while (x > 0) {   # a column of four words
+            pa = a;
+            pb = b;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            ts = t;
+            acc = (t & DR_LANE_EVEN) * (((t & DR_LANE_EVEN) << 32) | ((t >> 32) & 65535));
+            t = (t >> 16) & DR_LANE_EVEN;
+            acc = acc + (t * ((t << 32) | (t >> 32)));
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            ts = ts + t;
+            acc = acc + ((t & DR_LANE_EVEN) * (((t & DR_LANE_EVEN) << 32) | ((t >> 32) & 65535)));
+            t = (t >> 16) & DR_LANE_EVEN;
+            acc = acc + (t * ((t << 32) | (t >> 32)));
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            ts = ts + t;
+            acc = acc + ((t & DR_LANE_EVEN) * (((t & DR_LANE_EVEN) << 32) | ((t >> 32) & 65535)));
+            t = (t >> 16) & DR_LANE_EVEN;
+            acc = acc + (t * ((t << 32) | (t >> 32)));
+            pa = pa + as;
+            pb = pb + bs;
+            t = (load64(pa) + DR_LANE_100) - load64(pb);
+            ts = ts + t;
+            acc = acc + ((t & DR_LANE_EVEN) * (((t & DR_LANE_EVEN) << 32) | ((t >> 32) & 65535)));
+            t = (t >> 16) & DR_LANE_EVEN;
+            acc = acc + (t * ((t << 32) | (t >> 32)));
+            sum = sum + (acc >> 32) - (((ts * DR_LANE_ONE) >> 48) << 9);
+            a = a + 8;
+            b = b + 8;
+            x = x - 4;
         }
-        a = a + (4 * as);
-        b = b + (4 * bs);
+        a = a + as4 - (w * 2);
+        b = b + bs4 - (w * 2);
         h = h - 4;
     }
     return sum;
