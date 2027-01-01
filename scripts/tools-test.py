@@ -1532,7 +1532,7 @@ def gate_vp8_rate(at):
     wrong(dry, 'more than the buffer held')
     g.rates.replay = was
     # settings that change: the target, then CBR through a buffer, an index, and the target again; each at its picture and no other
-    told = {5: dict(bps=40000), 11: dict(buf=60, init=45, rc=2), 17: dict(rc=0, q=77), 22: dict(rc=1, bps=90000)}
+    told = {5: dict(bps=60000), 11: dict(buf=60, init=45, rc=2), 17: dict(rc=0, q=77), 22: dict(rc=1, bps=90000)}
     moved = lambda at: g.Rate('moved', 'a', 64, 64, 30, None, dict(bps=80000, told=1, at=at))
     settle(moved(told), size)
     sound = dict(now)
