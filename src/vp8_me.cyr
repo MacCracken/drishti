@@ -27,6 +27,11 @@
 # 64 (VP8ME_SEEN), each until another with the same low bits is tried, and passes by those that come again, which half
 # of a second ring does. And the vectors of a ring lie in three columns, each of which goes through the filter along the
 # rows once (VP8ME_ROWS), however many of its three need it: the decoder's prediction, sample by sample, for less work.
+#
+# WHAT A PIECE HAS OF THE WHOLE (0.11.10). The pieces of a macroblock (16.4) are looked for around the vector of the
+# whole, mostly among the same vectors. The transforms are of 4x4 samples, so the measure of a piece is a part of the
+# whole's: of each vector measured in a macroblock the sums of its eight parts of 8 x 4 samples are kept (VP8ME_KEPT),
+# and a vector whose parts are all there is not predicted again.
 
 enum Vp8MeConst {
     VP8ME_HEX  = 16;
@@ -36,6 +41,7 @@ enum Vp8MeConst {
     VP8ME_MOST = 4611686018427387904;   # 2^62: no candidate yet
     VP8ME_HAND = 8;                     # vectors handed over at most
     VP8ME_WIDE = 32;                    # bytes from a row to the next of VP8ME_ROWS
+    VP8ME_PARTS = 6144;                 # bytes of VP8ME_KEPT's for a picture: [ 256 ][ 3 ] i64
 }
 # One search (VP8ME_SIZE bytes)
 enum Vp8Me {
@@ -71,7 +77,14 @@ enum Vp8Me {
     VP8ME_STEP = 760;    # the three columns are, log2
     VP8ME_HAVE = 768;    # which column's are there: the turn, VP8ME_TOP and the vector's column, [ 4 ] i64
     VP8ME_ROWS = 800;    # [ 4 ], 22 rows of 16 samples each: two above the block, three below, and one for the ring
-    VP8ME_SIZE = 3616;
+    # where the sums of the macroblock's vectors into this picture are kept, or 0: nowhere. Each vector's are in the
+    # place of its own low bits: the macroblock's number and the vector, 32 bits each; the sums of the left half's four
+    # parts, 16 bits each, 65535 for one that is not known; and those of the right half's. And that number, which no
+    # other has that has sums there
+    VP8ME_KEPT = 3616;
+    VP8ME_NUMBER = 3624;
+    VP8ME_ASK  = 3632;   # all ones where the block has a part: the left half's four lanes, and the right half's
+    VP8ME_SIZE = 3648;
 }
 
 # What each component costs by the probabilities at p (VP8P_MV's), 1/256 of a bit: into t [ row, column ][ 2048 ], 16
@@ -143,6 +156,55 @@ fn vp8_me_top(m, row, step): i64 {
     store64(m + VP8ME_STEP, step >> 1);
     return store64(m + VP8ME_TOP, ((row - step) >>> 3) - 2);
 }
+# Where the vector row, col has its sums in VP8ME_KEPT
+fn vp8_me_place(m, row, col): i64 {
+    return load64(m + VP8ME_KEPT) + (((((row >> 1) & 15) << 4) | ((col >> 1) & 15)) * 24);
+}
+# How far the block lies from the prediction by the vector row, col, out of what was measured before, or `most` or more
+# where the parts that were measured come to that by themselves; -1 where neither is known
+fn vp8_me_known(m, row, col, most): i64 {
+    if (load64(m + VP8ME_KEPT) == 0) { return 0 - 1; }
+    var at = vp8_me_place(m, row, col);
+    if (load64(at) != ((load64(m + VP8ME_NUMBER) << 32) | vp8_mv(row, col))) { return 0 - 1; }
+    var l = load64(at + 8) & load64(m + VP8ME_ASK);
+    var r = load64(at + 16) & load64(m + VP8ME_ASK + 8);
+    var no = (l | r) & VP8R_TOPS;
+    if (no != 0) {                            # (the lanes that are not known, out)
+        l = l & ~(((l >> 15) & VP8R_ONES) * 65535);
+        r = r & ~(((r >> 15) & VP8R_ONES) * 65535);
+    }
+    l = ((l * VP8R_ONES) >> 48) + ((r * VP8R_ONES) >> 48);
+    if ((no != 0) && (l < most)) { return 0 - 1; }
+    return l;
+}
+# ...measured: dr_satd of the prediction at `at`, its rows `from` bytes apart
+fn vp8_me_apart(m, row, col, at, from, most): i64 {
+    var src = load64(m + VP8ME_SRC);
+    var ss = load64(m + VP8ME_SS);
+    var w = load64(m + VP8ME_W);
+    var h = load64(m + VP8ME_H);
+    if (load64(m + VP8ME_KEPT) == 0) { return dr_satd(src, ss, at, from, w, h, most); }
+    var to = vp8_me_place(m, row, col);
+    var tag = (load64(m + VP8ME_NUMBER) << 32) | vp8_mv(row, col);
+    if (load64(to) != tag) {
+        store64(to, tag);
+        store64(to + 8, 0 - 1);
+        store64(to + 16, 0 - 1);
+    }
+    return dr_satd_parts(src, ss, at, from, w, h, most, to + 8 + (load64(m + VP8ME_X) & 8)
+      + ((load64(m + VP8ME_Y) & 12) >> 1));
+}
+# Where they are kept from here on: at `kept`, or nowhere (0)
+fn vp8_me_keep(m, kept): i64 {
+    var w = load64(m + VP8ME_W);
+    var y = (load64(m + VP8ME_Y) & 12) << 2;                       # (bits: a part has 16)
+    if (w < 8) { kept = 0; }
+    store64(m + VP8ME_KEPT, kept);
+    var ask = (0 - 1) >> (64 - (load64(m + VP8ME_H) << 2)) << y;
+    var right = (load64(m + VP8ME_X) & 8) != 0;
+    store64(m + VP8ME_ASK, (1 - right) * ask);
+    return store64(m + VP8ME_ASK + 8, (right | (w == 16)) * ask);
+}
 # How far the block lies from what a decoder predicts by the vector row, col, by transformed differences; or `most` or
 # more. row: of the ring that VP8ME_TOP is of
 fn vp8_me_far(m, row, col, most): i64 {
@@ -153,7 +215,7 @@ fn vp8_me_far(m, row, col, most): i64 {
     if (load64(m + VP8ME_VERSION) != 0) {
         vp8_predict(to, load64(m + VP8ME_REF), rs, load64(m + VP8ME_PW), load64(m + VP8ME_PH), load64(m + VP8ME_X),
           load64(m + VP8ME_Y), w, h, vp8_mv(row, col), load64(m + VP8ME_VERSION), load64(m + VP8ME_WORK));
-        return dr_satd(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), to, rs, w, h, most);
+        return vp8_me_apart(m, row, col, to, rs, most);
     }
     var top = load64(m + VP8ME_TOP);
     var mx = col & 7;
@@ -192,7 +254,7 @@ fn vp8_me_far(m, row, col, most): i64 {
         at = to;
         from = rs;
     }
-    return dr_satd(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), at, from, w, h, most);
+    return vp8_me_apart(m, row, col, at, from, most);
 }
 
 # The vector row, col, tried: 1 where it is the best now. A whole one by SAD (whole 1), any by SATD of its prediction
@@ -223,7 +285,8 @@ fn vp8_me_try(m, row, col, whole): i64 {
         }
         j = dr_sad(load64(m + VP8ME_SRC), load64(m + VP8ME_SS), at, rs, w, h, most);
     } else {
-        j = vp8_me_far(m, row, col, most);
+        j = vp8_me_known(m, row, col, most);
+        if (j < 0) { j = vp8_me_far(m, row, col, most); }
     }
     j = (j << 8) + rate;
     if (j >= least) { return 0; }

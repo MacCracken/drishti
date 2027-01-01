@@ -171,7 +171,7 @@ fn seen(x, f): i64 {
 }
 
 fn ve_clip(seed, w, h, kind, frames, q, qstep, decide, level, sharp, parts, version, keyint, force, refs, made, first,
-    bytes, sum, pics, kinds): i64 {
+  bytes, sum, pics, kinds): i64 {
     var err = 0;
     if (made < 0) { made = q; }
     var e = vp8_encoder_new(made, decide, &err);
@@ -296,6 +296,7 @@ fn costs() {
 # A search by itself (vp8_enc_ref.py searches): a block of one drawn picture in another, from drawn vectors, by the rule
 # at the head of src/vp8_me.cyr
 var Searched = 0;
+var Kept = 0;    # VP8ME_KEPT's
 fn ve_search(i, x, y, w, h, hands, version, j, row, col): i64 {
     var kind = load8("\x04\x05\x01\x08" + (i & 3));
     var dx = (mix(i, 13, 77) % 97) - 48;
@@ -348,10 +349,23 @@ fn ve_search(i, x, y, w, h, hands, version, j, row, col): i64 {
         vp8_me_hand(m, vp8_mv(2 * (mix(i, 11 + (2 * k), 77) - 128), 2 * (mix(i, 12 + (2 * k), 77) - 128)));
         k = k + 1;
     }
-    var got = vp8_me_search(m);
-    if ((got != j) || (load64(m + VP8ME_J) != j) || (load64(m + VP8ME_ROW) != row) || (load64(m + VP8ME_COL) != col)) {
-        assert_eq(0 - i, i + 1, "a search");
-        Bad = Bad + 1;
+    # by itself; then with what its macroblock has measured kept, nothing yet; then out of what that one left
+    k = 0;
+    while (k < 3) {
+        store64(m + VP8ME_NUMBER, i + 1);
+        vp8_me_keep(m, Kept * (k > 0));
+        if (k == 1) { dr_fill(Kept, 0xA5, VP8ME_PARTS); }
+        var got = vp8_me_search(m);
+        if ((got != j) || (load64(m + VP8ME_J) != j) || (load64(m + VP8ME_ROW) != row)
+          || (load64(m + VP8ME_COL) != col)) {
+            assert_eq(0 - i, i + 1, "a search");
+            Bad = Bad + 1;
+        }
+        k = k + 1;
+    }
+    # (the best one's parts are there, and they are its measure)
+    if (w > 4) {
+        if (((vp8_me_known(m, row, col, DR_MOST) << 8) + vp8_me_rate(m, row, col)) != j) { Bad = Bad + 1; }
     }
     Searched = Searched + 1;
     return 0;
@@ -795,6 +809,7 @@ fn main() {
     assert_eq(Clips, n, "as many as there are");
     windows();
     test_group("searches");
+    Kept = alloc(VP8ME_PARTS);
     n = ve_searches();
     assert_eq(Searched, n, "each finds the vector that it should, at its cost");
     refusals();

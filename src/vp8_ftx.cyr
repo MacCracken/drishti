@@ -25,6 +25,7 @@ enum Vp8Ftx {
     VP8FT_C     = 21407;               # sqrt( 2 ) cos( pi / 8 ) and sqrt( 2 ) sin( pi / 8 ), times 16384
     VP8FT_S     = 8867;
     VP8FT_EVEN  = 0x0000FFFF0000FFFF;
+    VP8FT_256   = 0x0100010001000100;  # 256 in each lane of 16
     VP8FT_ALL   = 0 - 1;
     VP8FT_SHIFT = 31;
 }
@@ -35,7 +36,8 @@ enum Vp8Quant {
     VP8Q_R    = 16;    # what is added before the division
     VP8Q_NEXT = 24;
     VP8Q_T    = 48;    # and the least | w | of one of the others that is not 0
-    VP8Q_SIZE = 56;
+    VP8Q_E    = 56;    # where 16 times the sum of the differences' squares is less than this above the square of their
+    VP8Q_SIZE = 64;    # sum, the others are all 0 (vp8_calm)
 }
 
 # The quantizer q for the factors dc and ac, by units of 1 / `per` in w, with r = round / 128 of a step
@@ -51,7 +53,10 @@ fn vp8_quant_set(q, dc, ac, per, round): i64 {
         i = i + 1;
     }
     q = q - (2 * VP8Q_NEXT);
-    return store64(q + VP8Q_T, (ac * per) - load64(q + VP8Q_NEXT + VP8Q_R));
+    var least = (ac * per) - load64(q + VP8Q_NEXT + VP8Q_R);
+    store64(q + VP8Q_T, least);
+    if (least < 4) { least = 4; }
+    return store64(q + VP8Q_E, ((least - 4) * (least - 4)) >> 4);
 }
 
 # What one way of the transform (sh bits shifted out of the products) adds and keeps in its lanes of 32 bits: to
@@ -127,6 +132,51 @@ fn vp8_fdct(src, ss, p, ps, t): i64 {
     return store64(t + 24, (b >> 32) | (d >> 32 << 32));
 }
 
+# The 4x4 samples at a less those at b, their rows as and bs bytes apart: the sum of the differences, 4096 more, in the
+# upper 32 bits, and that of their squares in the lower (as dr_sse has it)
+#
+# WHAT THE TWO ARE GOOD FOR. The first coefficient of vp8_fdct is four times the sum S, exactly. Each of the others, 8 W
+# = 8 < d, B > with B one of the basis blocks, each of length 2 and at right angles to a flat one, is at most 16 times
+# the root of ( the squares' sum Q less S^2 / 16 ); what is rounded in the two ways adds less than 4. So where
+# 16 Q - S^2 < ( T - 4 )^2 / 16, which is VP8Q_E, all of them are less than T, the least that is not 0 behind the
+# quantizer, and there is nothing to transform.
+fn vp8_gap(a, as, b, bs): i64 {
+    var t = (load64(a) + VP8FT_256) - load64(b);
+    var all = t;
+    var u = t & VP8FT_EVEN;
+    var sum = u * ((u << 32) | (u >> 32));
+    u = (t >> 16) & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    t = (load64(a + as) + VP8FT_256) - load64(b + bs);
+    all = all + t;
+    u = t & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    u = (t >> 16) & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    a = a + (as << 1);
+    b = b + (bs << 1);
+    t = (load64(a) + VP8FT_256) - load64(b);
+    all = all + t;
+    u = t & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    u = (t >> 16) & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    t = (load64(a + as) + VP8FT_256) - load64(b + bs);
+    all = all + t;
+    u = t & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    u = (t >> 16) & VP8FT_EVEN;
+    sum = sum + (u * ((u << 32) | (u >> 32)));
+    all = (all * VP8R_ONES) >> 48;
+    return ((sum >> 32) + 1048576 - (all << 9)) | (all << 32);
+}
+# 1 where all but the first of the coefficients are 0 behind the quantizer q, of a block whose vp8_gap is g
+#inline
+fn vp8_calm(g, q): i64 {
+    var s = (g >> 32) - 4096;
+    return (((g & 0xFFFFFFFF) << 4) - (s * s)) < load64(q + VP8Q_E);
+}
+
 # The words t of vp8_fdct (or 32768 and a number in each lane, of 8 units to one of the coefficient) by the quantizer q:
 # the levels at lev and what they come to, level times factor, at c, 16 numbers of 16 bits each by rows; lev is written
 # whole, c, which has to be 0, where a level is not. first: 0 with the first coefficient, 1 without. Bit p of the
@@ -143,18 +193,20 @@ fn vp8_quant(t, q, first, lev, c): i64 {
         var small = (u + up) & ((u ^ VP8FT_ALL) + down);
         if (i == 0) { small = small | 0x8000; }
         if ((small & VP8R_TOPS) != VP8R_TOPS) {
-            var k = 2 * (i == 0);             # (bytes)
-            while (k < 8) {
-                var v = ((u >> (k * 8)) & 65535) - 32768;
-                var a = v;
-                if (v < 0) { a = 0 - v; }
-                a = ((a + load64(q + VP8Q_NEXT + VP8Q_R)) * load64(q + VP8Q_NEXT + VP8Q_M)) >> VP8FT_SHIFT;
-                if (a != 0) {
+            var k = 0;                        # (bytes)
+            small = (small & VP8R_TOPS) ^ VP8R_TOPS;
+            while (small != 0) {              # (the lanes that are not small, each of which comes to something)
+                if ((small & 0x8000) != 0) {
+                    var v = ((u >> (k * 8)) & 65535) - 32768;
+                    var a = v;
+                    if (v < 0) { a = 0 - v; }
+                    a = ((a + load64(q + VP8Q_NEXT + VP8Q_R)) * load64(q + VP8Q_NEXT + VP8Q_M)) >> VP8FT_SHIFT;
                     if (v < 0) { a = 0 - a; }
                     store16(lev + k, a);
                     store16(c + k, a * load64(q + VP8Q_NEXT + VP8Q_F));
                     got = got | (1 << ((0xFEA9DB83C7426510 >> (((i * 4) + (k >> 1)) * 4)) & 15));   # (zigzag)
                 }
+                small = small >> 16;
                 k = k + 2;
             }
         }

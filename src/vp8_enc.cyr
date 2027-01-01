@@ -141,20 +141,21 @@ enum Vp8EncScr {
     VP8ES_E    = 160;     # the samples around a 4x4 block, 36 bytes
     VP8ES_W    = 200;     # a Vp8Put that adds up
     VP8ES_Q    = 232;     # the quantizers of Y, Y2 and chroma (VP8Q_SIZE bytes each)
-    VP8ES_LEVA = 400;     # the levels of the candidate and of the best one so far, by turns (VP8TK_COEFS each)
-    VP8ES_LEVB = 1200;
-    VP8ES_KY   = 2000;    # the best one's samples: luma 16 x 16,
-    VP8ES_KUV  = 2512;    # and chroma, U then V
-    VP8ES_PRED = 2768;    # a prediction, while its residue is on it
+    VP8ES_LEVA = 424;     # the levels of the candidate and of the best one so far, by turns (VP8TK_COEFS each)
+    VP8ES_LEVB = 1224;
+    VP8ES_KY   = 2024;    # the best one's samples: luma 16 x 16,
+    VP8ES_KUV  = 2536;    # and chroma, U then V
+    VP8ES_PRED = 2792;    # a prediction, while its residue is on it
     # of an inter frame: the intra choice beside the inter one, its samples and two more buffers for levels; the best
     # inter choice's record; the search
-    VP8ES_KY2  = 3280;
-    VP8ES_KUV2 = 3792;
-    VP8ES_LEVC = 4048;
-    VP8ES_LEVD = 4848;
-    VP8ES_KEEP = 5648;
-    VP8ES_ME   = 5744;
-    VP8ES_SIZE = 9360;
+    VP8ES_KY2  = 3304;
+    VP8ES_KUV2 = 3816;
+    VP8ES_LEVC = 4072;
+    VP8ES_LEVD = 4872;
+    VP8ES_KEEP = 5672;
+    VP8ES_ME   = 5768;
+    VP8ES_KEPT = 9416;    # VP8ME_KEPT's for each of the three pictures referred to
+    VP8ES_SIZE = 27848;
 }
 # A choice for a macroblock's luma, or for its chroma (VP8C_SIZE bytes)
 enum Vp8Choice {
@@ -336,7 +337,8 @@ fn vp8_enc_sse(e, planes): i64 {
 }
 
 # n x n blocks of a plane, the first of them number k of the macroblock: the source less the prediction that is in the
-# reconstruction, to levels and what these come to. Their rate, their tokens and VP8TK_* are added to the choice ch.
+# reconstruction, to levels and what these come to. Their rate, their tokens, VP8TK_* and the squared error of their
+# prediction are added to the choice ch.
 # y2: 1 where the first coefficients go to Y2; cost: vp8_costs_set's for the type; a, l: which blocks above and on the
 # left have tokens, bytes, and behind the call which of these
 fn vp8_enc_plane(e, plane, n, k, y2, q, cost, a, l, ch): i64 {
@@ -351,13 +353,27 @@ fn vp8_enc_plane(e, plane, n, k, y2, q, cost, a, l, ch): i64 {
     var rate = 0;
     var has = 0;
     var got = 0;
+    var sse = 0;
     var y = 0;
     while (y < n) {
         var x = 0;
         while (x < n) {
-            vp8_fdct(from + (x * 8), fs, p + (x * 8), ps, s + VP8ES_T);
-            if (y2 != 0) { store64(s + VP8ES_D + (k * 8), (load64(s + VP8ES_T) & 65535) - 32768); }
-            var places = vp8_quant(s + VP8ES_T, q, y2, lev, c);
+            var g = vp8_gap(from + (x * 8), fs, p + (x * 8), ps);
+            sse = sse + (g & 0xFFFFFFFF);
+            var places = 0;
+            if (vp8_calm(g, q)) {
+                store64(lev, 0);
+                store64(lev + 8, 0);
+                store64(lev + 16, 0);
+                store64(lev + 24, 0);
+                g = ((g >> 32) - 4096) << 2;
+                if (y2 != 0) { store64(s + VP8ES_D + (k * 8), g); }
+                else { places = vp8_quant_first(g, q, lev, c); }
+            } else {
+                vp8_fdct(from + (x * 8), fs, p + (x * 8), ps, s + VP8ES_T);
+                if (y2 != 0) { store64(s + VP8ES_D + (k * 8), (load64(s + VP8ES_T) & 65535) - 32768); }
+                places = vp8_quant(s + VP8ES_T, q, y2, lev, c);
+            }
             rate = rate + vp8_block_cost(cost, y2, load8(a + x) + load8(l + y), lev, places);
             var any = places != 0;
             store8(a + x, any);
@@ -375,6 +391,7 @@ fn vp8_enc_plane(e, plane, n, k, y2, q, cost, a, l, ch): i64 {
     }
     store64(ch + VP8C_RATE, load64(ch + VP8C_RATE) + rate);
     store64(ch + VP8C_HAS, load64(ch + VP8C_HAS) | has);
+    store64(ch + VP8C_BARE, load64(ch + VP8C_BARE) + sse);
     return store64(ch + VP8C_GOT, load64(ch + VP8C_GOT) | got);
 }
 # what n x n blocks cost that have no tokens
@@ -394,12 +411,11 @@ fn vp8_enc_none(n, y2, cost, a, l): i64 {
 fn vp8_enc_settle(e, planes, y2, mode, none, ch): i64 {
     var s = load64(e + VP8E_SCR);
     var d = load64(e + VP8E_DEC);
-    var sse = vp8_enc_sse(e, planes);
+    var sse = load64(ch + VP8C_BARE);
     var bare = vp8_enc_cost(e, sse, mode + none);
     store64(ch + VP8C_J, bare);
     store64(ch + VP8C_SSE, sse);
     store64(ch + VP8C_SAY, mode);
-    store64(ch + VP8C_BARE, sse);
     if (load64(ch + VP8C_HAS) == 0) { return store64(ch + VP8C_RATE, mode + none); }
     vp8_enc_samples(e, planes, s + VP8ES_PRED, 0);
     var c = load64(d + VP8D_WORK);
@@ -430,8 +446,18 @@ fn vp8_enc_settle(e, planes, y2, mode, none, ch): i64 {
     store64(ch + VP8C_GOT, 0);
     return store64(ch + VP8C_RATE, mode + none);
 }
-# The luma whose prediction is in the reconstruction, as a choice
-fn vp8_enc_luma(e, y2, mode, ch): i64 {
+# 1 where the choice ch costs `most` or more, whatever its tokens leave of the error: with them it has their bools, and
+# `say` beside them; without them all of the error, and `bare`. What it would give a decoder is taken back then
+fn vp8_enc_dear(e, ch, say, bare, most): i64 {
+    if (vp8_enc_cost(e, load64(ch + VP8C_BARE), bare) < most) { return 0; }
+    if (vp8_enc_cost(e, 0, load64(ch + VP8C_RATE) + say) < most) { return 0; }
+    dr_fill(load64(load64(e + VP8E_DEC) + VP8D_WORK), 0, VP8TK_COEFS * 2);
+    store64(ch + VP8C_J, VP8ENC_MOST);
+    return 1;
+}
+# The luma whose prediction is in the reconstruction, as a choice. most: a J that is no good any more, with what the
+# rest of the macroblock's bools cost: `say` with tokens, `bare` without any. The choice's J is VP8ENC_MOST then
+fn vp8_enc_luma(e, y2, mode, ch, say, bare, most): i64 {
     var s = load64(e + VP8E_SCR);
     var above = load64(e + VP8E_ABOVE);
     var left = load64(e + VP8E_LEFT);
@@ -442,6 +468,7 @@ fn vp8_enc_luma(e, y2, mode, ch): i64 {
     store64(ch + VP8C_RATE, 0);
     store64(ch + VP8C_HAS, 0);
     store64(ch + VP8C_GOT, 0);
+    store64(ch + VP8C_BARE, 0);
     var none = vp8_enc_none(4, y2, cost, above, left);
     vp8_enc_plane(e, 0, 4, 0, y2, s + VP8ES_Q, cost, &near, &near + 4, ch);
     if (y2 != 0) {
@@ -455,10 +482,12 @@ fn vp8_enc_luma(e, y2, mode, ch): i64 {
         store64(ch + VP8C_RATE, load64(ch + VP8C_RATE) + vp8_block_cost(cost, 0, by, lev, places));
         store64(ch + VP8C_HAS, load64(ch + VP8C_HAS) | ((places != 0) << 24));
     }
+    if (bare > (say + none)) { bare = say + none; }
+    if (vp8_enc_dear(e, ch, say + mode, bare + mode, most)) { return 0; }
     return vp8_enc_settle(e, 1, y2, mode, none, ch);
 }
 # ...and the chroma
-fn vp8_enc_chroma(e, mode, ch): i64 {
+fn vp8_enc_chroma(e, mode, ch, most): i64 {
     var above = load64(e + VP8E_ABOVE) + 4;
     var left = load64(e + VP8E_LEFT) + 4;
     var q = load64(e + VP8E_SCR) + VP8ES_Q + (2 * VP8Q_SIZE);
@@ -469,9 +498,11 @@ fn vp8_enc_chroma(e, mode, ch): i64 {
     store64(ch + VP8C_RATE, 0);
     store64(ch + VP8C_HAS, 0);
     store64(ch + VP8C_GOT, 0);
+    store64(ch + VP8C_BARE, 0);
     var none = vp8_enc_none(2, 0, cost, above, left) + vp8_enc_none(2, 0, cost, above + 2, left + 2);
     vp8_enc_plane(e, 1, 2, 16, 0, q, cost, &near, &near + 4, ch);
     vp8_enc_plane(e, 2, 2, 20, 0, q, cost, &near + 2, &near + 6, ch);
+    if (vp8_enc_dear(e, ch, mode, mode + none, most)) { return 0; }
     return vp8_enc_settle(e, 2, 0, mode, none, ch);
 }
 
@@ -545,9 +576,16 @@ fn vp8_enc_subs(e, mode, limit, ch, uv, say_mb, most): i64 {
         var b = 0;
         while (b < 10) {
             vp8_intra_sub(at, stride, b, around);
-            vp8_fdct(of, fs, at, stride, s + VP8ES_T);
-            var places = vp8_quant(s + VP8ES_T, s + VP8ES_Q, 0, &try, c);
-            var d = dr_sse(at, stride, of, fs, 4, 4);
+            var g = vp8_gap(of, fs, at, stride);
+            var d = g & 0xFFFFFFFF;
+            var places = 0;
+            if (vp8_calm(g, s + VP8ES_Q)) {
+                dr_fill(&try, 0, 32);
+                places = vp8_quant_first(((g >> 32) - 4096) << 2, s + VP8ES_Q, &try, c);
+            } else {
+                vp8_fdct(of, fs, at, stride, s + VP8ES_T);
+                places = vp8_quant(s + VP8ES_T, s + VP8ES_Q, 0, &try, c);
+            }
             var mine = load16(modes + (b * 2)) * dear;
             var r = mine + load16(cost + (by * 32));
             var j = vp8_enc_cost(e, d, r);
@@ -621,7 +659,7 @@ fn vp8_enc_intra(e, y, uv, ky, kuv, say, most): i64 {
         var w = vp8_enc_ask(e);
         if (key != 0) { vp8_write_uvmode(w, "\x8E\x72\xB7", mode); }
         else { vp8_write_uvmode(w, state + VP8S_PROBS + VP8P_UV, mode); }
-        vp8_enc_chroma(e, vp8_enc_modes(e), two);
+        vp8_enc_chroma(e, vp8_enc_modes(e), two, load64(uv + VP8C_J));
         store64(two + VP8C_MODE, mode);
         vp8_enc_better(e, 2, uv, two, kuv);
         mode = mode + 1;
@@ -633,7 +671,7 @@ fn vp8_enc_intra(e, y, uv, ky, kuv, say, most): i64 {
     store64(y + VP8C_J, VP8ENC_MOST);
     while (mode < end) {
         vp8_intra(load64(at), load64(at + 8), 16, mode, up, left);
-        vp8_enc_luma(e, 1, vp8_enc_ymode(e, key, mode), two);
+        vp8_enc_luma(e, 1, vp8_enc_ymode(e, key, mode), two, 0, 1 << 40, load64(y + VP8C_J));
         store64(two + VP8C_MODE, mode);
         vp8_enc_better(e, 1, y, two, ky);
         mode = mode + 1;

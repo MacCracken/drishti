@@ -113,6 +113,68 @@ fn blocks() {
     return 0;
 }
 
+# A way of the transform: four numbers, 1/16384
+fn way(i, k): i64 {
+    if (i == 0) { return 16384; }
+    if (i == 2) { return 16384 * (1 - (2 * ((k == 1) || (k == 2)))); }
+    var v = VP8FT_C;
+    if ((i == 1) == ((k == 1) || (k == 2))) { v = VP8FT_S; }
+    if (i == 1) { return v * (1 - (2 * (k > 1))); }
+    return v * (1 - (2 * (k & 1)));
+}
+# What needs no transform (vp8_calm): of blocks that are one of the fifteen ways but the flat one, at every quantizer,
+# as large as comes to nothing behind it and a little more or less, where the bound is at its tightest; and of drawn
+# ones. Each that is called calm has no level but the first, and that one is four times the sum
+fn calm() {
+    test_group("blocks that need no transform");
+    Draw_x = 88172645463325252;
+    var t = alloc(32);
+    var lev = alloc(32);
+    var c = alloc(32);
+    var q = alloc(VP8Q_SIZE);
+    var wrong = 0;
+    var far = 0;
+    var calm = 0;
+    var near = 0;    # blocks with no level behind the first that are not called calm
+    var n = 0;
+    while (n < (128 * 15 * 12)) {
+        var ac = load16(VP8_T + VP8T_AC_Q + ((n % 128) * 2));
+        var dc = load16(VP8_T + VP8T_DC_Q + ((n % 128) * 2));
+        vp8_quant_set(q, dc, ac, 8, 43);
+        var kind = 1 + ((n / 128) % 15);
+        var step = n / 1920;
+        # (a way, a times as large, makes a coefficient of 8 W = 64 a, and no other)
+        var large = (load64(q + VP8Q_T) * (27 + step)) >> 1;            # 1024 a, from 27 to 37 parts of 32
+        var k = 0;
+        while (k < 16) {
+            var v = (((way(kind >> 2, k >> 2) * way(kind & 3, k & 3)) >>> 14) * large) >>> 24;
+            if (step == 11) { v = draw(1 + (ac >> 2)) - (ac >> 3); }
+            v = v + (n % 7) - 3;
+            put(Src_p, k, 128 + (v >>> 1));
+            put(Prd_p, k, 128 + (v >>> 1) - v);
+            k = k + 1;
+        }
+        var g = vp8_gap(Src_p, 8, Prd_p, 8);
+        var sum = 0;
+        k = 0;
+        while (k < 16) { sum = sum + load16(Src_p + (k * 2)) - load16(Prd_p + (k * 2)); k = k + 1; }
+        if ((g & 0xFFFFFFFF) != dr_sse(Src_p, 8, Prd_p, 8, 4, 4)) { far = far + 1; }
+        if (((g >> 32) - 4096) != sum) { far = far + 1; }
+        vp8_fdct(Src_p, 8, Prd_p, 8, t);
+        if (((load64(t) & 65535) - 32768) != (4 * sum)) { far = far + 1; }
+        dr_fill(c, 0, 32);
+        var got = vp8_quant(t, q, 1, lev, c);
+        if (vp8_calm(g, q)) { calm = calm + 1; wrong = wrong + (got != 0); }
+        elif (got == 0) { near = near + 1; }
+        n = n + 1;
+    }
+    assert_eq(far, 0, "the squares' sum, the sum, and the first coefficient that it makes");
+    assert_eq(wrong, 0, "none that is called calm has a level");
+    assert_gt(calm, 4000, "...of which there are enough");
+    assert_gt(near, 1000, "...and of those at the edge");
+    return 0;
+}
+
 fn y2() {
     test_group("Y2");
     var d = alloc(128);
@@ -177,7 +239,9 @@ fn main() {
     Src_p = alloc(32);
     Prd_p = alloc(32);
     blocks();
+    assert_eq(vp8_tables(), DR_OK, "the tables");
     y2();
+    calm();
     return assert_summary();
 }
 

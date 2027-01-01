@@ -140,6 +140,75 @@ fn dr_satd(a, as, b, bs, w, h, most): i64 {
     }
     return sum;
 }
+# dr_satd of a block 8 or 16 wide, and of each 8 x 4 samples of it by themselves, at most 16320, 16 bits each, at
+# `parts`: the left eight columns' by rows, and 8 bytes on the right ones'. Where it stops at `most` those below are
+# left as they were.
+fn dr_satd_parts(a, as, b, bs, w, h, most, parts): i64 {
+    var as2 = as << 1;
+    var bs2 = bs << 1;
+    var as3 = as2 + as;
+    var bs3 = bs2 + bs;
+    var sum = 0;
+    var x = 0;
+    var pos = 0;
+    var first = 0;
+    while (h > 0) {
+        var d0 = (load64(a) - load64(b)) + DR_SATD_BIAS;
+        var d1 = load64(a + as) - load64(b + bs);
+        var d2 = load64(a + as2) - load64(b + bs2);
+        var d3 = load64(a + as3) - load64(b + bs3);
+        first = first + d0;
+        var s0 = d0 + d1;
+        var s1 = d0 - d1;
+        var s2 = d2 + d3;
+        var s3 = d2 - d3;
+        d0 = s0 + s2;
+        d1 = s1 + s3;
+        d2 = s0 - s2;
+        d3 = s1 - s3;
+        s0 = ((d0 << 32) >> 32) | (d1 << 32);
+        s1 = (d0 >> 32) | ((d1 >> 32) << 32);
+        s2 = ((d2 << 32) >> 32) | (d3 << 32);
+        s3 = (d2 >> 32) | ((d3 >> 32) << 32);
+        d0 = s0 + s1;
+        d1 = s0 - s1;
+        d2 = s2 + s3;
+        d3 = s2 - s3;
+        s2 = ((d0 >> 16) ^ d1) & DR_LANE_EVEN;
+        s1 = d1 ^ s2;
+        s0 = d0 ^ (s2 << 16);
+        s2 = ((d2 >> 16) ^ d3) & DR_LANE_EVEN;
+        s3 = d3 ^ s2;
+        s2 = d2 ^ (s2 << 16);
+        d0 = s0 + s1 + DR_SATD_UP;
+        d1 = (s0 - s1) + DR_LANE_TOP;
+        d2 = s2 + s3 + DR_SATD_UP;
+        d3 = (s2 - s3) + DR_LANE_TOP;
+        pos = pos + (d0 & (((d0 >> 15) & DR_LANE_ONE) * 32767)) + (d1 & (((d1 >> 15) & DR_LANE_ONE) * 32767));
+        pos = pos + (d2 & (((d2 >> 15) & DR_LANE_ONE) * 32767)) + (d3 & (((d3 >> 15) & DR_LANE_ONE) * 32767));
+        a = a + 8;
+        b = b + 8;
+        x = x + 4;
+        if ((x & 7) == 0) {                   # eight columns
+            pos = (pos & DR_LANE_EVEN) + ((pos >> 16) & DR_LANE_EVEN);
+            first = (((first - 8192) & 65535) ^ 32768) - 32768;
+            pos = (pos & DR_LOW_32) + (pos >> 32) - (first << 3);
+            store16(parts + x - 8, pos);
+            sum = sum + pos;
+            pos = 0;
+            first = 0;
+            if (x == w) {                     # four rows
+                if (sum >= most) { return sum; }
+                a = a + (as << 2) - (w << 1);
+                b = b + (bs << 2) - (w << 1);
+                x = 0;
+                h = h - 4;
+                parts = parts + 2;
+            }
+        }
+    }
+    return sum;
+}
 
 # The squared error of two w x h blocks, w and h any multiples of 4. t = a + 256 - b in each lane, 1 to 511, whose
 # square is that of the difference, 512 t less 65536 more. Two of a word's at a time: x = t0 + t1 * 2^32 by itself with

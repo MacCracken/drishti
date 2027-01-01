@@ -53,15 +53,17 @@ fn vp8_enc_p_weigh(e, c): i64 {
     var x = load64(e + VP8E_X);
     var y = load64(e + VP8E_Y);
     vp8_dec_predict_y(d, rec, m, x, y, 0, 0);
-    vp8_enc_luma(e, load8(m + VP8MB_YMODE) != VP8_SPLITMV, 0, luma);
     var say = vp8_enc_say(e);
+    var keep = load64(e + VP8E_KEEPJ);
+    vp8_enc_luma(e, load8(m + VP8MB_YMODE) != VP8_SPLITMV, 0, luma, say, vp8_enc_skipped(e, say), keep);
+    if (load64(luma + VP8C_J) == VP8ENC_MOST) { return 0; }
     # (the chroma can only add to the one or the other: where the luma is too dear by itself there is no need to see it)
     if (vp8_enc_cost(e, load64(luma + VP8C_BARE), vp8_enc_skipped(e, say)) >= load64(e + VP8E_KEEPJ)) {
         var told = vp8_enc_cost(e, load64(luma + VP8C_SSE), say + load64(luma + VP8C_RATE));
         if (told >= load64(e + VP8E_KEEPJ)) { return 0; }
     }
     vp8_dec_predict_uv(d, rec, m, x, y);
-    vp8_enc_chroma(e, 0, chroma);
+    vp8_enc_chroma(e, 0, chroma, VP8ENC_MOST + 1);
     var j = vp8_enc_sum(e, luma, chroma, say);
     if ((load64(luma + VP8C_HAS) | load64(chroma + VP8C_HAS)) != 0) {
         var bare = vp8_enc_cost(e, load64(luma + VP8C_BARE) + load64(chroma + VP8C_BARE), vp8_enc_skipped(e, say));
@@ -116,6 +118,7 @@ fn vp8_enc_p_look(e, r, best, x, y, w, h): i64 {
     store64(m + VP8ME_LAM, load64(e + VP8E_LAMM));
     store64(m + VP8ME_COST, load64(e + VP8E_MVS));
     store64(m + VP8ME_N, 0);
+    vp8_me_keep(m, load64(e + VP8E_SCR) + VP8ES_KEPT + ((r - 1) * VP8ME_PARTS));
     vp8_me_window(m, mx, my, load64(whole + VP8F_COLS), load64(whole + VP8F_ROWS), best);
     vp8_me_hand(m, best);
     return m;
@@ -199,11 +202,15 @@ fn vp8_enc_p_whole(e, c): i64 {
 # Of a piece with the vectors l on its left and a above it: what it costs to have v, by the search me: its prediction's
 # transformed differences, and the bools that say it is one of the three that need no vector
 fn vp8_enc_p_known(e, me, v, l, a): i64 {
-    vp8_predict(load64(me + VP8ME_TO), load64(me + VP8ME_REF), load64(me + VP8ME_RS), load64(me + VP8ME_PW),
-      load64(me + VP8ME_PH), load64(me + VP8ME_X), load64(me + VP8ME_Y), load64(me + VP8ME_W), load64(me + VP8ME_H), v,
-      load64(me + VP8ME_VERSION), load64(me + VP8ME_WORK));
-    var far = dr_satd(load64(me + VP8ME_SRC), load64(me + VP8ME_SS), load64(me + VP8ME_TO), load64(me + VP8ME_RS),
-      load64(me + VP8ME_W), load64(me + VP8ME_H), DR_MOST);
+    var row = vp8_mv_row(v);
+    var col = vp8_mv_col(v);
+    var far = vp8_me_known(me, row, col, DR_MOST);
+    if (far < 0) {
+        vp8_predict(load64(me + VP8ME_TO), load64(me + VP8ME_REF), load64(me + VP8ME_RS), load64(me + VP8ME_PW),
+          load64(me + VP8ME_PH), load64(me + VP8ME_X), load64(me + VP8ME_Y), load64(me + VP8ME_W),
+          load64(me + VP8ME_H), v, load64(me + VP8ME_VERSION), load64(me + VP8ME_WORK));
+        far = vp8_me_apart(me, row, col, load64(me + VP8ME_TO), load64(me + VP8ME_RS), DR_MOST);
+    }
     vp8_write_submv(vp8_enc_ask(e), 0, v, l, a, 0);
     return (far << 8) + ((load64(e + VP8E_LAMM) * vp8_enc_told(e)) >> 8);
 }
@@ -294,6 +301,7 @@ fn vp8_enc_p_mb(e, c): i64 {
     var state = load64(load64(e + VP8E_WHOLE) + VP8F_STATE);
     var chroma = c + (2 * VP8C_SIZE);
     store64(e + VP8E_KEEPJ, VP8ENC_MOST);
+    store64(s + VP8ES_ME + VP8ME_NUMBER, load64(s + VP8ES_ME + VP8ME_NUMBER) + 1);
     vp8_enc_p_whole(e, c);
     var has = load64(c + VP8C_HAS) | load64(chroma + VP8C_HAS);
     if ((has != 0) && ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_SPLIT) != 0)) { vp8_enc_p_split(e, c); }
