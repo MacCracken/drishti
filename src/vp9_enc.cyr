@@ -72,6 +72,7 @@ enum Vp9EncConst {
     VP9ENC_SUBMODES = 5;                      # of one of its 4x4, 4x8 or 8x4,
     VP9ENC_UVMODES  = 3;                      # and of its chroma
     VP9ENC_ROUND  = 48;                       # the quantizer's rounding, 1/128 of a step: three eighths
+    VP9ENC_ENOUGH = 6;                        # how much error is no reason to divide a square: vp9_enc_settled
     VP9ENC_LAMBDA = 80;                       # lambda in 1/65536 of the squared factor
     VP9ENC_MOST   = 4611686018427387904;      # 2^62: no candidate yet
     VP9ENC_SB     = 13056;                    # the bytes that a superblock's levels take at most: 6144 of them, and
@@ -1050,15 +1051,37 @@ fn vp9_enc_parts(e, r, c, log, how, say, limit): i64 {
     store64(e + VP9E_RATE, rate);
     return all;
 }
-# Whether the square of 1 << log 8x8 a side, which has just been tried as one block, need not be divided: it is an inter
-# block without residue whose error is next to nothing
-fn vp9_enc_settled(e, log): i64 {
+# Whether the square, which has just been tried as one block, need not be divided: it is an inter block without residue,
+# and in none of its 8x8 is the error of a plane more than VP9ENC_ENOUGH / 8192 of the squared factor for each sample
+fn vp9_enc_settled(e): i64 {
     var t = load64(e + VP9E_TILE);
     var m = load64(t + VP9TL_MI);
     if ((load8(m + VP9MI_REF) == 0) || (load8(m + VP9MI_SKIP) == 0)) { return 0; }
     if ((load64(e + VP9E_DECIDE) & VP9ENC_DECIDE_FULL) != 0) { return 0; }
+    var j = load64(e + VP9E_SCR) + VP9ES_JOB;
     var f = load32(t + VP9TL_FACTORS + 4);
-    return (load64(e + VP9E_SSE) * 8192) <= (f * f * (96 << (2 * log)));
+    var plane = 0;
+    var n = 2;                                # (an 8x8's side in the plane, in fours of samples)
+    while (plane < 3) {
+        vp9_enc_job(e, plane, 0);
+        var ps = load64(j + VP9J_PS);
+        var fs = load64(j + VP9J_FS);
+        var most = (f * f * VP9ENC_ENOUGH * n * n) >> 9;
+        var y = 0;
+        while (y < load64(j + VP9J_YS)) {
+            var p = load64(j + VP9J_P) + (y * 4 * ps);
+            var q = load64(j + VP9J_F) + (y * 4 * fs);
+            var x = 0;
+            while (x < load64(j + VP9J_XS)) {
+                if (dr_sse(p + (x * 8), ps, q + (x * 8), fs, n * 4, n * 4) > most) { return 0; }
+                x = x + n;
+            }
+            y = y + n;
+        }
+        n = 1;
+        plane = plane + 1;
+    }
+    return 1;
 }
 # The square at r, c of 1 << log 8x8 a side: the best way to divide it (6.4.3), as vp9_enc_block has it
 fn vp9_enc_square(e, r, c, log, limit): i64 {
@@ -1114,7 +1137,7 @@ fn vp9_enc_square(e, r, c, log, limit): i64 {
                 end = lev + len;
                 if (ways != 0) { vp9_enc_keep(e, r, c, log, 0); }
             }
-            if ((how == 0) && (cost != VP9ENC_MOST)) { if (vp9_enc_settled(e, log) != 0) { ways = 0; } }
+            if ((how == 0) && (cost != VP9ENC_MOST)) { if (vp9_enc_settled(e) != 0) { ways = 0; } }
             if (ways != 0) { vp9_enc_context(e, r, c, 1 << log, &was, 1); }
         }
         i = i + 1;

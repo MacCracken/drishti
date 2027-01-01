@@ -39,6 +39,7 @@ PART, SUB, TX, YMODE, UVMODE, LOOP, INTER, FULL = 1, 2, 4, 8, 16, 32, 64, 256
 SCENE, ALL = 512, 639
 YMODES, SUBMODES, UVMODES, ROUND, LAMBDA = 4, 5, 3, 48, 80
 VECTORS, GOLDEN, PARTS, OWN, FINE = 2, 4, 12, 10, 200
+ENOUGH = 6   # of 8192: how much of the squared factor a sample's squared error may be where a square is not divided
 HEX, AROUND, LONG = 16, 2, 16376   # the search's
 MOST = 1 << 62
 WHOLE, HALVES, BESIDE, FOUR = range(4)
@@ -769,10 +770,18 @@ class Encoder:
         guess = self.guesses(m, (0,), min(self.largest(m.size), self.tx_mode, 3))
         return min(guess) * 2048 <= seems * OWN
 
-    def settled(self, log, d):
-        """whether a square that is one block without residue, its error next to nothing, need not be divided"""
+    def settled(self, log):
+        """whether a square that is one block without residue, its error small in each 8x8 and plane, need not be divided"""
         m = self.blocks[-1]
-        return m.ref[0] > ref.INTRA and m.skip and not self.decide & FULL and d * 8192 <= self.ac * self.ac * (96 << 2 * log)
+        if m.ref[0] <= ref.INTRA or not m.skip or self.decide & FULL:
+            return False
+        most = self.ac * self.ac * ENOUGH
+        for p, n in ((0, 8), (1, 4), (2, 4)):
+            for y in range(m.row * n, min(self.rows, m.row + (1 << log)) * n, n):
+                for x in range(m.col * n, min(self.cols, m.col + (1 << log)) * n, n):
+                    if sse([r[x:x + n] for r in self.rec[p][y:y + n]], [r[x:x + n] for r in self.src[p][y:y + n]]) * 8192 > most * n * n:
+                        return False
+        return True
 
     def block(self, r, c, size, limit):
         """J, D and R of the block, which is in place; or None"""
@@ -845,7 +854,7 @@ class Encoder:
             if got:
                 limit = got[0]
                 best = got, self.state(r, c, n, True)
-                if how == WHOLE and self.settled(log, got[1]):
+                if how == WHOLE and self.settled(log):
                     break
         if not best:
             self.restore(r, c, before)
