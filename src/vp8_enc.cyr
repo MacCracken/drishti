@@ -46,8 +46,10 @@
 # many megapixels can pass. Such a frame is coded again: with one token partition, whose size nothing says, where it
 # was one of those; where it was the first one, which holds modes and vectors, with each of its bits weighing four
 # times what it did, until it fits. So the modes become plainer, and the coefficients stay what the index makes them.
-# At the last weight one bit of the first partition outweighs all that a macroblock can gain by it, and the largest
-# picture there is fits.
+# At the last weight one bit of the first partition outweighs all that a macroblock can gain by it. That is not enough
+# for a key frame of more than some 950,000 macroblocks: DC_PRED for luma and chroma takes 3.42 bits, and where half of
+# them have no coefficients the flags that say so one more, but 2^19 - 1 bytes are 4 bits for each of the largest
+# picture's 2^20. So at last these flags go (mb_no_skip_coeff 0, 9.11), and the largest picture there is fits.
 #
 # MEMORY (ADR 0003): the records, the levels and the tables are kept, with the decoder's frames out of its pool; what
 # one call works with and what it returns is of its own arena, which the next call takes again.
@@ -65,7 +67,8 @@ enum Vp8EncConst {
     VP8ENC_ROUND  = 43;                       # the quantizer's rounding, 1/128 of a step: a third
     VP8ENC_LAMBDA = 74;                       # lambda in 1/4096 of the squared factor
     VP8ENC_MOST   = 4611686018427387904;      # 2^62: no candidate yet
-    VP8ENC_DEAR   = 65536;                    # the most that a bit of the first partition weighs, 1 one of a token's
+    # the most that a bit of the first partition weighs, 1 one of a token's, while that partition says who is skipped
+    VP8ENC_DEAR   = 65536;
     VP8ENC_KINDS  = 7;                        # the kinds of macroblock vp8_encoder_mbs counts
     VP8ENC_KEY_FINE = 43691;                  # with a target: how much finer a key frame is, log2 of the step, Q16
     VP8ENC_RC_FIXED = 0;                      # vp8_encoder_set_rc: every frame at the encoder's index (the default),
@@ -884,7 +887,7 @@ fn vp8_enc_header(e, key, parts): i64 {
     store64(s + VP8S_Q, load64(e + VP8E_LASTQ));
     store64(s + VP8S_KEEP, 1);
     store64(s + VP8S_NEW_LAST, 1);
-    store64(s + VP8S_SKIP, 1);
+    store64(s + VP8S_SKIP, load64(e + VP8E_DEAR) <= VP8ENC_DEAR);
     store64(s + VP8S_COPY_GF, 0);
     store64(s + VP8S_COPY_ARF, 0);
     if (key == 0) {
@@ -894,6 +897,7 @@ fn vp8_enc_header(e, key, parts): i64 {
         store64(s + VP8S_NEW_ARF, 0);
         store64(s + VP8S_COPY_ARF, 2 * (golden && (load64(e + VP8E_REFS) > 2)));
         store64(s + VP8S_P_SKIP, load64(e + VP8E_EST));
+        if (load64(s + VP8S_SKIP) == 0) { store64(s + VP8S_P_SKIP, 128); }   # (so that it makes no difference)
         store64(s + VP8S_P_INTRA, load64(e + VP8E_EST + 8));
         store64(s + VP8S_P_LAST, load64(e + VP8E_EST + 16));
         store64(s + VP8S_P_GF, load64(e + VP8E_EST + 24));
@@ -985,10 +989,12 @@ fn vp8_enc_coded(e, key, q, bare, out, out_len): i64 {
     store64(e + VP8E_BARE, bare);
     store64(e + VP8E_DEAR, 1);
     var err = vp8_enc_attempt(e, key, parts, out, out_len);
-    while ((err == DR_ERR_OVERSIZE) && (load64(e + VP8E_DEAR) < VP8ENC_DEAR)) {
-        if (load64(load64(e + VP8E_WHOLE) + VP8F_LONG) == 0) { store64(e + VP8E_DEAR, load64(e + VP8E_DEAR) << 2); }
-        elif (parts > 1) { parts = 1; }
-        else { return err; }   # (one that no size limits is too long for memory)
+    while (err == DR_ERR_OVERSIZE) {
+        if (load64(load64(e + VP8E_WHOLE) + VP8F_LONG) != 0) {
+            if (parts == 1) { return err; }   # (one that no size limits is too long for memory)
+            parts = 1;
+        } elif (load64(e + VP8E_DEAR) > VP8ENC_DEAR) { return err; }
+        else { store64(e + VP8E_DEAR, load64(e + VP8E_DEAR) << 2); }
         err = vp8_enc_attempt(e, key, parts, out, out_len);
     }
     return err;

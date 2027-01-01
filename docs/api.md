@@ -700,8 +700,9 @@ told one reference (`vp8_encoder_set_refs`) and a loop filter's level, takes two
 **What it does not do** yet: frames that are not shown (altref pictures out of what is to come), segments, a lookahead, threads; [all of it](development/after-v1.md#vp8-and-vp9). The colour space and how a player is to scale
 the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take; a failure while a picture is coded is sticky. A frame whose first partition would be longer than its size can say (2^19 - 1
-bytes: tens of megapixels at a low index) is coded again with plainer modes until it is not, and one with a token partition too long
-(2^24 - 1 bytes) in one token partition; its coefficients stay as fine as the index says.
+bytes: tens of megapixels at a low index) is coded again with plainer modes until it is not, a key frame at last without the flags that
+say which macroblocks have no coefficients, and one with a token partition too long (2^24 - 1 bytes) in one token partition; its
+coefficients stay as fine as the index says. So every size there is can be coded.
 
 ## Decoding VP9 (`src/vp9_dec.cyr`)
 

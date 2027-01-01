@@ -632,6 +632,53 @@ fn long_ones() {
     return 0;
 }
 
+# The largest picture, 16383 x 16383, has 2^20 macroblocks, and 2^19 - 1 bytes of first partition are four bits each.
+# So of 1,024 macroblocks, half of them with coefficients, drawn: as many bits are not enough for a key frame, whatever
+# a bit weighs, while it says who is skipped; nor with two token partitions of which one is too long besides
+fn four_bits() {
+    test_group("four bits of first partition a macroblock");
+    var err = 0;
+    var src = dr_frame_new(512, 512, 3, 1, 1, 8, 0, &err);
+    dr_frame_fill(src, 0, 128);
+    dr_frame_fill(src, 1, 128);
+    dr_frame_fill(src, 2, 128);
+    var i = 0;
+    while (i < (512 * 512)) {
+        var x = i & 511;
+        var y = i >> 9;
+        var v = 90 + (76 * (((x >> 3) + (y >> 3)) & 1));                  # (four quarters)
+        if ((mix(x >> 4, y >> 4, 7) & 1) != 0) { dr_frame_set(src, 0, x, y, v); }
+        i = i + 1;
+    }
+    var got = 0;
+    i = 0;
+    while (i < 3) {
+        var e = vp8_encoder_new(127, VP8ENC_DECIDE_P * (i == 1), &err);
+        var w = load64(e + VP8E_WHOLE);
+        store64(w + VP8F_FIRST, 512);
+        if (i == 2) { vp8_encoder_set_partitions(e, 2); store64(w + VP8F_TOKENS, 600); }
+        var k = 0;
+        while (k < 2) {
+            var len = 0;
+            var rec = 0;
+            var out = vp8_encoder_encode(e, src, &len, &rec, &err);
+            if (out != 0) {
+                if (k == 0) { vp8_decoder_reset(Dec); }
+                var f = vp8_decoder_decode(Dec, out, len, &err);
+                if (f != 0) { got = got + (seen(7, f) == seen(7, rec)); }
+                var s = load64(Dec + VP8D_STATE);
+                got = got + (100 * (load64(s + VP8S_SKIP) == 0)) + (10000 * (load64(s + VP8S_PARTS) == 1));
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(got % 100, 6, "six pictures, each as the encoder has it");
+    assert_eq((got / 100) % 100, 5, "five key frames that do not say who is skipped, and an inter frame that may");
+    assert_eq(got / 10000, 6, "...in one token partition");
+    return 0;
+}
+
 # What an encoder keeps is taken by the time that each of its references is another picture: behind the largest frame
 # it codes it takes no more, and what it has is bounded by the picture. In a caller's allocation scope all of it is
 # the scope's
@@ -753,6 +800,7 @@ fn main() {
     refusals();
     defaults();
     long_ones();
+    four_bits();
     odds();
     beyond();
     memory();
