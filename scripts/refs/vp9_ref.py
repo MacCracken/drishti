@@ -190,6 +190,7 @@ class Refused(Exception):
 
 PADDING = 'padding that is not zero'
 NO_PROBS = 'probabilities that are not there'
+ABSENT = {NO_PROBS, 'a reference that is not there', 'no frame to show'}   # what a frame asks for from before the one that reading began with
 MOST = 1 << 18   # samples of a damaged frame that is read here
 
 
@@ -1864,8 +1865,9 @@ def begins(f):
 
 def outcomes(data, tables, pictures=None, most=MOST):
     """of each frame of an IVF file of damaged ones what a decoder is to do that conceals nothing: its lines; or ('passed', None) for
-    one that needs a frame before it where none was read (an intra-only one too, by a context that no frame saved), or ('refused', why),
-    and then the ones up to the next that needs none are passed"""
+    one that needs a frame before it where none was read (an intra-only one too, by a context that no frame saved; and one behind such a one
+    that reading began with, for a key frame leaves nothing to ask for), or ('refused', why), and then the ones up to the next that needs
+    none are passed"""
     s, on, n = Stream(tables, pictures), False, 0
     for chunk in chunks(data):
         frames = superframe(chunk)
@@ -1882,8 +1884,9 @@ def outcomes(data, tables, pictures=None, most=MOST):
                     yield 'read', one_frame(s, f, n)
                     on = True
                 except Refused as x:
-                    yield ('passed', None) if str(x) == NO_PROBS and not on else ('refused', str(x))
-                    s, on = Stream(tables, pictures), False
+                    yield ('passed', None) if str(x) in ABSENT else ('refused', str(x))
+                    if str(x) != 'no frame to show':   # (without which nothing else is missing)
+                        s, on = Stream(tables, pictures), False
             n += 1
 
 

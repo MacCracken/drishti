@@ -443,7 +443,11 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
     in the 16 small streams of `tests/vp9/seeds`, any bit of a stream as likely as another, 90% are refused with it and
     42% without, where most of the others give other data without a word; with any frame as likely as another, 82% and
     49% (0.11.1's review). What a hardware encoder leaves there nobody here has seen (`vbool_dec_rest_is_zero` has the two
-    places where it is asked);
+    places where it is asked). But libvpx would tell its makers, if not at once: of 60 drawn streams of 298 frames, their tiles
+    cut at the last byte that a bool touches, it reads 20 whole with one byte of 0x80 behind each tile, and 8 with three of 0x55
+    (0.11.10's audit). In the compressed header and the other tiles nobody would. Should such a stream turn up, two bytes spared there would
+    cost little: of single bits turned in ten frames each of 12 of libvpx's streams 99.4% would be refused and not 99.8%, in the 16 small
+    ones 86% and not 90%;
   - a chunk whose last byte looks like the end of a superframe index, without one, is one frame (B.4), although no frame
     should end so (9.2.3). libvpx refuses the chunk and ffmpeg gave no picture of it;
   - an index that gives a frame no bytes, or more than are before it, is refused, all of the chunk; libvpx decodes the

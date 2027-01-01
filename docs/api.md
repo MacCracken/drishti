@@ -723,7 +723,7 @@ while ((r != 0) && (dr_ivf_next_frame(r, &chunk, &chunk_len, &pts) == DR_OK)) {
 | function | |
 |---|---|
 | `vp9_decoder_new()` | a streaming decoder, or 0 when memory runs out |
-| `vp9_decoder_decode(dec, buf, len, &err)` | one chunk, whole, as an IVF frame or a WebM or Matroska block holds it: a frame, or several with an index behind them (a superframe, Annex B). Its picture, or 0. 0 with `DR_OK` is a chunk that shows none (an altref picture by itself, which later ones refer to: pass over it, whatever time its packet has), or one of no bytes: go on showing a copy of the picture before it (`dr_frame_clone`, `dr_frame_copy`), whose place this call may have taken. 0 with `VP9_ERR_NO_KEY_FRAME` (77) is a chunk that came before any frame a decode can begin with: it is passed over and nothing stops, so a decode may begin anywhere. Any other error stops the decoder, and every later call says it again until a reset. The picture has 8, 10 or 12 bits (`dr_frame_bit_depth`) and the stream's chroma format (`dr_frame_subx`, `_suby`), and is valid until the next `vp9_decoder_decode` or `vp9_decoder_reset`; read it, do not write to it: later pictures are predicted from its samples |
+| `vp9_decoder_decode(dec, buf, len, &err)` | one chunk, whole, as an IVF frame or a WebM or Matroska block holds it: a frame, or several with an index behind them (a superframe, Annex B). Its picture, or 0. 0 with `DR_OK` is a chunk that shows none (an altref picture by itself, which later ones refer to: pass over it, whatever time its packet has), or one of no bytes: go on showing a copy of the picture before it (`dr_frame_clone`, `dr_frame_copy`), whose place this call may have taken. 0 with `VP9_ERR_NO_KEY_FRAME` (77) is a chunk that came before any frame a decode can begin with: it is passed over and nothing stops, so a decode may begin anywhere. So is one that asks for a picture or probabilities from before the intra-only frame that reading began with, and what follows it up to the next such beginning (0.11.10; until then an error). Any other error stops the decoder, and every later call says it again until a reset. The picture has 8, 10 or 12 bits (`dr_frame_bit_depth`) and the stream's chroma format (`dr_frame_subx`, `_suby`), and is valid until the next `vp9_decoder_decode` or `vp9_decoder_reset`; read it, do not write to it: later pictures are predicted from its samples |
 | `vp9_decoder_reset(dec)` | go on behind an error, or seek: the pictures and the probabilities are forgotten, and what comes is passed over (`VP9_ERR_NO_KEY_FRAME`) up to the next key frame, or intra-only frame that begins its probabilities anew, as each one does that libvpx's encoder writes. Another intra-only frame is read by probabilities that a lost frame may have changed: libvpx goes on at it all the same, and shows what comes of it; drishti waits (0.11.4). An intra-only frame whose header is wrong is an error all the same. Memory and the size limit stay |
 | `vp9_decoder_err(dec)`, `vp9_err_name(e)` | what stopped it, `DR_OK` for nothing; and an error in words |
 | `vp9_decoder_key_frame(dec)` | 1 when there was a key frame in the chunk decoded last: a decode can begin at it. Of one not decoded yet its first byte `b` says it: `(b & 12) == 0` for a key frame, and in profile 3, where `(b & 48) == 48`, `(b & 6) == 0` |
@@ -740,10 +740,12 @@ bytes it has. Without the index a chunk is one frame (B.4): layers put behind on
 `VP9_ERR_BAD_BOOLS` here, where libvpx finds them all the same. Give them one by one, too.
 
 What stops the decoder: `DR_ERR_TRUNCATED` for a frame cut short, or an index of a superframe that lies; `VP9_ERR_BAD_BOOLS` (81) for
-entropy coded data that do not end as they must, which is what most damage comes to; `VP9_ERR_NO_REF` (78) and `VP9_ERR_BAD_REF`
-(79) for a reference that is not there, or has another format or a size that cannot be scaled to; `VP9_ERR_NO_PROBS` (80);
+entropy coded data that do not end as they must, which is what most damage comes to; `VP9_ERR_BAD_REF` (79) for a reference that has
+another format, or a size that cannot be scaled to;
 `VP9_ERR_BAD_BLOCK` (82), `VP9_ERR_BAD_MV` (83); `VP9_ERR_BAD_MARKER` (75), `VP9_ERR_BAD_SYNC` (76), `DR_ERR_BAD_HEADER`,
-`DR_ERR_FORBIDDEN_BIT`; `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. In one thing drishti
+`DR_ERR_FORBIDDEN_BIT`; `DR_ERR_OVERSIZE`, `DR_ERR_OOM`, and `DR_ERR_BOUNDS` for a length below 0 or no buffer. (`VP9_ERR_NO_REF`, 78, and
+`VP9_ERR_NO_PROBS`, 80, for a picture or probabilities that no frame left, do not come out: they are 77 here, for only behind an intra-only frame that
+reading began with can they be.) In one thing drishti
 is stricter than libvpx and ffmpeg: nothing but zeros may stand behind the entropy coded data, as the standard has it (9.2.3,
 [`docs/sources.md`](sources.md)).
 

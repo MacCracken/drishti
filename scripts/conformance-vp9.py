@@ -126,8 +126,8 @@ FAR = {"('tiles', %d, %d)" % (c, r) for c in (5, 6) for r in (0, 1, 2)} | {"('ca
 CODES = {'the header ends early': (1,), 'a compressed header that ends early': (1,), 'a tile that ends early': (1,), 'bools behind the end': (1,), 'index': (1,),
          'reserved_zero': (3,), 'something behind a frame that is shown again': (3,), '4:2:0 in profile 1 or 3, or reserved_zero': (3, 6),
          'RGB in profile 0 or 2': (6,), 'header_size_in_bytes': (6,), 'tile_cols_log2': (6,), 'frame_marker': (75,), 'frame_sync_code': (76,),
-         'no frame to show': (78,), 'a reference that is not there': (78,), 'no reference of a size that can be scaled': (79,), 'a reference of another format': (79,),
-         ref.NO_PROBS: (80,), 'a block whose chroma has no size': (1, 82), 'a small block in a segment that is skipped': (1, 82),
+         'no reference of a size that can be scaled': (79,), 'a reference of another format': (79,),
+         'a block whose chroma has no size': (1, 82), 'a small block in a segment that is skipped': (1, 82),
          'a block that refers to a frame whose size cannot be scaled': (1, 79), 'a vector out of its range': (1, 83)}
 
 
