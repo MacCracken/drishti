@@ -1067,23 +1067,29 @@ DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, m
 
 
 class Coded:
-    """a frame that is to be: which picture, whether it is shown, a key frame, its quantizer index, its references' slots and those it goes into"""
-    def __init__(self, picture, show, key, q, index, refresh):
-        self.picture, self.show, self.key, self.q, self.index, self.refresh = picture, show, key, q, index, refresh
+    """a frame that is to be: which picture, whether it is shown, a key frame, its quantizer index, its references' slots and those it goes into; again: whether
+    it is no more than the last picture, shown again"""
+    def __init__(self, picture, show, key, q, index, refresh, again=False):
+        self.picture, self.show, self.key, self.q, self.index, self.refresh, self.again = picture, show, key, q, index, refresh, again
 
 
 def plan(k, pictures):
-    """the frames that the settings ask for, in the order they are coded"""
+    """the frames that the settings ask for, in the order they are coded. Of a stream with a target k has, too: qs, of each picture its frame's index and that of the
+    one ahead of its turn; bares, the pictures that are the one before shown again; drops, those with which a frame ahead of its turn was left out"""
     out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
     for n in range(pictures):
-        q = (k['q'] + n * k['qstep']) % 256
+        q, early = k['qs'][n] if 'qs' in k else ((k['q'] + n * k['qstep']) % 256, k['aheadq'])
         if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint']:
             out.append(Coded(n, 1, True, q, [0, 0, 0], 255))
             since, age, gold, slot, left = 1, 1, 1, False, -1
             continue
-        if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 and min(k['ahead'] - 1, pictures - 1 - n) > 0:
+        if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 and min(k['ahead'] - 1, pictures - 1 - n) > 0 and n not in k.get('drops', ()):
             slot, left = True, min(k['ahead'] - 1, pictures - 1 - n)
-            out.append(Coded(n + left, 0, False, k['aheadq'] if k['aheadq'] >= 0 else q, [0, gold, 3 - gold], 8))
+            out.append(Coded(n + left, 0, False, early if early >= 0 else q, [0, gold, 3 - gold], 8))
+        if n in k.get('bares', ()):
+            out.append(Coded(n, 1, False, q, None, 0, True))
+            since, age, left = since + 1, age + 1, left - 1
+            continue
         index, refresh = [0, gold, 3 if slot else 3 - gold], 1
         if age >= GOLDEN and left <= 0:
             age, gold, slot = 0, 3 - gold, False
@@ -1116,6 +1122,10 @@ def headers(stream, w, h, sets, tables=None):
     if [len(v) for v in chunks] != [len(v) for v in together(order)]:
         raise Wrong('its chunks have %s frames' % [len(v) for v in chunks])
     for n, (f, c) in enumerate(zip([f for v in chunks for f in v], order), 1):
+        if c.again:
+            if f != b'\x88':
+                raise Wrong('frame %d, which is the last picture again: %s' % (n - 1, f[:4].hex()))
+            continue
         s.uncompressed_header(ref.Bits(f))
         key, index, refresh, q = c.key, c.index, c.refresh, c.q
         for i in range(8):
@@ -1147,6 +1157,11 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None):
         w, h = s.w, s.h
         if not n:
             headers(stream, w, h, sets, s.t)
+        if c.again:
+            if recon is not None and recon[seen * size:(seen + 1) * size] != recon[(seen - 1) * size:seen * size]:
+                raise Wrong('frame %d: the picture shown again is another one' % n)
+            n, seen = n + 1, seen + 1
+            continue
         try:
             q, key = c.q, c.key
             hints = [(0, 0)] * 4 if key else hints

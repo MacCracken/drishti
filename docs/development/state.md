@@ -2516,7 +2516,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (119 `[lib]` modules, in `[lib]` dependency order)
+## Source (121 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2619,6 +2619,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp8_write.cyr` | `vp8_` (`Vp8Put`, `Vp8Whole`) | what the decoder reads, written (0.11.5): a frame's header, its macroblocks' modes and vectors, its tokens; the same walk weighs them, counts them by their probabilities, or writes them |
 | `src/vp8_ftx.cyr` | `vp8_` (`Vp8Quant`) | the forward transforms, derived from the RFC's inverse ones (`scripts/refs/vp8_fwd_ref.py`), and the quantizer (0.11.5) |
 | `src/vp8_me.cyr` | `vp8_` (`Vp8Me`) | motion search (0.11.5): whole samples by differences, then halves and quarters by the transformed differences of what a decoder predicts |
+| `src/vp8_rate.cyr` | `vp8_` (`vp8_rate_*`) | what is VP8's of the rate controller (0.11.8): the steps of its indices, and the model of its encoder's rate curves |
 | `src/vp8_enc.cyr` | `vp8_` (`vp8_encoder_*`) | the encoder (0.11.5): a picture in, a frame out; the macroblocks of a key frame, what tokens cost, the probabilities worth sending, the filter's level |
 | `src/vp8_enc_p.cyr` | `vp8_` | a macroblock of an inter frame (0.11.5): by one vector or several, from up to three pictures, or an intra one; skipped or not |
 | `src/vp9.cyr` | `vp9_` | the front of the uncompressed header (6.2 to 6.2.4): what a frame says of the stream without the one before it |
@@ -2637,6 +2638,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_write.cyr` | `vp9_` (`Vp9Put`, `Vp9Whole`) | what the decoder reads, written (0.11.6): both headers, tiles, partitions, blocks and tokens of a frame; the same walk weighs them and counts them as the decoder does |
 | `src/vp9_ftx.cyr` | `vp9_` (`Vp9Quant`) | the forward transforms, derived from the standard's inverse ones (`scripts/refs/vp9_fwd_ref.py`), the quantizer, and whether a decoder has room for what comes of it (`vp9_fits`; 0.11.6) |
 | `src/vp9_me.cyr` | `vp9_` (`Vp9Me`, `Vp9MvCost`) | motion estimation (0.11.7): the vector of a luma block into another picture, whole samples by plain differences, parts by transformed ones, and what a vector costs |
+| `src/vp9_rate.cyr` | `vp9_` (`vp9_rate_*`) | what is VP9's of the rate controller (0.11.8): the steps of its indices, and the model of its encoder's rate curves |
 | `src/vp9_enc.cyr` | `vp9_` (`vp9_encoder_*`) | the encoder (0.11.6): a picture in, a frame out; how a superblock is divided, transform sizes and modes, what tokens cost, the probabilities worth sending, the filter's level |
 | `src/vp9_enc_p.cyr` | `vp9_` (`vp9_encoder_*`'s inter frames) | the blocks of an inter frame (0.11.7): which picture and which vector, the filter, the residue or none, or an intra block; which pictures are kept to refer to |
 

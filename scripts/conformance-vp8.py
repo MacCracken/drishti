@@ -34,6 +34,11 @@ SECTIONS:
            encoder's reconstruction, picture for picture; the small ones are judged choice by choice too (scripts/refs/vp8_enc_ref.py: whether it
            chose what costs least, and found each vector that its search has to find); each frame's header has what was asked for; and the
            encoder's memory is bounded. Between them the clips have every kind of macroblock and of frame there is (`enc-all`).
+  rate     its rate control (0.11.8): streams with a target, in every mode, of ffmpeg's sources and of footage out of the 62, judged as enc's
+           are; and the index of every frame, the trial, and each attempt that was given up are those that a second controller comes to
+           over the stream's own sizes (scripts/refs/vpx_rate_ref.py); the same pictures at the same indices, with no target, are the
+           same bytes; the bits are the target's, or the index is the last there is on the way to it; and no buffer runs dry but for a
+           key frame. `rate-model`: the model is the fit of the measured curves, and the steps are the RFC's.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -43,7 +48,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
@@ -76,6 +81,7 @@ ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
 choices = load('vp8_enc_ref', 'scripts', 'refs', 'vp8_enc_ref.py')
+rates = load('vpx_rate_ref', 'scripts', 'refs', 'vpx_rate_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp8-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp8', 'seeds')
 VDIR = os.path.join(ROOT, 'build', 'vpx-vectors')
@@ -84,7 +90,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 52}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 52, 'rate': 14}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -488,50 +494,71 @@ def owns():
     return out
 
 
+def coded(c, wd, tables, asked):
+    """the clip c through drishti's encoder, judged by all three decoders: ( the stream, its reconstruction, the source's path, what the driver said,
+    its SUMMARY ), or what is wrong. What a decoder makes of it is the encoder's own reconstruction, to every one of them"""
+    at = os.path.join(wd, 'enc')
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(os.path.join(at, 'build'))
+    files = {x: os.path.join(at, 'build', 'vp8-enc' + x) for x in ('.yuv', '.cfg', '.ivf', '-recon.yuv')}
+    of = ['-i', os.path.join(VDIR, c.source)] if c.source.endswith('.ivf') else ['-f', 'lavfi', '-i', c.source]
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y'] + of + ['-vf', 'scale=%d:%d,format=yuv420p' % (c.w, c.h), '-frames:v', str(c.frames), '-f', 'rawvideo',
+                        files['.yuv']], stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+    size = c.w * c.h + 2 * ((c.w + 1) // 2) * ((c.h + 1) // 2)
+    if r.returncode or os.path.getsize(files['.yuv']) != size * c.frames:
+        return 'cannot judge: ffmpeg makes no clip %s' % c
+    r, last, got = driver(at, c, c.sets)
+    if r.returncode or not last.startswith('SUMMARY frames=%d ' % c.frames):
+        return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
+    # what is kept is bounded by the picture (22 bytes a luma sample of whole macroblocks), what a call works with by the frame it makes, and by
+    # those it made on the way there
+    most = 22 * 256 * ((c.w + 15) // 16) * ((c.h + 15) // 16) + 10 * got['largest'] + (1 << 19)
+    if got['taken'] > most + sum(int(b) for b in re.findall(r'^(?:TRIAL|GAVE) \d+ \d+ (\d+)$', r.stdout, re.M)):
+        return '%s: it took %d bytes of memory, and %d are the most' % (c, got['taken'], most)
+    with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:
+        stream, recon = f.read(), g.read()
+    want = [hashlib.md5(recon[i:i + size]).hexdigest() for i in range(0, len(recon), size)]
+    said, why = driven(PROG_BOOLS, wd, stream)
+    if said is None:
+        return '%s: %s' % (c, why)
+    if said[1] != want or len(want) != c.frames:
+        return "%s: drishti's decoder has %d pictures, the encoder %d, the first other one %s" % (c, len(said[1]), len(want), [i for i, (a, b) in enumerate(zip(said[1], want)) if a != b][:1])
+    why = judged(wd, stream, (), said, asked)
+    return '%s: %s' % (c, why) if why else (stream, recon, files['.yuv'], r.stdout, got)
+
+
+def driver(at, c, sets):
+    """the encoder's driver over the clip that is there, set so: how it ended, its last line, and that line's numbers"""
+    with open(os.path.join(at, 'build', 'vp8-enc.cfg'), 'w') as f:
+        f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, ' '.join('%s=%d' % x for x in sets.items())))
+    r = subprocess.run([PROG_ENC], cwd=at, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    last = (r.stdout.strip().splitlines() or [''])[-1]
+    return r, last, {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
+
+
+def weighed(c, sets, tables, stream, recon, yuv, said):
+    """whether each setting has done what it says, and, where the clip is small enough, each choice is the one that costs least: how many macroblocks
+    were judged; or Wrong"""
+    if choices.headers(stream, c.w, c.h, sets, tables) != c.frames:
+        raise choices.Wrong('other frames in the stream')
+    if not c.judged():
+        return 0
+    with open(yuv, 'rb') as f:
+        return choices.judge(stream, f.read(), sets, recon, tables, prices=choices.priced(said))
+
+
 def enc_case(v, wd):
-    """drishti's encoder over the clips: what a decoder makes of each is the encoder's own reconstruction, to every one of them"""
+    """drishti's encoder over the clips"""
     tables, asked, tot, small = ref.Tables(), {'libvpx': 0, 'ffmpeg': 0}, {}, 0
     for c in v.clips:
-        at = os.path.join(wd, 'enc')
-        shutil.rmtree(at, ignore_errors=True)
-        os.makedirs(os.path.join(at, 'build'))
-        files = {x: os.path.join(at, 'build', 'vp8-enc' + x) for x in ('.yuv', '.cfg', '.ivf', '-recon.yuv')}
-        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', c.source, '-vf', 'scale=%d:%d,format=yuv420p' % (c.w, c.h), '-frames:v', str(c.frames), '-f', 'rawvideo',
-                            files['.yuv']], stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
-        size = c.w * c.h + 2 * ((c.w + 1) // 2) * ((c.h + 1) // 2)
-        if r.returncode or os.path.getsize(files['.yuv']) != size * c.frames:
-            return 'cannot judge: ffmpeg makes no clip %s' % c
-        with open(files['.cfg'], 'w') as f:
-            f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, ' '.join('%s=%d' % x for x in c.sets.items())))
-        r = subprocess.run([PROG_ENC], cwd=at, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
-        last = (r.stdout.strip().splitlines() or [''])[-1]
-        got = {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
-        if r.returncode or not last.startswith('SUMMARY frames=%d ' % c.frames):
-            return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
-        # what is kept is bounded by the picture (22 bytes a luma sample of whole macroblocks), what a call works with by the frame it makes
-        most = 22 * 256 * ((c.w + 15) // 16) * ((c.h + 15) // 16) + 10 * got['largest'] + (1 << 19)
-        if got['taken'] > most:
-            return '%s: it took %d bytes of memory, and %d are the most' % (c, got['taken'], most)
-        with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:
-            stream, recon = f.read(), g.read()
-        want = [hashlib.md5(recon[i:i + size]).hexdigest() for i in range(0, len(recon), size)]
-        said, why = driven(PROG_BOOLS, wd, stream)
-        if said is None:
-            return '%s: %s' % (c, why)
-        if said[1] != want or len(want) != c.frames:
-            return "%s: drishti's decoder has %d pictures, the encoder %d, the first other one %s" % (c, len(said[1]), len(want), [i for i, (a, b) in enumerate(zip(said[1], want)) if a != b][:1])
-        why = judged(wd, stream, (), said, asked)
-        if why:
-            return '%s: %s' % (c, why)
-        prices = choices.priced(r.stdout)
-        if c.again and not prices:
+        made = coded(c, wd, tables, asked)
+        if isinstance(made, str):
+            return made
+        stream, recon, yuv, said, got = made
+        if c.again and not choices.priced(said):
             return '%s: it fits, and was to be too long' % c
-        try:   # (each setting has done what it says; and the choices)
-            if choices.headers(stream, c.w, c.h, c.sets, tables) != c.frames:
-                return '%s: other frames in the stream' % c
-            if c.judged():
-                with open(files['.yuv'], 'rb') as f:
-                    small += choices.judge(stream, f.read(), c.sets, recon, tables, prices=prices)
+        try:
+            small += weighed(c, c.sets, tables, stream, recon, yuv, said)
         except choices.Wrong as x:
             return '%s: %s' % (c, x)
         for k, n in got.items():
@@ -539,6 +566,127 @@ def enc_case(v, wd):
     with open(os.path.join(WORK, 'had-' + v.name), 'w') as f:   # (for `everything`)
         json.dump(dict(tot, judged=small), f)
     return True, '%d frames of %d clips, %d macroblocks judged' % (tot['frames'], len(v.clips), small)
+
+
+# ---- rate control
+
+VBR, CBR, CQ = 1, 2, 3                               # VP8ENC_RC_*
+FOOTAGE = 'vp80-00-comprehensive-001.ivf'            # a person who talks, 176 x 144, 29 pictures, out of the 62
+# the name, the source, its size, how many pictures; how far from the target the bits may be, in percent (None: the clip is there for something else);
+# and the settings
+RATES = [
+    ('footage-vbr', FOOTAGE, 176, 144, 29, 4, dict(bps=80000, told=1)),
+    ('footage-low', FOOTAGE, 176, 144, 29, 4, dict(bps=35000, told=1, parts=4)),
+    ('footage-high', FOOTAGE, 176, 144, 29, 4, dict(bps=180000, told=1, fpsn=30000, fpsd=1001)),
+    ('footage-untold', FOOTAGE, 176, 144, 29, None, dict(bps=60000, fpsn=25, keyint=11)),
+    ('footage-cbr', FOOTAGE, 176, 144, 29, 4, dict(bps=50000, told=1, rc=CBR, buf=500, init=300)),
+    ('footage-cq', FOOTAGE, 176, 144, 29, None, dict(bps=40000, rc=CQ, q=31, keyint=20)),
+    ('pan-keys', OWN_SOURCES[1], 160, 96, 12, 5, dict(bps=700000, told=1, decide=15)),
+    ('pattern-cbr', OWN_SOURCES[0], 176, 144, 40, 5, dict(bps=250000, told=1, rc=CBR, buf=250, init=250, version=1)),
+    ('late', FOOTAGE, 176, 144, 29, None, dict(bps=45000, q=10, **{'from': 9}, force=20)),
+    ('noise-dry', OWN_SOURCES[4], 96, 80, 24, None, dict(bps=60000, rc=CBR, buf=300, init=300, qmax=110)),
+    ('cut-again', "testsrc2=s={0}x{1}:r=30,geq=lum='if(lt(N,7),128,lum(X,Y))':cb='cb(X,Y)':cr='cr(X,Y)'", 64, 48, 12, None, dict(bps=40000, rc=CBR, buf=200, init=150, refs=1)),
+    ('small-dry', OWN_SOURCES[4], 48, 32, 8, None, dict(bps=30000, rc=CBR, buf=200, init=200, refs=2)),
+]
+
+
+class Rate(Own):
+    def __init__(self, name, source, w, h, frames, within, sets):
+        super().__init__(source.format(w, h), w, h, frames, **sets)
+        self.name, self.within, self.all = name, within, w * h * frames < 40000
+
+
+def rate_model(v, wd):
+    """the model and the steps"""
+    r = subprocess.run([sys.executable, os.path.join(ROOT, 'scripts', 'refs', 'vpx_rate_ref.py'), 'vp8'], capture_output=True, text=True, timeout=TIMEOUT)
+    if r.returncode:
+        return 'vpx_rate_ref.py: ' + r.stderr.strip()[-300:]
+    return (True, r.stdout.split('\n')[3]) if "the standard's" in r.stdout else 'cannot judge: the steps were not held to the RFC'
+
+
+def rate_case(c, wd):
+    if isinstance(c, Whole):
+        return rate_model(c, wd)
+    if c.source.endswith('.ivf') and not os.path.exists(os.path.join(VDIR, c.source)):
+        return 'skip: no %s (the section decode fetches it)' % c.source
+    made = coded(c, wd, ref.Tables(), {'libvpx': 0, 'ffmpeg': 0})
+    if isinstance(made, str):
+        return made
+    stream, recon, yuv, said, got = made
+    frames, s, sets = ref.ivf_frames(stream), ref.Stream(ref.Tables()), dict(c.sets)
+    shown = []
+    bares = [int(x) for x in re.findall(r'^BARE (\d+)$', said, re.M)]
+    for k, f in enumerate(frames):
+        key, at = not f[0] & 1, 3 if f[0] & 1 else 10
+        s.version = f[0] >> 1 & 7
+        s.header(ref.Reader(f[at:at + (int.from_bytes(f[:3], 'little') >> 5)], 0), key)
+        shown.append((s.q, len(f) * 8, k in bares, key))
+    trial = [tuple(map(int, x)) for x in re.findall(r'^TRIAL (\d+) (-?\d+) (\d+)$', said, re.M)]
+    gave = {}
+    for k, q, b in re.findall(r'^GAVE (\d+) (\d+) (\d+)$', said, re.M):
+        gave.setdefault(int(k), []).append((int(q), int(b)))
+    first, mode = sets.get('from', 0), sets.get('rc', VBR)
+    if len(trial) != 1 or trial[0][0] != first or not set(gave) <= set(range(first, len(shown))):
+        return 'the trials are %s, with picture %d there is to be one; attempts at %s' % (trial, first, sorted(gave))
+    num, den = sets.get('fpsn', 30), sets.get('fpsd', 1)
+    ctl = rates.Vp8Controller(c.w, c.h, sets['bps'], num, den, sets.get('qmin', 0), sets.get('qmax', 127), left=c.frames if sets.get('told') else 0,
+                              mode={VBR: rates.VBR, CBR: rates.CBR, CQ: rates.CQ}[mode], buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 30)).as_encoder(
+                                  1 if not sets.get('decide', 63) & 16 else sets.get('keyint', 0))
+    for q, _, _, key in shown[:first]:               # (at the encoder's own index, before the target)
+        if q != sets['q']:
+            return 'a frame at %d before there is a target, not at %d' % (q, sets['q'])
+        ctl.count(rates.KEY if key else rates.INTER)
+    why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key else rates.INTER, q, bits, bare, gave.get(k, []), 0) for k, (q, bits, bare, key) in enumerate(shown) if k >= first],
+                       trial[0][1:])
+    if why:
+        return 'the controller comes to something else: %s' % why
+    # the same pictures at the same indices: the same bytes, where none is bare
+    if not bares:
+        at = os.path.join(wd, 'enc')
+        with open(os.path.join(at, 'build', 'vp8-enc.q'), 'wb') as f:
+            f.write(bytes(x[0] for x in shown))
+        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1))
+        with open(os.path.join(at, 'build', 'vp8-enc.ivf'), 'rb') as f:
+            if r.returncode or f.read() != stream:
+                return 'coded at the same indices it is another stream: %s' % last
+    try:
+        small = weighed(c, dict(sets, qs=[x[0] for x in shown], bares=bares), ref.Tables(), stream, recon, yuv, said)
+    except choices.Wrong as x:
+        return str(x)
+    bits = [x[1] for x in shown]
+    share = sets['bps'] * den / num
+    off = 100 * (sum(bits[first:]) / (share * len(bits[first:])) - 1)
+    if c.within is not None and abs(off) > c.within:
+        return '%+.2f%% off the target, and %s%% are allowed' % (off, c.within)
+    dry = 0
+    if mode == CBR:
+        full = sets['bps'] * sets.get('init', 4000) // 1000
+        for q, b, bare, key in shown:
+            dry += b > full and not key and not bare
+            full = min(full - b + sets['bps'] * den // num, sets['bps'] * sets.get('buf', 6000) // 1000)
+        if dry:
+            return '%d frames took more than the buffer held' % dry
+    with open(os.path.join(WORK, 'had-' + c.name), 'w') as f:   # (for `all_rates`)
+        json.dump(dict(gave=sum(map(len, gave.values())), bare=len(bares), judged=small, modes=1 << mode), f)
+    return True, '%d frames at %d to %d, %+.2f%% off the target, %d attempts given up, %d bare, %d macroblocks judged' % (
+        len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, sum(map(len, gave.values())), len(bares), small)
+
+
+def all_rates(cases):
+    """whether the streams with a target had between them what a controller can do"""
+    had = []
+    for v in cases:
+        path = os.path.join(WORK, 'had-' + v.name)
+        if isinstance(v, Rate):
+            if not os.path.exists(path):
+                return 'rate', 'rate-all', 'REGRESSED', 'not all of them were judged'
+            with open(path) as f:
+                had.append(json.load(f))
+    gave, bare, small = (sum(x[k] for x in had) for k in ('gave', 'bare', 'judged'))
+    modes = [sum(x['modes'] == 1 << m for x in had) for m in (VBR, CBR, CQ)]
+    if gave - bare < 3 or bare < 3 or small < 100 or not all(modes):
+        return 'rate', 'rate-all', 'REGRESSED', '%d attempts given up, %d bare frames, %d macroblocks judged, modes %s' % (gave, bare, small, modes)
+    return 'rate', 'rate-all', 'MATCHED', '%d attempts given up, %d bare frames, %d macroblocks judged' % (gave, bare, small)
 
 
 def everything(cases):
@@ -717,9 +865,9 @@ def tables_case(v, wd):
 
 
 RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case,
-       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case}
+       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case}
 NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': (),
-        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc')}
+        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc'), 'rate': ('libvpx', 'ffmpeg', 'rfc')}
 
 
 def case(v, sec):
@@ -764,9 +912,9 @@ def main():
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
           'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns()}
+          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES]}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws + of['large'] + of['enc']:
+    for v in draws + of['large'] + of['enc'] + of['rate']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP8_CONF_JOBS', str(os.cpu_count() or 4))))
@@ -781,6 +929,9 @@ def main():
     if 'enc' in sections and re.search(only, 'enc-all'):
         ran = [r for r in results if r[0] == 'enc']
         results.append(('enc', 'enc-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else everything(of['enc']))
+    if 'rate' in sections and re.search(only, 'rate-all'):
+        ran = [r for r in results if r[0] == 'rate']
+        results.append(('rate', 'rate-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else all_rates(of['rate']))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP8_CONF_ONLY=' + only + (', ' + partial if partial else '')

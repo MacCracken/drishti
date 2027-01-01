@@ -128,8 +128,6 @@ enum DrRcOff {
     DRRC_QMIN   = 32;   # the range of quantizer indices the controller chooses in
     DRRC_QMAX   = 40;
     DRRC_LEFT   = 48;   # pictures still to come, the next one included (0: not known)
-    DRRC_S      = 56;   # 2 i64: the model's scale, of a key frame then of an inter frame (Q16 log2)
-    DRRC_N      = 72;   # 2 i64: the frames of each type coded
     DRRC_OFF    = 88;   # bits off target: BPT for each picture coded, minus its bits (above 0: under spent)
     DRRC_QPREV  = 96;   # the index the last frame was coded at (-1: none yet)
     DRRC_DELAY  = 104;  # the inter scale's follower: its delay, in frames
@@ -146,7 +144,7 @@ enum DrRcOff {
     DRRC_SINCE  = 224;  # ...and the next picture's distance from the last key frame (0 before any)
     # what the family gives (dr_rc_set_model, dr_rc_set_step)
     DRRC_QTOP   = 232;  # the last quantizer index
-    DRRC_MC     = 240;  # 2 i64: the model's curvature C, of a key frame then of an inter frame (Q16)
+    DRRC_MC     = 240;  # 2 i64: the model's curvature C, of a key frame then of any other (Q16)
     DRRC_MB     = 256;  # 2 i64: its slope B, likewise
     DRRC_MKI    = 272;  # an inter frame's scale over a key frame's, before one is measured (Q16 log2)
     DRRC_STEP   = 280;  # Q16 log2: how far an inter frame's step may be from the last frame's
@@ -154,11 +152,30 @@ enum DrRcOff {
     DRRC_BUFN   = 2352; # the pictures CBR's buffer has given since it was entered (0: it is as it starts)
     DRRC_LIMIT  = 296;  # the most bits the next picture may take, any mode (dr_rc_set_limit; 0: no limit)
     DRRC_LQ     = 304;  # DRRC_Q_MAX i64: each index's L, the log2 of its quantizer step (Q16)
-    DRRC_SIZE   = 2360;
+    # the picture at work (dr_rc_open, dr_rc_again)
+    DRRC_T      = 2360; # its type,
+    DRRC_NPIX   = 2368; # its pixels,
+    DRRC_Q      = 2376; # the index of the attempt at it,
+    DRRC_STAGE  = 2384; # which one that is: DRRC_TRIAL ..,
+    DRRC_TOP    = 2392; # and the last index it may be coded at: the range's, or, where that is not enough, the last one
+    DRRC_GAVE   = 2400; # the attempts given up that were larger than they might be: how many,
+    DRRC_GAVEQ  = 2408; # DRRC_GAVE_MAX i64: their indices,
+    DRRC_GAVEB  = 2504; # DRRC_GAVE_MAX i64: and their bits
+    DRRC_BASE   = 2600; # the plan's index, which every type's own is counted from (DRRC_FINE)
+    # of each type of frame, DRRC_TYPES i64:
+    DRRC_S      = 2608; # the model's scale (Q16 log2),
+    DRRC_N      = 2632; # the frames of it that were coded,
+    DRRC_FINE   = 2656; # and how much finer it is coded than the plan's index says (Q16 log2 of the step)
+    # of the frames ahead of their turn:
+    DRRC_EVERY  = 2680; # there is one every so many pictures, 0: none is foreseen,
+    DRRC_BEHIND = 2688; # and the next picture's distance from that which was the first behind the last one
+    DRRC_SIZE   = 2696;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
-    DRRC_INTER     = 1;         # ...any other
+    DRRC_INTER     = 1;         # ...any other,
+    DRRC_AHEAD     = 2;         # but for one that is coded before its turn, and hidden: bits beside those of a picture
+    DRRC_TYPES     = 3;         # (VP9's encoder has such)
     DRRC_VBR       = 0;         # modes: the target over the clip
     DRRC_CBR       = 1;         # ...the target through a buffer that never runs dry
     DRRC_CQ        = 2;         # ...the target, never below the floor's index
@@ -179,10 +196,21 @@ enum DrRcConst {
     DRRC_BPT_MAX   = 1099511627776;
     DRRC_OFF_MAX   = 1152921504606846976;   # the bits off target held within +-2^60: the budget within +-2^61
     DRRC_ROOM_MAX  = 4611686018427387904;   # 2^62, dr_rc_room's where nothing limits a picture
+    # an attempt: one that measures the clip and is thrown away; the first that may be kept; a later one; and one with
+    # nothing in it
+    DRRC_TRIAL     = 0;
+    DRRC_FIRST     = 1;
+    DRRC_LATER     = 2;
+    DRRC_EMPTY     = 3;
+    DRRC_KEPT      = 0 - 1;     # dr_rc_again's answers that are no index: the attempt is the picture,
+    DRRC_BARE      = 0 - 2;     # and: code it with nothing in it
+    DRRC_RECODE_MAX = 8;        # attempts given up before the next one is made at the last index there is
+    DRRC_GAVE_MAX  = 12;        # room for them: those, one at the range's top, one past it and one at the last index
 }
 # the model's shape for frame type t at index q: B[ t ] * L + C[ t ] * L^2, L the index's step
 fn dr_rc_shape(r, t, q): i64 {
     var l = load64(r + DRRC_LQ + (q * 8));
+    if (t > DRRC_INTER) { t = DRRC_INTER; }
     return ((load64(r + DRRC_MB + (t * 8)) * l) >>> 16) + ((load64(r + DRRC_MC + (t * 8)) * ((l * l) >> 16)) >>> 16);
 }
 
@@ -312,8 +340,33 @@ fn dr_rc_set_model(r, ck, ci, bk, bi, s0, ki, step): i64 {
     store64(r + DRRC_STEP, step);
     store64(r + DRRC_S, s0);
     store64(r + DRRC_S + 8, s0 + ki);
-    return 0;
+    return dr_rc_follow(r);
 }
+# How much finer than the plan's index a frame of type t is coded, a key frame or one ahead of its turn: the log2 of the
+# step (Q16), at least 0. The encoder says it before dr_rc_open
+fn dr_rc_set_fine(r, t, fine): i64 { return store64(r + DRRC_FINE + (t * 8), fine); }
+# A key frame's: `fine` where the pictures behind it have long to profit from it, and the less of it the sooner the next
+# key frame comes, every n pictures (0: never): all of it from seventeen on, and nothing where every picture is one
+fn dr_rc_set_key_fine(r, fine, n): i64 {
+    if ((n > 0) && (n < 17)) { fine = (fine * (n - 1)) / 16; }
+    return dr_rc_set_fine(r, DRRC_KEY, fine);
+}
+# A frame ahead of its turn comes every n pictures from the next on; 0, as it is at first: none is foreseen. Where one
+# is missed there are no more
+fn dr_rc_set_ahead(r, n): i64 { return store64(r + DRRC_EVERY, n); }
+# The index of a frame of type t where the plan's is q: the least in the range whose step is no finer than DRRC_FINE
+# says
+fn dr_rc_own(r, t, q): i64 {
+    if (load64(r + DRRC_FINE + (t * 8)) == 0) { return q; }
+    var least = load64(r + DRRC_LQ + (q * 8)) - load64(r + DRRC_FINE + (t * 8));
+    while (q > load64(r + DRRC_QMIN)) {
+        if (load64(r + DRRC_LQ + ((q - 1) * 8)) < least) { return q; }
+        q = q - 1;
+    }
+    return q;
+}
+# What is predicted of one where the plan's index is q
+fn dr_rc_own_bits(r, t, q, lnpix): i64 { return dr_rc_bits(r, t, dr_rc_own(r, t, q), lnpix); }
 # Index q's L, the log2 of its quantizer step (Q16), rising with q.
 fn dr_rc_set_step(r, q, l): i64 { return store64(r + DRRC_LQ + (q * 8), l); }
 # The target: bps bits a second (1..2^40) at fps_num / fps_den pictures a second (each 1..2^20); at least one bit a
@@ -429,7 +482,13 @@ fn dr_rc_bits(r, t, q, lnpix): i64 {
 }
 # the window's prediction at q: nk key frames and ni inter frames
 fn dr_rc_window_bits(r, nk, ni, q, lnpix): i64 {
-    return (nk * dr_rc_bits(r, DRRC_KEY, q, lnpix)) + (ni * dr_rc_bits(r, DRRC_INTER, q, lnpix));
+    return (nk * dr_rc_own_bits(r, DRRC_KEY, q, lnpix)) + (ni * dr_rc_bits(r, DRRC_INTER, q, lnpix));
+}
+# ...and na frames ahead of their turn besides
+fn dr_rc_window_all(r, nk, ni, na, q, lnpix): i64 {
+    var sum = dr_rc_window_bits(r, nk, ni, q, lnpix);
+    if (na != 0) { sum = sum + (na * dr_rc_own_bits(r, DRRC_AHEAD, q, lnpix)); }
+    return sum;
 }
 # the pictures the plan spans: those left in the clip when known, else two seconds' worth — CBR's buffer's worth —
 # at least DRRC_WIN_MIN
@@ -459,11 +518,24 @@ fn dr_rc_window_keys(r, t, w): i64 {
     return nk;
 }
 
-# THE CHOICE: the index for the next frame, of type t, npix pixels (luma).
+# ...and those ahead of their turn: this one when it is, and one every DRRC_EVERY pictures. (The last one is fewer than
+# that behind, or none is foreseen: dr_rc_open)
+fn dr_rc_window_ahead(r, t, w): i64 {
+    var d = load64(r + DRRC_BEHIND);
+    var is = t == DRRC_AHEAD;
+    if (is) { d = 0; }
+    var n = load64(r + DRRC_EVERY);
+    if (n == 0) { return is; }
+    return is + (((d + w) - 1) / n);
+}
+
+# THE CHOICE: the plan's index for the next frame, of type t, npix pixels (luma): an inter frame's, and that of a frame
+# of any other type where no DRRC_FINE is set for it (dr_rc_own).
 fn dr_rc_pick(r, t, npix): i64 {
     var lnpix = dr_rc_log2(npix);
     var w = dr_rc_window(r);
     var nk = dr_rc_window_keys(r, t, w);
+    var na = dr_rc_window_ahead(r, t, w);
     var ni = w - nk;
     var budget = (w * load64(r + DRRC_BPT)) + load64(r + DRRC_OFF);
     if (budget < (w * 8)) { budget = w * 8; }
@@ -476,7 +548,7 @@ fn dr_rc_pick(r, t, npix): i64 {
     }
     # an inter frame after the first: its step near the last frame's, either way (DRRC_STEP; AV1's is rav1e's clamp,
     # 5/4)
-    if ((t == DRRC_INTER) && (load64(r + DRRC_N + 8) > 0)) {
+    if ((t != DRRC_KEY) && (load64(r + DRRC_N + 8) > 0)) {
         var lq = r + DRRC_LQ;
         var most = load64(r + DRRC_STEP);
         var l0 = load64(lq + (load64(r + DRRC_QPREV) * 8));
@@ -489,20 +561,20 @@ fn dr_rc_pick(r, t, npix): i64 {
     var b = hi;
     while (a < b) {
         var mid = (a + b) >> 1;
-        if (dr_rc_window_bits(r, nk, ni, mid, lnpix) > budget) { a = mid + 1; } else { b = mid; }
+        if (dr_rc_window_all(r, nk, ni, na, mid, lnpix) > budget) { a = mid + 1; } else { b = mid; }
     }
     var q = a;
     if (q > lo) {
-        var under = budget - dr_rc_window_bits(r, nk, ni, q, lnpix);
+        var under = budget - dr_rc_window_all(r, nk, ni, na, q, lnpix);
         if (under >= 0) {
-            if ((dr_rc_window_bits(r, nk, ni, q - 1, lnpix) - budget) < under) { q = q - 1; }
+            if ((dr_rc_window_all(r, nk, ni, na, q - 1, lnpix) - budget) < under) { q = q - 1; }
         }
     }
     # the hard limit: the frame predicted at most half of what it may take (CBR's buffer, the format's limit), so one
     # twice its prediction still fits — past the step clamp's top if it must, to the range's
     var room = dr_rc_room(r);
     if (room != DRRC_ROOM_MAX) {
-        while ((q < load64(r + DRRC_QMAX)) && (dr_rc_bits(r, t, q, lnpix) > (room / 2))) { q = q + 1; }
+        while ((q < load64(r + DRRC_QMAX)) && (dr_rc_own_bits(r, t, q, lnpix) > (room / 2))) { q = q + 1; }
     }
     return q;
 }
@@ -541,6 +613,11 @@ fn dr_rc_calibrate(r, q, npix, bits): i64 {
     var m = dr_rc_measure(r, DRRC_KEY, q, npix, bits);
     store64(r + DRRC_S, m);
     store64(r + DRRC_S + 8, m + load64(r + DRRC_MKI));
+    return dr_rc_follow(r);
+}
+# The scale of a frame ahead of its turn, until there has been one: twice an inter frame's
+fn dr_rc_follow(r): i64 {
+    if (load64(r + DRRC_N + 16) == 0) { store64(r + DRRC_S + 16, load64(r + DRRC_S + 8) + (1 << 16)); }
     return 0;
 }
 # THE UPDATE after a frame of type t coded at index q in bits bits: its type's scale, the bits off target (held within
@@ -553,12 +630,15 @@ fn dr_rc_update(r, t, q, npix, bits): i64 {
 fn dr_rc_learn(r, t, q, npix, bits): i64 {
     var m = dr_rc_measure(r, t, q, npix, bits);
     var n = load64(r + DRRC_N + (t * 8));
-    if (t == DRRC_KEY) {
+    if (t != DRRC_INTER) {
+        var was = load64(r + DRRC_S + (t * 8));
         if (n == 0) {
-            store64(r + DRRC_S, m);
-            if (load64(r + DRRC_N + 8) == 0) { store64(r + DRRC_S + 8, m + load64(r + DRRC_MKI)); }
+            store64(r + DRRC_S + (t * 8), m);
+            if ((t == DRRC_KEY) && (load64(r + DRRC_N + 8) == 0)) {
+                store64(r + DRRC_S + 8, m + load64(r + DRRC_MKI));
+            }
         } else {
-            store64(r + DRRC_S, load64(r + DRRC_S) + (((m - load64(r + DRRC_S)) * DRRC_GAIN_KEY) >>> 16));
+            store64(r + DRRC_S + (t * 8), was + (((m - was) * DRRC_GAIN_KEY) >>> 16));
         }
     } else {
         var s = load64(r + DRRC_S + 8);
@@ -574,12 +654,13 @@ fn dr_rc_learn(r, t, q, npix, bits): i64 {
         store64(r + DRRC_S + 8, s);
     }
     store64(r + DRRC_N + (t * 8), n + 1);
-    return 0;
+    return dr_rc_follow(r);
 }
 # Its other half, what the picture kept leaves in the accounts: the bits off target, the pictures left, the last index,
 # the distance from a key frame.
 fn dr_rc_spend(r, t, q, bits): i64 {
     var off = load64(r + DRRC_OFF) + load64(r + DRRC_BPT) - bits;
+    if (t == DRRC_AHEAD) { off = off - load64(r + DRRC_BPT); }   # (the channel brings nothing for it)
     if (off > DRRC_OFF_MAX) { off = DRRC_OFF_MAX; }
     if (off < (0 - DRRC_OFF_MAX)) { off = 0 - DRRC_OFF_MAX; }
     store64(r + DRRC_OFF, off);
@@ -590,6 +671,7 @@ fn dr_rc_spend(r, t, q, bits): i64 {
         if (load64(r + DRRC_OFF) > room) { store64(r + DRRC_OFF, room); }
     }
     store64(r + DRRC_QPREV, q);
+    if (t == DRRC_AHEAD) { return store64(r + DRRC_BEHIND, 0); }
     return dr_rc_count(r, t);
 }
 # A picture of type t is coded, by this controller's choice or (an encoder at a quantizer of the caller's) not: the
@@ -597,5 +679,96 @@ fn dr_rc_spend(r, t, q, bits): i64 {
 fn dr_rc_count(r, t): i64 {
     if (load64(r + DRRC_LEFT) > 0) { store64(r + DRRC_LEFT, load64(r + DRRC_LEFT) - 1); }
     if (t == DRRC_KEY) { store64(r + DRRC_SINCE, 1); } else { store64(r + DRRC_SINCE, load64(r + DRRC_SINCE) + 1); }
-    return 0;
+    return store64(r + DRRC_BEHIND, load64(r + DRRC_BEHIND) + 1);
+}
+
+# ================================================================
+# ONE PICTURE, attempt by attempt, for the encoders of formats without levels (VP8's and VP9's): the encoder opens it,
+# codes it at the index it is given, says how many bits that took, and does as it is told until that is kept:
+#     q = dr_rc_open( r, t, npix );  q = dr_rc_again( r, bits );  q = dr_rc_again( r, bits );  ...  DRRC_KEPT
+# Nothing of an attempt may be left when the next one begins.
+#   - THE TRIAL: the first picture that the controller is asked for is coded once to measure the clip, and again at the
+#     index then chosen, when that is another. A key frame or not: a target may be set in the middle of a stream.
+#   - THE RECODE: a picture that takes more than it may (dr_rc_room: what CBR's buffer holds) is coded again, coarser.
+#     A key frame is not coded past the range's last index, nor bare: it is kept as it is there, and the pictures behind
+#     it pay the debt. Any other goes on to the last index there is, and if that is not enough it is coded bare, with
+#     nothing in it: the picture before it, shown again.
+#   - THE LESSON is the first attempt's that may be kept: a later one is coarser than what it is predicted from, comes
+#     out far smaller than its index says of the clip, and the next index would be too low again (0.9.7's review).
+# ================================================================
+# The picture of type t and npix pixels is to be coded: at which index
+fn dr_rc_open(r, t, npix): i64 {
+    store64(r + DRRC_T, t);
+    store64(r + DRRC_NPIX, npix);
+    store64(r + DRRC_STAGE, DRRC_FIRST);
+    if (load64(r + DRRC_TQ) < 0) { store64(r + DRRC_STAGE, DRRC_TRIAL); }
+    store64(r + DRRC_TOP, load64(r + DRRC_QMAX));
+    store64(r + DRRC_GAVE, 0);
+    if ((t != DRRC_AHEAD) && (load64(r + DRRC_BEHIND) >= load64(r + DRRC_EVERY))) { store64(r + DRRC_EVERY, 0); }
+    return dr_rc_choose(r);
+}
+# The plan's index for it, and its own
+fn dr_rc_choose(r): i64 {
+    var t = load64(r + DRRC_T);
+    var q = dr_rc_pick(r, t, load64(r + DRRC_NPIX));
+    store64(r + DRRC_BASE, q);
+    q = dr_rc_own(r, t, q);
+    store64(r + DRRC_Q, q);
+    return q;
+}
+# ...and was coded at it in so many bits: DRRC_KEPT, and it is learned and accounted for; or the index to code it at
+# again; or DRRC_BARE
+fn dr_rc_again(r, bits): i64 {
+    var t = load64(r + DRRC_T);
+    var q = load64(r + DRRC_Q);
+    var npix = load64(r + DRRC_NPIX);
+    var next = q;
+    if (load64(r + DRRC_STAGE) == DRRC_TRIAL) {
+        dr_rc_calibrate(r, q, npix, bits);
+        if (t != DRRC_KEY) {                       # (an inter frame measures its own scale, and the key frame's by it)
+            var m = dr_rc_measure(r, t, q, npix, bits);
+            store64(r + DRRC_S, m - load64(r + DRRC_MKI));
+            store64(r + DRRC_S + 8, m);
+            dr_rc_follow(r);
+        }
+        store64(r + DRRC_STAGE, DRRC_FIRST);
+        next = dr_rc_choose(r);
+        if (next != q) { return next; }
+    }
+    if (load64(r + DRRC_STAGE) == DRRC_FIRST) {
+        dr_rc_learn(r, t, q, npix, bits);
+        store64(r + DRRC_STAGE, DRRC_LATER);
+    }
+    if (load64(r + DRRC_STAGE) != DRRC_EMPTY) {
+        var must = (t != DRRC_KEY) && (bits > dr_rc_room(r));   # it has to fit, at any price
+        if (must && (q == load64(r + DRRC_TOP))) { store64(r + DRRC_TOP, load64(r + DRRC_QTOP)); }
+        next = dr_rc_recode_to(r, t, q, bits, load64(r + DRRC_TOP));
+        var n = load64(r + DRRC_GAVE);
+        if ((next != q) || must) {
+            store64(r + DRRC_GAVEQ + (n * 8), q);
+            store64(r + DRRC_GAVEB + (n * 8), bits);
+            store64(r + DRRC_GAVE, n + 1);
+            if (next == q) {
+                store64(r + DRRC_STAGE, DRRC_EMPTY);
+                return DRRC_BARE;
+            }
+            if (n >= DRRC_RECODE_MAX) { next = load64(r + DRRC_TOP); }
+            store64(r + DRRC_Q, next);
+            if (next > load64(r + DRRC_BASE)) { store64(r + DRRC_BASE, next); }
+            return next;
+        }
+    }
+    dr_rc_spend(r, t, load64(r + DRRC_BASE), bits);
+    return DRRC_KEPT;
+}
+# The attempts at the last picture that were given up as too large: how many; and the index and the bits of number i,
+# at *out_q and *out_bits: DR_OK, or DR_ERR_BOUNDS, -1 and 0 for one there is not
+fn dr_rc_gave(r): i64 { return load64(r + DRRC_GAVE); }
+fn dr_rc_gave_up(r, i, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if ((i < 0) || (i >= load64(r + DRRC_GAVE))) { return DR_ERR_BOUNDS; }
+    store64(out_q, load64(r + DRRC_GAVEQ + (i * 8)));
+    store64(out_bits, load64(r + DRRC_GAVEB + (i * 8)));
+    return DR_OK;
 }

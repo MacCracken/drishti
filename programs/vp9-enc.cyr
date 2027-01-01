@@ -10,11 +10,19 @@
 #                                 of a picture that vp9_encoder_force_key is called before (0: none); ahead: with
 #                                 picture 1 and every ahead-th from there on, the one ahead - 1 later, or the last, is
 #                                 handed over too (vp9_encoder_encode_ahead; 0: none), coded at aheadq
-#                                 (vp9_encoder_set_ahead_q; -1)
+#                                 (vp9_encoder_set_ahead_q; -1). Rate control: bps (vp9_encoder_set_bitrate; 0, none)
+#                                 and rc (vp9_encoder_set_rc; VP9ENC_RC_VBR with a target); fpsn fpsd (30 1); told: 1,
+#                                 and it is told how many pictures come; buf init (vp9_encoder_set_buffer; 6000 4000);
+#                                 qmin qmax (1 255); from: the picture that the mode begins with (0); listed: 1, and of
+#                                 picture k byte 2k of build/vp9-enc.q is the index, and byte 2k + 1 that of the one
+#                                 that is coded ahead of its turn with it
 #   IN   build/vp9-enc.yuv        the pictures: planes Y U V, one byte a sample
 #   OUT  build/vp9-enc.ivf        the stream
 #   OUT  build/vp9-enc-recon.yuv  the reconstructions, as the pictures
-#   stdout: a SUMMARY line, last: "SUMMARY frames=N bytes=N blocks=N,... (22: vp9_encoder_blocks) sse_y=N sse_u=N
+#   stdout: "TRIAL k q b", the frame that the controller coded once to measure the clip: with picture k, at index q, in
+#   b bits; "GAVE k a q b" for each attempt with picture k that was given up as too large, a 1 at the one ahead of its
+#   turn; "BARE k", picture k is the one before it again; "DROP k", the one ahead of its turn was too large at any
+#   index; and a SUMMARY line, last: "SUMMARY frames=N bytes=N blocks=N,... (22: vp9_encoder_blocks) sse_y=N sse_u=N
 #   sse_v=N largest=N taken=N" (the squared error of each plane over every picture; the bytes of the largest frame, and
 #   those the encoder took from the global allocator)
 #
@@ -83,6 +91,37 @@ fn ep_sse(a, b, n): i64 {
     while (i < n) { var d = load8(a + i) - load8(b + i); s = s + (d * d); i = i + 1; }
     return s;
 }
+# what the stream does not show of picture k's rate control; the trial's index, `was` the one it had before
+fn ep_rated(e, k, was): i64 {
+    var q = 0;
+    var b = 0;
+    vp9_encoder_rc_trial(e, &q, &b);
+    if (q != was) { ep_field("TRIAL ", k); ep_two(q, b); }
+    was = q;
+    var ahead = 1;
+    while (ahead >= 0) {
+        var i = 0;
+        while (i < vp9_encoder_rc_recodes(e, ahead)) {
+            vp9_encoder_rc_recode(e, ahead, i, &q, &b);
+            ep_field("GAVE ", k);
+            ep_field(" ", ahead);
+            ep_two(q, b);
+            i = i + 1;
+        }
+        ahead = ahead - 1;
+    }
+    if (vp9_encoder_last_bare(e) != 0) { ep_field("BARE ", k); ep_puts("\n"); }
+    if ((vp9_encoder_rc_recodes(e, 1) != 0) && (vp9_encoder_last_ahead(e) == 0)) {
+        ep_field("DROP ", k);
+        ep_puts("\n");
+    }
+    return was;
+}
+fn ep_two(a, b): i64 {
+    ep_field(" ", a);
+    ep_field(" ", b);
+    return ep_puts("\n");
+}
 fn ep_stop(why: cstring, err): i64 {
     ep_puts("SUMMARY stopped: ");
     ep_field(why, err);
@@ -119,6 +158,18 @@ fn main(): i64 {
     if (err == DR_OK) { err = vp9_encoder_set_refs(e, ep_cfg("refs", 3)); }
     if (err == DR_OK) { err = vp9_encoder_set_key_interval(e, ep_cfg("keyint", 0)); }
     if (err == DR_OK) { err = vp9_encoder_set_ahead_q(e, ep_cfg("aheadq", 0 - 1)); }
+    if (err == DR_OK) { err = vp9_encoder_set_frame_rate(e, ep_cfg("fpsn", 30), ep_cfg("fpsd", 1)); }
+    var bps = ep_cfg("bps", 0);
+    if ((err == DR_OK) && (bps != 0)) { err = vp9_encoder_set_bitrate(e, bps); }
+    if (err == DR_OK) { err = vp9_encoder_set_buffer(e, ep_cfg("buf", 6000), ep_cfg("init", 4000)); }
+    if (err == DR_OK) { err = vp9_encoder_set_q_range(e, ep_cfg("qmin", 1), ep_cfg("qmax", 255)); }
+    if ((err == DR_OK) && (ep_cfg("told", 0) != 0)) { err = vp9_encoder_set_frames_left(e, frames); }
+    var trial = 0 - 1;                             # (its index, as long as there was none)
+    var listed = 0;
+    if (ep_cfg("listed", 0) != 0) {
+        listed = alloc((2 * frames) + 1);
+        if (file_read_all("build/vp9-enc.q", listed, (2 * frames) + 1) != (2 * frames)) { return ep_stop("list ", 0); }
+    }
     if (err != DR_OK) { return ep_stop("a setting ", err); }
     taken = taken + dr_alloc_global_bytes() - before;
     var src = dr_frame_new_within(DR_FRAME_WIDE_DIM, w, h, w, h, 3, 1, 1, 8, 0, &err);
@@ -139,6 +190,14 @@ fn main(): i64 {
         while (p < 3) { at = at + ep_plane(src, p, yuv + (k * size) + at, 0); p = p + 1; }
         if ((k > 0) && (k == ep_cfg("force", 0))) { vp9_encoder_force_key(e); }
         if (step != 0) { vp9_encoder_set_q(e, (q + (k * step)) % 256); }
+        if (listed != 0) {
+            vp9_encoder_set_q(e, load8(listed + (2 * k)));
+            vp9_encoder_set_ahead_q(e, load8(listed + (2 * k) + 1));
+        }
+        if ((bps != 0) && (k == ep_cfg("from", 0))) {
+            err = vp9_encoder_set_rc(e, ep_cfg("rc", VP9ENC_RC_VBR));
+            if (err != DR_OK) { return ep_stop("mode ", err); }
+        }
         var len = 0;
         var rec = 0;
         before = dr_alloc_global_bytes();
@@ -160,6 +219,7 @@ fn main(): i64 {
         taken = taken + dr_alloc_global_bytes() - before;
         if (out == 0) { ep_field("picture ", k); return ep_stop(" encode ", err); }
         if (len > largest) { largest = len; }
+        trial = ep_rated(e, k, trial);
         dr_ivf_write_frame(ivf, out, len, k);
         bytes = bytes + len;
         at = 0;

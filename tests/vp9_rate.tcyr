@@ -1,0 +1,794 @@
+# tests/vp9_rate.tcyr — VP9: rate control (0.11.8: src/vp9_rate.cyr, vp9_enc_rated in src/vp9_enc.cyr, and dr_rc_open
+# and dr_rc_again in src/rc.cyr).
+#
+# Whether a real stream's indices are the controller's, and its bits the target's, is judged over footage by `make
+# conformance-vp9` (section rate). Here: the steps and the model, and the controller over synthetic pictures, against
+# scripts/refs/vpx_rate_ref.py vp9 (a second controller, written from the rules; it refits the model and reads the steps
+# out of the standard); then real encodes in every mode, with pictures ahead of their turn and without: the same
+# pictures coded at the same indices are the same bytes, so that nothing of an attempt given up is left; what becomes of
+# a picture that no index makes small enough; what is refused; the memory and every failed allocation.
+include "src/main.cyr"
+
+fn mix(dg, v): i64 { return ((dg * 31) + v) & 1099511627775; }   # of a v that may be below 0, too
+fn within(v, lo, hi, what): i64 {
+    assert_gte(v, lo, what);
+    return assert_lte(v, hi, what);
+}
+
+# ================================================================ the steps and the model
+
+fn model(): i64 {
+    test_group("the steps and the model");
+    var r = vp9_rate_new();
+    var dg = 0;
+    var q = 0;
+    while (q < 256) { dg = mix(dg, load64(r + DRRC_LQ + (q * 8))); q = q + 1; }
+    assert_eq(dg, 578050026282, "each index's step is the log2 of its ac_qlookup over that of index 1");
+    assert_eq(load64(r + DRRC_LQ + 8), 0, "...so that is 0");
+    assert_eq(load64(r + DRRC_QTOP), 255, "the last index is 255");
+    assert_eq(load64(r + DRRC_QMIN), 1, "and the first that may be chosen 1");
+    var ln = dr_rc_log2(352 * 288);
+    var key = 0;
+    var inter = 0;
+    var i = 0;
+    while (i < 9) {
+        q = i * 32;
+        if (i == 8) { q = 255; }
+        key = mix(key, dr_rc_bits(r, DRRC_KEY, q, ln));
+        inter = mix(inter, dr_rc_bits(r, DRRC_INTER, q, ln));
+        i = i + 1;
+    }
+    assert_eq(dr_rc_bits(r, DRRC_KEY, 128, ln), 61954, "a key frame of 352 x 288 at 128");
+    assert_eq(dr_rc_bits(r, DRRC_INTER, 128, ln), 11948, "an inter frame");
+    assert_eq(key, 560693148258, "key frames at nine indices");
+    assert_eq(inter, 29357795409, "inter frames");
+    # how much finer key frames are: all of it from every seventeenth on, or with one alone, and nothing of it where
+    # every frame is one
+    var fine = 0;
+    i = 0;
+    while (i < 19) {
+        dr_rc_set_key_fine(r, VP9ENC_KEY_FINE, i);
+        fine = mix(fine, load64(r + DRRC_FINE));
+        if (i == 0) { assert_eq(load64(r + DRRC_FINE), 43691, "two thirds of a doubling of the step"); }
+        if (i == 1) { assert_eq(load64(r + DRRC_FINE), 0, "...but where every frame is a key frame"); }
+        if (i == 9) { assert_eq(load64(r + DRRC_FINE), 21845, "half of it at every ninth"); }
+        i = i + 1;
+    }
+    assert_eq(fine, 543733866432, "and so on to every eighteenth");
+    assert_eq(load64(vp9_rate_new() + DRRC_BUFN), 0, "256 steps, and nothing is written behind them");
+    # what a chunk of two frames says of their sizes: two bytes, and twice those of the larger number
+    var sizes = 0;
+    i = 0;
+    while (i < 25) {
+        sizes = mix(mix(sizes, vp9_superframe_more(1 << i, 1)), vp9_superframe_more(1, 1 << i));
+        sizes = mix(mix(sizes, vp9_superframe_more((1 << i) - 1, 1)), vp9_superframe_more(1, (1 << i) - 1));
+        i = i + 1;
+    }
+    assert_eq(sizes, 752354141508, "one, two, three or four bytes each, whichever is the larger");
+    assert_eq(vp9_superframe_more(0, 300), 0, "and nothing where there is one frame");
+    return 0;
+}
+
+# ================================================================ the controller over synthetic pictures
+
+var Gave = 0;    # the attempts given up, and their digest
+var Gave_Dg = 0;
+var Got = 0;     # each picture's index, 1000 more for a bare one; i64
+var Rc = 0;
+
+# vpx_rate_ref.py's size( ): the bits of picture k at the index q, or with nothing in it
+fn size_of(kind, k, q, bare): i64 {
+    if (bare != 0) { return 160 + (8 * (k % 3)); }
+    var step = ((load16(VP9_T + VP9T_AC_Q + (q * 2)) * 4) / 8) + 10;
+    if (kind == 1) {
+        if (k == 0) { return 3200000 / step; }
+        return ((400000 + (20000 * k)) / step) + (37 * ((k * 7) % 5));
+    }
+    if (kind == 2) {
+        if (k == 0) { return 3200000 / step; }
+        if (k < 8) { return 160000 / step; }
+        return 2560000 / step;
+    }
+    if (kind == 3) { return 9000 + (200000 / step); }
+    if (kind == 4) {
+        if ((k % 10) == 0) { return 3000000 / step; }
+        return (300000 + (9000 * (k % 10))) / step;
+    }
+    if (kind == 6) { if (bare != 0) { return 200; } return 150000 - q; }
+    return 30000 - (100 * q);
+}
+# Pictures of a kind through the controller r, as an encoder has them; types: a digit for each, DRRC_KEY ..
+fn drive(r, kind, w, h, types: cstring): i64 {
+    Rc = r;
+    Gave = 0;
+    Gave_Dg = 0;
+    var k = 0;
+    while (load8(types + k) != 0) {
+        var q = dr_rc_open(r, load8(types + k) - 48, w * h);
+        var bare = 0;
+        var next = dr_rc_again(r, size_of(kind, k, q, 0));
+        while (next != DRRC_KEPT) {
+            if (next == DRRC_BARE) { bare = 1; } else { q = next; }
+            next = dr_rc_again(r, size_of(kind, k, q, bare));
+        }
+        store64(Got + (k * 8), q + (1000 * bare));
+        var i = 0;
+        while (i < dr_rc_gave(r)) {
+            var gq = 0;
+            var gb = 0;
+            dr_rc_gave_up(r, i, &gq, &gb);
+            Gave = Gave + 1;
+            Gave_Dg = mix(mix(mix(Gave_Dg, k), gq), gb);
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+var Next = 0;    # the next scenario's controller, where something was said to it already
+# its frames of type t are so much finer than the plan says, and there is one ahead of its turn every n pictures
+fn finer(t, fine, n): i64 {
+    Next = vp9_rate_new();
+    dr_rc_set_ahead(Next, n);
+    return dr_rc_set_fine(Next, t, fine);
+}
+fn scenario(kind, w, h, bps, num, den, least, most, left, types: cstring, mode, buf, init, floor, keyint): i64 {
+    var r = Next;
+    Next = 0;
+    if (r == 0) { r = vp9_rate_new(); }
+    var ok = dr_rc_set_target(r, bps, num, den) + dr_rc_set_range(r, least, most) + dr_rc_set_left(r, left);
+    ok = ok + dr_rc_set_mode(r, mode) + dr_rc_set_buffer(r, buf, init) + dr_rc_set_floor(r, floor);
+    assert_eq(ok + dr_rc_set_keyint(r, keyint), DR_OK, "the scenario's settings");
+    return drive(r, kind, w, h, types);
+}
+# the indices are those of the text, numbers between blanks; and what the controller is left with
+fn is(text: cstring, tq, tb, sk, si, sa, off, gave, dg, what: cstring): i64 {
+    test_group(what);
+    same(text);
+    assert_eq(load64(Rc + DRRC_TQ), tq, "the trial's index");
+    assert_eq(load64(Rc + DRRC_TBITS), tb, "...and bits");
+    assert_eq(load64(Rc + DRRC_S), sk, "the key frames' scale behind it");
+    assert_eq(load64(Rc + DRRC_S + 8), si, "the inter frames'");
+    assert_eq(load64(Rc + DRRC_S + 16), sa, "and that of those ahead of their turn");
+    assert_eq(load64(Rc + DRRC_OFF), off, "the bits off target");
+    assert_eq(Gave, gave, "the attempts given up");
+    return assert_eq(Gave_Dg, dg, "...which, at what index, of how many bits");
+}
+fn same(text: cstring): i64 {
+    var k = 0;
+    var i = 0;
+    while (load8(text + i) != 0) {
+        var v = 0;
+        while (load8(text + i) > 32) { v = (v * 10) + load8(text + i) - 48; i = i + 1; }
+        while (load8(text + i) == 32) { i = i + 1; }
+        if (load64(Got + (k * 8)) != v) {
+            assert_eq(k, 0 - 1, "the first picture whose index differs");
+            return assert_eq(load64(Got + (k * 8)), v, "...its index");
+        }
+        k = k + 1;
+    }
+    return assert_gt(k, 1, "every picture's index");
+}
+fn scenarios(): i64 {
+    scenario(1, 352, 288, 500000, 30, 1, 1, 255, 24, "011111111111111111111111", 0, 6000, 4000, 0, 0);
+    is("75 80 56 52 45 40 38 39 40 42 45 48 51 54 57 61 64 68 73 78 85 92 100 114",
+      119, 37647, 56700, 0 - 1382, 64154, 0 - 2108, 0, 0,
+      "A rising, 500 kb/s at 30, 24 pictures told");
+    scenario(2, 352, 288, 600000, 30000, 1001, 16, 184, 0, "011111111111111111111111", 0, 6000, 4000, 0, 0);
+    is("57 62 28 16 16 16 16 16 16 16 38 83 129 142 148 152 155 156 157 158 158 158 159 159",
+      103, 46376, 59360, 139157, 204693, 0 - 229349, 0, 0,
+      "B a harder scene at 8, 600 kb/s at 30000/1001, not told, a range");
+    scenario(2, 352, 288, 600000, 30, 1, 1, 255, 24, "011111111111111111111111", 1, 300, 150, 0, 0);
+    is("103 58 26 13 5 1 1 1 25 85 130 146 129 150 155 160 164 167 169 170 172 173 174 177",
+      150, 23357, 53253, 147430, 212966, 0 - 428, 4, 215911716189,
+      "C the same through CBR 300 ms from 150");
+    scenario(3, 352, 288, 100000, 25, 1, 1, 140, 0, "0111111111111111", 1, 200, 150, 0, 0);
+    is("140 1255 140 1255 255 1255 1255 140 1255 1255 140 1255 203 1255 1255 140",
+      140, 10709, 0 - 38476, 62068, 127604, 0 - 9855, 45, 270671372710,
+      "D pictures of 9000 bits at least, 100 kb/s through 200 ms, a range: past it, and bare");
+    scenario(3, 352, 288, 100000, 25, 1, 1, 140, 0, "00000000", 1, 200, 150, 0, 1);
+    is("140 140 140 140 140 140 140 140",
+      140, 10709, 0 - 38476, 0 - 99842, 0 - 34306, 0 - 53672, 0, 0,
+      "E key frames alone, the same: kept at the range end");
+    scenario(4, 352, 288, 1000000, 25, 1, 1, 255, 30, "011111111101111111110111111111", 2, 6000, 4000, 100, 10);
+    is("100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 "
+      + "100 100 100 100 100 100",
+      100, 45454, 47598, 0 - 76142, 0 - 10606, 922515, 0, 0,
+      "F CQ, never below 50, a key frame every ten");
+    scenario(2, 352, 288, 400000, 30, 1, 1, 255, 0, "1111111111111111", 0, 6000, 4000, 0, 0);
+    is("168 174 156 116 65 29 11 4 2 11 29 65 116 156 179 184",
+      123, 35555, 204362, 133030, 198566, 0 - 370355, 0, 0,
+      "G a target that comes in the middle of a stream: the trial is an inter frame");
+    finer(0, 52429, 0);
+    scenario(4, 352, 288, 500000, 30, 1, 1, 255, 30, "011111111101111111110111111111", 0, 6000, 4000, 0, 10);
+    is("53 102 78 73 64 57 54 54 55 56 30 61 60 58 55 55 55 56 57 58 32 62 62 60 58 57 56 57 60 68",
+      106, 41666, 58916, 0 - 86633, 0 - 21097, 0 - 1105, 0, 0,
+      "I key frames four fifths of a doubling finer, every ten");
+    finer(2, 32768, 5);
+    scenario(2, 352, 288, 600000, 30, 1, 20, 254, 0, "0211111211111211111211111211111", 1, 400, 300, 0, 0);
+    is("96 78 69 31 20 20 20 20 20 20 151 150 171 162 188 191 191 190 188 168 191 188 185 182 181 159 "
+      + "182 179 177 175 175",
+      133, 30476, 54365, 153082, 103116, 0 - 44819, 1, 73785,
+      "J one ahead of every five, half a doubling finer, through 400 ms from 300");
+    finer(2, 65536, 3);
+    scenario(3, 352, 288, 200000, 30, 1, 1, 255, 20, "021112111111111", 1, 200, 150, 0, 0);
+    is("186 123 162 180 1255 183 1255 219 230 1255 244 255 1255 255 255",
+      208, 9524, 28669, 338161, 91287, 0 - 20569, 10, 231868052896,
+      "K two ahead, that hardly any index makes small enough, and then no more");
+    finer(2, 32768, 7);
+    scenario(1, 352, 288, 500000, 30, 1, 1, 255, 24, "011211112111111111111111", 0, 6000, 4000, 0, 0);
+    is("97 99 77 51 59 52 48 47 35 53 55 59 63 66 70 73 63 66 68 71 74 78 84 90",
+      134, 29906, 54191, 0 - 2860, 0 - 56837, 0 - 9619, 0, 0,
+      "L two ahead of their turn at odd places, where the plan has one every seven");
+    finer(2, 20000, 0);
+    scenario(4, 352, 288, 400000, 30, 1, 1, 255, 12, "012111111111", 0, 6000, 4000, 0, 0);
+    is("97 100 67 71 64 52 43 39 37 38 39 85",
+      139, 26086, 48090, 0 - 16514, 0 - 93300, 0 - 76458, 0, 0,
+      "M one, and none is foreseen");
+    scenario(4, 352, 288, 90000000, 30, 1, 1, 255, 0, "011111", 0, 6000, 4000, 0, 0);
+    is("1 1 1 1 1 1",
+      1, 214285, 70767, 0 - 135644, 0 - 70108, 17668931, 0, 0,
+      "N more bits than there is use for");
+    scenario(5, 352, 288, 200000, 30, 1, 1, 255, 0, "011111111111", 1, 300, 100, 0, 0);
+    is("213 137 218 233 242 245 227 239 242 244 244 242",
+      227, 7300, 70190, 258561, 324097, 0 - 7408, 4, 266112265787,
+      "H hardly fewer bits at a coarser index, 200 kb/s through 300 ms");
+    # a model that falls by half with every index, and pictures that do not: two more each time, until the ninth, which
+    # is made at the last index there is, and is not enough either
+    var r = vp9_rate_new();
+    var q = 0;
+    while (q < 256) { dr_rc_set_step(r, q, q << 16); q = q + 1; }
+    dr_rc_set_model(r, 0, 0, 0 - 65536, 0 - 65536, 0, 0, 1 << 26);
+    dr_rc_set_target(r, 100000, 25, 1);
+    dr_rc_set_mode(r, DRRC_CBR);
+    dr_rc_set_buffer(r, 1000, 1000);
+    drive(r, 6, 352, 288, "11");
+    is("1255 1255",
+      5, 149995, 364721, 578481, 644017, 0, 20, 578191142994,
+      "a model that says too much");
+    # what is not there
+    var i = 0;
+    assert_eq(dr_rc_gave_up(r, dr_rc_gave(r), &q, &i), DR_ERR_BOUNDS, "an attempt behind the last");
+    assert_eq(dr_rc_gave_up(r, 0 - 1, &q, &i), DR_ERR_BOUNDS, "and one before the first");
+    return assert_eq((q * 10) + i, 0 - 10, "...are -1, and 0 bits");
+}
+
+# ================================================================ real encodes
+
+var W = 48;
+var H = 40;
+enum Settings { DECIDE = 105; }   # VP9ENC_DECIDE_P, _PART, _Y and _LOOP: some seconds for all of it
+var Kind = 0;     # 0 a texture that moves, 1 noise, another in each picture
+var Cut = 1000;   # from this picture on another texture, a harder one
+var Src = 0;
+var Later = 0;    # the picture that is coded ahead of its turn, one with every Early-th; 0: none
+var Early = 0;
+var Last = 0;     # the last picture there is for that
+var Dec = 0;      # drishti's decoder: every frame goes through it
+var Pic = 0;      # the picture it made last
+var Bad = 0;      # pictures that it made otherwise, or another number of them
+
+fn picture(f, k): i64 {
+    var p = 0;
+    while (p < 3) {
+        var s = p > 0;
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var a = x + ((2 * k) >> s);
+                var b = y + (k >> s);
+                var v = 90 + ((((a * 7) + (b * 13)) ^ (a * b)) & 31) + ((a >> 3) * 5) + ((b >> 2) * 3);
+                if (k >= Cut) { v = ((a * 37) ^ (b * 91)) + (a * b * 5); }
+                if (Kind == 1) { v = ((((x + 3) * 7919) ^ ((y + (k * 31)) * 104729)) >> 3) + ((x * y * (k + 1)) >> 2); }
+                dr_frame_set(f, p, x, y, v & 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+fn same_picture(a, b): i64 {
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+
+var Outs = 0;     # the frames of the last clip, a copy of each, and their bytes; i64
+var Lens = 0;
+var Hid = 0;      # the index of the one ahead of its turn that came with each, -1 for none; i64
+var Aheads = 0;   # how many of those there were,
+var Drops = 0;    # and how many were left out
+var Bares = 0;    # how many pictures were the one before again,
+var Recs = 0;     # and how many attempts were given up
+var Dry = 0;      # how many found less in the buffer than they took, with so many bits in it at first, a picture, and
+var Full = 0;     # at most
+var Share = 0;
+var Size = 0;
+
+# The source: picture k, and the one Early - 1 later, or the last one, with every Early-th from the first on: how many
+# pictures behind it is, at Given
+var Given = 0;
+fn given(k): i64 {
+    picture(Src, k);
+    Given = 0;
+    if ((Early == 0) || (k == 0)) { return 0; }
+    if (((k - 1) % Early) != 0) { return 0; }
+    var n = Early - 1;
+    if ((k + n) > Last) { n = Last - k; }
+    if (n < 1) { return 0; }
+    picture(Later, k + n);
+    Given = Later;
+    return n;
+}
+# Whether the encoder has the state of who reads its stream, all but the pictures' addresses; and how often it had
+fn state(e): i64 {
+    var a = load64(e + VP9E_STATE);
+    var b = load64(Dec + VP9D_STATE);
+    var same = memeq(a + VP9S_SAVED_ANY, b + VP9S_SAVED_ANY, VP9S_SIZE - VP9S_SAVED_ANY);
+    same = same && (load64(a + VP9S_LAST_SHOW) == load64(b + VP9S_LAST_SHOW));
+    same = same && (load64(a + VP9S_TYPE) == load64(b + VP9S_TYPE));
+    return same && (load64(load64(e + VP9E_DEC) + VP9D_TURN) == (Turns & 1));
+}
+var Turns = 0;    # the frames that are in the stream so far, hidden ones too, but none that shows a picture again
+var States = 0;
+var Coded = 0;
+# n pictures from number `from` on through e as it is set: their bits, or below 0 what is wrong
+fn code(e, from, n): i64 {
+    var k = 0;
+    var bits = 0;
+    if (from == 0) { vp9_decoder_reset(Dec); Turns = 0; }
+    Bares = 0;
+    Recs = 0;
+    Dry = 0;
+    Aheads = 0;
+    Drops = 0;
+    while (k < n) {
+        var n_later = given(from + k);
+        var len = 0;
+        var rec = 0;
+        var err = 0;
+        var out = vp9_encoder_encode_ahead(e, Src, Given, n_later, &len, &rec, &err);
+        if (out == 0) { return 0 - 1000 - err; }
+        var pic = vp9_decoder_decode(Dec, out, len, &err);
+        Pic = pic;
+        if (pic == 0) { Bad = Bad + 1; } elif (same_picture(pic, rec) == 0) { Bad = Bad + 1; }
+        var keep = alloc(len);
+        dr_copy(keep, out, len);
+        store64(Outs + (k * 8), keep);
+        store64(Lens + (k * 8), len);
+        store64(Got + (k * 8), vp9_encoder_last_q(e));
+        store64(Hid + (k * 8), 0 - 1);
+        if (vp9_encoder_last_ahead(e) != 0) {
+            store64(Hid + (k * 8), vp9_encoder_last_ahead_q(e));
+            Aheads = Aheads + 1;
+        } elif (vp9_encoder_rc_recodes(e, 1) != 0) { Drops = Drops + 1; }
+        Bares = Bares + vp9_encoder_last_bare(e);
+        Recs = Recs + vp9_encoder_rc_recodes(e, 0) + vp9_encoder_rc_recodes(e, 1);
+        Turns = Turns + 1 + vp9_encoder_last_ahead(e) - vp9_encoder_last_bare(e);
+        States = States + state(e);
+        Coded = Coded + 1;
+        bits = bits + (len * 8);
+        Full = Full - (len * 8);
+        Dry = Dry + (Full < 0);
+        Full = Full + Share;
+        if (Full > Size) { Full = Size; }
+        k = k + 1;
+    }
+    return bits;
+}
+# The last clip again, n pictures of it, at its indices and with no control: how many frames come out the same, byte for
+# byte. f: a new encoder, set as the other was
+fn twins(f, n): i64 {
+    var good = 0;
+    var k = 0;
+    while (k < n) {
+        var n_later = given(k);
+        vp9_encoder_set_q(f, load64(Got + (k * 8)));
+        vp9_encoder_set_ahead_q(f, load64(Hid + (k * 8)));
+        var len = 0;
+        var err = 0;
+        var out = vp9_encoder_encode_ahead(f, Src, Given, n_later, &len, 0, &err);
+        if (out == 0) { return 0 - 1; }
+        if (len == load64(Lens + (k * 8))) { good = good + memeq(out, load64(Outs + (k * 8)), len); }
+        k = k + 1;
+    }
+    return good;
+}
+# The controller r, set as the encoder's is, over the last clip's bits, a clip of which nothing was given up: 1 when it
+# comes to every index of it
+fn replays(r, e, n, keyint): i64 {
+    var tq = 0;
+    var tb = 0;
+    vp9_encoder_rc_trial(e, &tq, &tb);
+    dr_rc_set_keyint(r, keyint);
+    dr_rc_set_key_fine(r, VP9ENC_KEY_FINE, keyint);
+    var k = 0;
+    while (k < n) {
+        var t = DRRC_INTER;
+        if ((k == 0) || ((keyint > 0) && ((k % keyint) == 0))) { t = DRRC_KEY; }
+        var q = dr_rc_open(r, t, W * H);
+        var b = load64(Lens + (k * 8)) * 8;
+        if (k == 0) {
+            if (q != tq) { return 0; }
+            q = dr_rc_again(r, tb);
+            if (q == DRRC_KEPT) { k = 1; continue; }
+        }
+        if (q != load64(Got + (k * 8))) { return 0 - k; }
+        if (dr_rc_again(r, b) != DRRC_KEPT) { return 0 - 1000 - k; }
+        k = k + 1;
+    }
+    return 1;
+}
+# bits of n pictures at num / den a second, in thousandths of the target
+fn permille(bits, n, bps, num, den): i64 { return (bits * num * 1000) / (n * den * bps); }
+fn rated(mode, q, decide, bps): i64 {
+    var err = 0;
+    var e = vp9_encoder_new(q, decide, &err);
+    assert_eq(vp9_encoder_set_bitrate(e, bps) + vp9_encoder_set_rc(e, mode), DR_OK, "a target and a mode");
+    return e;
+}
+fn plain(decide): i64 {
+    var err = 0;
+    return vp9_encoder_new(0, decide, &err);
+}
+fn control(bps, num, den, left): i64 {
+    var r = vp9_rate_new();
+    dr_rc_set_target(r, bps, num, den);
+    dr_rc_set_left(r, left);
+    return r;
+}
+
+fn modes(): i64 {
+    test_group("a target");
+    var e = rated(VP9ENC_RC_VBR, 60, DECIDE, 120000);
+    assert_eq((vp9_encoder_last_q(e) * 10) + vp9_encoder_last_ahead_q(e), 0 - 11, "no frame yet, of either kind");
+    assert_eq(vp9_encoder_set_frames_left(e, 20), DR_OK, "20 pictures to come");
+    var bits = code(e, 0, 20);
+    within(permille(bits, 20, 120000, 30, 1), 940, 1060, "120 kb/s over 20 pictures, within 6%");
+    assert_eq(Bares + Recs + Aheads, 0, "nothing is coded again, nothing shown again, nothing ahead");
+    assert_eq(replays(control(120000, 30, 1, 20), e, 20, 0), 1, "every index is the controller's");
+    assert_eq(twins(plain(DECIDE), 20), 20, "and the bytes are those of these indices");
+    # a key frame every seven, 25 pictures a second, the length not told
+    e = rated(VP9ENC_RC_VBR, 60, DECIDE, 150000);
+    vp9_encoder_set_key_interval(e, 7);
+    assert_eq(vp9_encoder_set_frame_rate(e, 25, 1), DR_OK, "another rate than 30, behind the target");
+    code(e, 0, 16);
+    assert_eq(replays(control(150000, 25, 1, 0), e, 16, 7), 1, "the target is its, and the key frames are planned for");
+    var f = plain(DECIDE);
+    vp9_encoder_set_key_interval(f, 7);
+    assert_eq(twins(f, 16), 16, "the same bytes");
+    # key frames alone
+    var keys = DECIDE - VP9ENC_DECIDE_P;
+    e = rated(VP9ENC_RC_VBR, 60, keys, 380000);
+    vp9_encoder_set_frames_left(e, 8);
+    bits = code(e, 0, 8);
+    within(permille(bits, 8, 380000, 30, 1), 940, 1060, "380 kb/s over eight key frames, within 6%");
+    assert_eq(replays(control(380000, 30, 1, 8), e, 8, 1), 1, "the plan has key frames alone");
+    assert_eq(twins(plain(keys), 8), 8, "the same bytes");
+    # an index that no plan goes below
+    e = rated(VP9ENC_RC_CQ, 121, DECIDE, 4000000);
+    code(e, 0, 5);
+    assert_eq(load64(Got + 8) + load64(Got + 32), 242, "more bits than it can spend at 121: it stays there");
+    assert_lt(load64(Got), 121, "...but for the key frame, which is finer");
+    vp9_encoder_set_q(e, 80);
+    code(e, 5, 5);
+    assert_eq(load64(Got + 32), 80, "...and goes on at another that it is told");
+    # what may be chosen from
+    e = rated(VP9ENC_RC_VBR, 60, DECIDE, 4000000);
+    assert_eq(vp9_encoder_set_q_range(e, 66, 180), DR_OK, "a range");
+    code(e, 0, 3);
+    assert_eq(load64(Got + 16), 66, "its least");
+    e = rated(VP9ENC_RC_VBR, 60, DECIDE, 300);
+    vp9_encoder_set_q_range(e, 66, 180);
+    code(e, 0, 8);
+    assert_eq(load64(Got + 56), 180, "...and its last");
+    # index 0 loses nothing, and no target leads there, whatever there is to spend
+    e = rated(VP9ENC_RC_VBR, 0, DECIDE, 900000000);
+    code(e, 0, 3);
+    assert_eq(load64(Got) + load64(Got + 8) + load64(Got + 16), 3, "the least index is 1");
+    return 0;
+}
+
+# pictures that are coded ahead of their turn: each has an index and bits of its own in the plan
+fn aheads(): i64 {
+    test_group("pictures ahead of their turn");
+    Early = 4;
+    Last = 20;
+    var e = rated(VP9ENC_RC_VBR, 60, DECIDE, 75000);
+    vp9_encoder_set_frames_left(e, 21);
+    var bits = code(e, 0, 21);
+    assert_eq(Aheads, 5, "five of them in 21 pictures");
+    within(permille(bits, 21, 75000, 30, 1), 940, 1060, "what both take is the target, within 6%");
+    var finer = 0;
+    var k = 0;
+    while (k < 21) {
+        if (load64(Hid + (k * 8)) >= 0) { finer = finer + (load64(Hid + (k * 8)) < load64(Got + (k * 8))); }
+        k = k + 1;
+    }
+    assert_eq(finer, 5, "each at a finer index than the picture it comes with");
+    var c = load64(e + VP9E_RCS);
+    assert_eq(load64(c + DRRC_N + 16), 5, "the controller has learned five such,");
+    assert_eq(load64(c + DRRC_N + 8), 20, "twenty inter frames,");
+    assert_eq(load64(c + DRRC_LEFT), 0, "...and none is left of 21 pictures");
+    assert_eq(load64(c + DRRC_OFF), (21 * 2500) - bits, "the bits off target are those of the chunks");
+    assert_eq(twins(plain(DECIDE), 21), 21, "the same bytes as coded at these indices");
+    # a buffer that does not always hold them
+    Kind = 1;
+    Early = 3;
+    Last = 30;
+    e = rated(VP9ENC_RC_CBR, 60, DECIDE, 6000);
+    vp9_encoder_set_buffer(e, 70, 70);
+    Full = 420;
+    Size = 420;
+    Share = 200;
+    var both = 0;
+    var wrong = 0;
+    var dropped = 0;
+    k = 0;
+    while (k < 24) {
+        code(e, k, 1);
+        dropped = dropped + Drops;
+        both = both + ((Aheads != 0) && (Bares != 0));
+        if (Drops != 0) {
+            var q = 0;
+            var b = 0;
+            var n = vp9_encoder_rc_recodes(e, 1);
+            wrong = wrong + (vp9_encoder_rc_recode(e, 1, n - 1, &q, &b) != DR_OK) + (q != 255) + (b < 100);
+            wrong = wrong + (vp9_encoder_rc_recode(e, 1, n, &q, &b) != DR_ERR_BOUNDS) + (q != (0 - 1)) + (b != 0);
+            wrong = wrong + (vp9_encoder_rc_recode(e, 1, 0 - 1, &q, &b) != DR_ERR_BOUNDS);
+        }
+        if ((k > 0) && (Bares == 0)) { wrong = wrong + Dry; }
+        k = k + 1;
+    }
+    assert_gt(dropped, 1, "some are left out, too large at 255");
+    assert_gt(both, 3, "others leave no room for the picture they come with: the last one again, in the same chunk");
+    assert_eq(wrong, 0, "...after that was tried; and no chunk is more than there is");
+    Early = 0;
+    Kind = 0;
+    return 0;
+}
+
+# a buffer that a cut would run dry
+fn recodes(): i64 {
+    test_group("a buffer");
+    Cut = 7;
+    var e = rated(VP9ENC_RC_CBR, 60, DECIDE, 150000);
+    assert_eq(vp9_encoder_set_buffer(e, 200, 160), DR_OK, "200 ms of the target, 160 of them there");
+    Full = 24000;
+    Size = 30000;
+    Share = 5000;
+    code(e, 0, 14);
+    assert_gt(Recs, 0, "a picture is coded again");
+    assert_eq(Dry + Bares, 0, "the buffer never runs dry, and no picture is shown again");
+    assert_eq(twins(plain(DECIDE), 14), 14, "the same bytes as coded once at those indices");
+    # noise that no index makes small enough
+    Cut = 1000;
+    Kind = 1;
+    e = rated(VP9ENC_RC_CBR, 60, DECIDE, 6000);
+    vp9_encoder_set_buffer(e, 300, 300);
+    vp9_encoder_set_q_range(e, 1, 200);
+    Full = 1800;
+    Size = 1800;
+    Share = 200;
+    var k = 0;
+    var bare = 0;
+    var odd = 0;
+    var first = 0;
+    while (k < 24) {
+        var dry = Full;
+        code(e, k, 1);
+        # (the key frame is kept as it is, and pictures that are shown again pay its debt)
+        if ((k > 0) && (Bares == 0)) { first = first + Dry; }
+        if (Bares != 0) {
+            bare = bare + 1;
+            var q = 0;
+            var b = 0;
+            vp9_encoder_rc_recode(e, 0, vp9_encoder_rc_recodes(e, 0) - 1, &q, &b);
+            odd = odd + (q != 255) + (b <= dry) + (vp9_encoder_last_q(e) != 255);
+            odd = odd + (vp9_encoder_blocks(e, 12) != 0) + (vp9_encoder_blocks(e, 17) != 0);
+            odd = odd + (load64(Lens) != 1) + (load8(load64(Outs)) != 0x88) + (same_picture(Pic, Was) == 0);
+        }
+        dr_frame_copy(Was, Pic);
+        k = k + 1;
+    }
+    assert_gt(bare, 3, "pictures shown again, where 255 is not enough");
+    assert_eq(odd, 0, "each after 255 was tried: a byte, no blocks, and the last picture");
+    assert_eq(first, 0, "no other frame but the key frame is more than there is");
+    Kind = 0;
+    return 0;
+}
+
+fn settings(): i64 {
+    test_group("settings");
+    var err = 0;
+    var e = vp9_encoder_new(30, DECIDE, &err);
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_VBR), DR_ERR_BOUNDS, "no mode but the fixed index without a target,");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_CBR), DR_ERR_BOUNDS, "none of them");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_CQ), DR_ERR_BOUNDS, "of the three");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_FIXED), DR_OK, "that one always");
+    assert_eq(vp9_encoder_set_bitrate(e, 0), DR_ERR_BOUNDS, "no target of nothing");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_VBR), DR_ERR_BOUNDS, "...and it is none");
+    assert_eq(vp9_encoder_set_bitrate(e, 29), DR_ERR_BOUNDS, "less than a bit a picture, at 30 a second");
+    assert_eq(vp9_encoder_set_bitrate(e, 30), DR_OK, "a bit a picture");
+    assert_eq(vp9_encoder_set_bitrate(e, DRRC_BPS_MAX + 1), DR_ERR_BOUNDS, "more than 2^40");
+    assert_eq(vp9_encoder_set_frame_rate(e, 31, 1), DR_ERR_BOUNDS, "a rate that leaves the target less than a bit");
+    assert_eq(load64(e + VP9E_FPSN), 30, "...leaves the encoder as it was");
+    assert_eq(vp9_encoder_set_frame_rate(e, 0, 1), DR_ERR_BOUNDS, "no pictures a second");
+    assert_eq(vp9_encoder_set_frame_rate(e, 1, 0), DR_ERR_BOUNDS, "over nothing");
+    assert_eq(vp9_encoder_set_frame_rate(e, DRRC_FPS_MAX + 1, DRRC_FPS_MAX), DR_ERR_BOUNDS, "numbers past 2^20,");
+    assert_eq(vp9_encoder_set_frame_rate(e, DRRC_FPS_MAX, DRRC_FPS_MAX + 1), DR_ERR_BOUNDS, "either one");
+    assert_eq(vp9_encoder_set_frame_rate(e, DRRC_FPS_MAX, DRRC_FPS_MAX), DR_OK, "up to them");
+    var f = vp9_encoder_new(30, DECIDE, &err);
+    assert_eq(vp9_encoder_set_frame_rate(f, 1, DRRC_FPS_MAX), DR_OK, "with no target any of these");
+    assert_eq(vp9_encoder_set_bitrate(f, DRRC_BPS_MAX), DR_ERR_BOUNDS, "...and then no more than 2^40 a picture");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_FIXED - 1), DR_ERR_BOUNDS, "no mode before the first");
+    assert_eq(vp9_encoder_set_rc(e, VP9ENC_RC_CQ + 1), DR_ERR_BOUNDS, "nor behind the last");
+    assert_eq(vp9_encoder_set_q_range(e, 1, 256), DR_ERR_BOUNDS, "no index past 255,");
+    assert_eq(vp9_encoder_set_q_range(e, 0, 255), DR_ERR_BOUNDS, "nor 0, which loses nothing");
+    assert_eq(vp9_encoder_set_q_range(e, 9, 8), DR_ERR_BOUNDS, "nor a range backwards");
+    assert_eq(vp9_encoder_set_q_range(e, 255, 255), DR_OK, "one of a single index");
+    assert_eq(vp9_encoder_set_frames_left(e, 0 - 1), DR_ERR_BOUNDS, "fewer pictures than none");
+    assert_eq(vp9_encoder_set_buffer(e, 100, 101), DR_ERR_BOUNDS, "a buffer that is more than full");
+    # no encoder
+    var q = 0;
+    var b = 0;
+    assert_eq(vp9_encoder_set_rc(0, 0) + vp9_encoder_set_bitrate(0, 1000) + vp9_encoder_set_frame_rate(0, 1, 1)
+      + vp9_encoder_set_q_range(0, 0, 1) + vp9_encoder_set_frames_left(0, 1) + vp9_encoder_set_buffer(0, 1, 1)
+      + vp9_encoder_rc_trial(0, &q, &b) + vp9_encoder_rc_recode(0, 0, 0, &q, &b), 8 * DR_ERR_BOUNDS,
+      "no encoder: refused");
+    assert_eq((vp9_encoder_last_q(0) * 100) + vp9_encoder_last_bare(0) + vp9_encoder_rc_recodes(0, 0)
+      + vp9_encoder_last_ahead_q(0), 0 - 101,
+      "...and -1, 0, 0 and -1 of it");
+    assert_eq((q * 10) + b, 0 - 10, "...with -1 and 0 bits");
+    vp9_encoder_rc_trial(e, &q, &b);
+    return assert_eq((q * 10) + b, 0 - 10, "as of a trial that has not been");
+}
+
+# Settings that change between pictures
+fn changes(): i64 {
+    test_group("changes");
+    var err = 0;
+    # a target in the middle of a stream: the trial is an inter frame, its bits are of the clip, and the pictures
+    # before it are held against nobody
+    var e = vp9_encoder_new(4, DECIDE, &err);
+    vp9_encoder_set_frames_left(e, 30);
+    vp9_encoder_set_key_interval(e, 40);
+    code(e, 0, 6);
+    var c = load64(e + VP9E_RCS);
+    assert_eq(load64(c + DRRC_LEFT), 24, "pictures at a fixed index are counted: 24 to come,");
+    assert_eq(load64(c + DRRC_SINCE), 6, "the key frame six back,");
+    assert_eq(load64(c + DRRC_OFF), 0, "...and no more than that");
+    vp9_encoder_set_bitrate(e, 100000);
+    vp9_encoder_set_rc(e, VP9ENC_RC_VBR);
+    var bits = code(e, 6, 24);
+    var q = 0;
+    var b = 0;
+    assert_eq(vp9_encoder_rc_trial(e, &q, &b), DR_OK, "there was a trial,");
+    assert_gt(b, 300, "...of so many bits");
+    within(permille(bits, 24, 100000, 30, 1), 930, 1070, "the 24 pictures spend the target");
+    # one ahead of its turn at a fixed index is no picture: there are as many to come as there were
+    e = vp9_encoder_new(90, DECIDE, &err);
+    vp9_encoder_set_frames_left(e, 30);
+    Early = 3;
+    Last = 9;
+    code(e, 0, 5);
+    Early = 0;
+    assert_eq(Aheads, 2, "two ahead of their turn");
+    assert_eq(load64(load64(e + VP9E_RCS) + DRRC_LEFT), 25, "...and five pictures");
+    # from CBR to a fixed index: nothing is given up there, and CBR entered again is as it starts
+    e = rated(VP9ENC_RC_CBR, 60, DECIDE, 100000);
+    vp9_encoder_set_buffer(e, 100, 50);
+    Kind = 1;
+    code(e, 0, 4);
+    assert_gt(vp9_encoder_rc_recodes(e, 0), 0, "noise through a tenth of a second: attempts given up");
+    q = vp9_encoder_rc_recodes(e, 0);
+    assert_eq(vp9_encoder_rc_recode(e, 0, q, &q, &b), DR_ERR_BOUNDS, "not one more than there were");
+    vp9_encoder_set_rc(e, VP9ENC_RC_FIXED);
+    code(e, 4, 1);
+    assert_eq(vp9_encoder_rc_recodes(e, 0) + vp9_encoder_last_bare(e), 0, "none at a fixed index, where all is coded");
+    assert_eq(vp9_encoder_last_q(e), 60, "...and it is the encoder's");
+    vp9_encoder_set_rc(e, VP9ENC_RC_CBR);
+    assert_eq(dr_rc_fullness(load64(e + VP9E_RCS)), 5000, "the buffer as it starts");
+    Kind = 0;
+    # one ahead of its turn that was foreseen and does not come: the plan has none from there on
+    Early = 5;
+    Last = 6;
+    e = rated(VP9ENC_RC_VBR, 60, DECIDE, 100000);
+    code(e, 0, 6);
+    c = load64(e + VP9E_RCS);
+    assert_eq(load64(c + DRRC_EVERY), 5, "one every five");
+    Early = 0;
+    code(e, 6, 1);
+    assert_eq(load64(c + DRRC_EVERY), 0, "...until there is none at its place");
+    return 0;
+}
+
+fn memory(): i64 {
+    test_group("memory");
+    Cut = 6;
+    Early = 3;
+    Last = 30;
+    var e = rated(VP9ENC_RC_CBR, 1, DECIDE, 200000);
+    vp9_encoder_set_buffer(e, 200, 160);
+    var k = 0;
+    var kept = 0;
+    while (k < 30) {
+        var n_later = given(k);
+        var len = 0;
+        var err = 0;
+        if (k == 20) { kept = dr_alloc_global_bytes(); }
+        vp9_encoder_encode_ahead(e, Src, Given, n_later, &len, 0, &err);
+        k = k + 1;
+    }
+    assert_eq(dr_alloc_global_bytes(), kept, "behind the twentieth frame nothing is taken");
+    Cut = 1000;
+    Early = 0;
+    picture(Later, 3);
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure of an allocation is DR_ERR_OOM, and stays");
+    assert_gt(n, 30, "...over two pictures with a target, and one ahead");
+    return 0;
+}
+fn oom_op(how): i64 {
+    var err = 0;
+    var e = vp9_encoder_new(1, VP9ENC_DECIDE_P, &err);
+    if (e == 0) { return err; }
+    vp9_encoder_set_bitrate(e, 20000);
+    vp9_encoder_set_rc(e, VP9ENC_RC_CBR);
+    vp9_encoder_set_buffer(e, 50, 50);
+    var len = 0;
+    var rec = 0;
+    var k = 0;
+    while (k < 2) {
+        if (vp9_encoder_encode_ahead(e, Src, Later, 2, &len, &rec, &err) == 0) {
+            if ((len != 0) || (rec != 0) || (vp9_encoder_err(e) != err)) { return 0 - 1; }
+            return err;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+
+var Was = 0;      # the picture before
+fn main() {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    var err = 0;
+    Got = alloc(64 * 8);
+    Outs = alloc(64 * 8);
+    Lens = alloc(64 * 8);
+    Hid = alloc(64 * 8);
+    Later = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
+    Src = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
+    Was = dr_frame_new(W, H, 3, 1, 1, 8, 0, &err);
+    Dec = vp9_decoder_new();
+    assert_eq(vp9_enc_tables(), DR_OK, "the tables");
+    model();
+    scenarios();
+    modes();
+    aheads();
+    recodes();
+    settings();
+    changes();
+    memory();
+    assert_eq(States, Coded, "behind every picture the encoder's state is that of who reads it");
+    assert_eq(Bad, 0, "every picture is what drishti's decoder makes");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

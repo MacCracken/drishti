@@ -7,15 +7,21 @@
 #                                 refs; force: the number of a picture that vp8_encoder_force_key makes a key frame, 0
 #                                 none; qstep: picture k is coded at ( q + k * qstep ) % 128; made: the index that the
 #                                 encoder is made with, before it is told q (q); first: the most bytes that the first
-#                                 partition may have (VP8F_FIRST; 0, what its size can say)
+#                                 partition may have (VP8F_FIRST; 0, what its size can say). Rate control: bps
+#                                 (vp8_encoder_set_bitrate; 0, none) and rc (vp8_encoder_set_rc; VP8ENC_RC_VBR with a
+#                                 target); fpsn fpsd (30 1); told: 1, and it is told how many pictures come; buf init
+#                                 (vp8_encoder_set_buffer; 6000 4000); qmin qmax (0 127); from: the picture that the
+#                                 mode begins with (0); listed: 1, and picture k's index is byte k of build/vp8-enc.q
 #   IN   build/vp8-enc.yuv        the pictures: planes Y U V, one byte a sample
 #   OUT  build/vp8-enc.ivf        the stream
 #   OUT  build/vp8-enc-recon.yuv  the reconstructions, as the pictures
-#   stdout: "PRICE k a" for each picture k that was coded again, its first partition having been too long: what a bit of
-#   that partition weighed; and a SUMMARY line, last: "SUMMARY frames=N bytes=N
-#   whole=N sub=N bare=N inter=N split=N golden=N altref=N keys=N sse_y=N sse_u=N sse_v=N largest=N taken=N" (the
-#   macroblocks of each kind, vp8_encoder_mbs; the squared error of each plane over every picture; the bytes of the
-#   largest frame, and those the encoder took from the global allocator)
+#   stdout: "TRIAL k q b", the frame that the controller coded once to measure the clip: with picture k, at index q, in
+#   b bits; "GAVE k q b" for each attempt at picture k that was given up as too large; "BARE k"; "PRICE k a" for each
+#   picture k that was coded again, its first partition having been too long: what a bit of that partition weighed; and
+#   a SUMMARY line, last: "SUMMARY frames=N bytes=N whole=N sub=N bare=N inter=N split=N golden=N altref=N
+#   keys=N sse_y=N sse_u=N sse_v=N largest=N taken=N" (the macroblocks of each kind, vp8_encoder_mbs; the squared error
+#   of each plane over every picture; the bytes of the largest frame, and those the encoder took from the global
+#   allocator)
 #
 # Build: cyrius build programs/vp8-enc.cyr build/drishti-vp8-enc
 
@@ -81,6 +87,28 @@ fn ep_sse(a, b, n): i64 {
     while (i < n) { var d = load8(a + i) - load8(b + i); s = s + (d * d); i = i + 1; }
     return s;
 }
+# what the stream does not show of picture k's rate control; the trial's index, `was` the one it had before
+fn ep_rated(e, k, was): i64 {
+    var q = 0;
+    var b = 0;
+    vp8_encoder_rc_trial(e, &q, &b);
+    if (q != was) { ep_three("TRIAL ", k, q, b); }
+    was = q;
+    var i = 0;
+    while (i < vp8_encoder_rc_recodes(e)) {
+        vp8_encoder_rc_recode(e, i, &q, &b);
+        ep_three("GAVE ", k, q, b);
+        i = i + 1;
+    }
+    if (vp8_encoder_last_bare(e) != 0) { ep_field("BARE ", k); ep_puts("\n"); }
+    return was;
+}
+fn ep_three(name: cstring, k, q, b): i64 {
+    ep_field(name, k);
+    ep_field(" ", q);
+    ep_field(" ", b);
+    return ep_puts("\n");
+}
 fn ep_stop(why: cstring, err): i64 {
     ep_puts("SUMMARY stopped: ");
     ep_field(why, err);
@@ -118,6 +146,18 @@ fn main(): i64 {
     if (err == DR_OK) { err = vp8_encoder_set_version(e, ep_cfg("version", 0)); }
     if (err == DR_OK) { err = vp8_encoder_set_key_interval(e, ep_cfg("keyint", 0)); }
     if (err == DR_OK) { err = vp8_encoder_set_refs(e, ep_cfg("refs", 3)); }
+    if (err == DR_OK) { err = vp8_encoder_set_frame_rate(e, ep_cfg("fpsn", 30), ep_cfg("fpsd", 1)); }
+    var bps = ep_cfg("bps", 0);
+    if ((err == DR_OK) && (bps != 0)) { err = vp8_encoder_set_bitrate(e, bps); }
+    if (err == DR_OK) { err = vp8_encoder_set_buffer(e, ep_cfg("buf", 6000), ep_cfg("init", 4000)); }
+    if (err == DR_OK) { err = vp8_encoder_set_q_range(e, ep_cfg("qmin", 0), ep_cfg("qmax", 127)); }
+    if ((err == DR_OK) && (ep_cfg("told", 0) != 0)) { err = vp8_encoder_set_frames_left(e, frames); }
+    var trial = 0 - 1;                             # (its index, as long as there was none)
+    var listed = 0;
+    if (ep_cfg("listed", 0) != 0) {
+        listed = alloc(frames + 1);
+        if (file_read_all("build/vp8-enc.q", listed, frames + 1) != frames) { return ep_stop("indices ", frames); }
+    }
     if (err != DR_OK) { return ep_stop("setting ", err); }
     taken = dr_alloc_global_bytes() - before;
     var src = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
@@ -135,7 +175,12 @@ fn main(): i64 {
         var p = 0;
         while (p < 3) { at = at + ep_plane(src, p, at, 0); p = p + 1; }
         if (step != 0) { vp8_encoder_set_q(e, (q + (k * step)) % 128); }
+        if (listed != 0) { vp8_encoder_set_q(e, load8(listed + k)); }
         if ((k > 0) && (k == ep_cfg("force", 0))) { vp8_encoder_force_key(e); }
+        if ((bps != 0) && (k == ep_cfg("from", 0))) {
+            err = vp8_encoder_set_rc(e, ep_cfg("rc", VP8ENC_RC_VBR));
+            if (err != DR_OK) { return ep_stop("mode ", err); }
+        }
         var len = 0;
         var rec = 0;
         before = dr_alloc_global_bytes();
@@ -143,6 +188,7 @@ fn main(): i64 {
         taken = taken + dr_alloc_global_bytes() - before;
         if (out == 0) { ep_field("picture ", k); return ep_stop(" encode ", err); }
         if (len > largest) { largest = len; }
+        trial = ep_rated(e, k, trial);
         if (load64(e + VP8E_DEAR) != 1) {
             ep_field("PRICE ", k);
             ep_field(" ", load64(e + VP8E_DEAR));

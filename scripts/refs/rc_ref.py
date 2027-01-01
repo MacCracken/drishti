@@ -107,7 +107,7 @@ def check_fixed_point():
 
 
 # ---------------------------------------------------------------- the controller (the design, written out again)
-KEY, INTER = 0, 1
+KEY, INTER, AHEAD = range(3)     # (the last one is VP9's alone: 0.11.8)
 # the model's constants (Q16): curvature C and slope B of log2( bits / pixel ) over log2( step ) per frame type, a key
 # frame's prior scale, an inter frame's scale over a key frame's — model_fit( )'s, from CURVES (asserted in main)
 MODEL_C = (-5757, -5928)
@@ -276,6 +276,9 @@ def tdiv(a, b):
 
 
 class Controller:
+    qtop = 255                  # the last index there is
+    trial = None                # the frame coded once to measure the clip: (index, bits)
+
     def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0, mode=VBR, buf_ms=BUFMS0,
                  init_ms=INITMS0, floor=0, keyint=0):
         self.ac, self.bd = ac, bd
@@ -287,9 +290,10 @@ class Controller:
         self.qmin, self.qmax = qmin, qmax
         self.left = left
         self.C, self.B, s0, self.ki, self.step_max = self.model()
-        self.S = [s0, s0 + self.ki]
+        self.S = [s0, s0 + self.ki, s0 + self.ki + 65536]
+        self.fine, self.every, self.behind = [0] * 3, 0, 0
         self.limit = None       # the most bits the next picture may take beside CBR's buffer (0.9.7: H.264's levels)
-        self.n = [0, 0]
+        self.n = [0] * 3
         self.off = 0
         self.qprev = -1
         self.delay = 0
@@ -322,6 +326,7 @@ class Controller:
         return min(rooms) if rooms else None
 
     def shape(self, t, L):
+        t = min(t, INTER)
         return ((self.B[t] * L) >> 16) + ((self.C[t] * ((L * L) >> 16)) >> 16)
 
     def lq(self, q):
@@ -348,16 +353,26 @@ class Controller:
             nk += (d0 + w - 1) // self.keyint - d0 // self.keyint
         return nk
 
+    def own(self, t, q):
+        """the index of a frame of type t where the plan's is q: the least of the range whose step is at most `fine` finer"""
+        return next(a for a in range(self.qmin, q + 1) if self.lq(a) >= self.lq(q) - self.fine[t] or a == q) if self.fine[t] and q > self.qmin else q
+
+    def window_ahead(self, t, w):
+        """the window's frames ahead of their turn: this one when it is, and those at a multiple of their interval from the last"""
+        d = 0 if t == AHEAD else self.behind
+        return (t == AHEAD) + sum((d + j) % self.every == 0 for j in range(1, w)) if self.every else int(t == AHEAD)
+
     def pick(self, t):
         lnpix = log2_q16(self.npix)
         w = self.window()
         nk = self.window_keys(t, w)
+        na = self.window_ahead(t, w)
         ni = w - nk
         budget = max(w * self.bpt + self.off, w * 8)
         lo, hi = self.qmin, self.qmax
         if self.mode == CQ and self.floor > lo:
             lo = min(self.floor, hi)
-        if t == INTER and self.n[INTER] > 0:
+        if t != KEY and self.n[INTER] > 0:
             l0 = self.lq(self.qprev)
             while lo < hi and self.lq(lo) < l0 - self.step_max:
                 lo += 1
@@ -365,7 +380,7 @@ class Controller:
                 hi -= 1
 
         def tot(q):
-            return nk * self.bits(KEY, q, lnpix) + ni * self.bits(INTER, q, lnpix)
+            return sum(n * self.bits(of, self.own(of, q), lnpix) for of, n in ((KEY, nk), (INTER, ni), (AHEAD, na)) if n)
         a, b = lo, hi
         while a < b:
             m = (a + b) >> 1
@@ -381,7 +396,7 @@ class Controller:
         if self.room() is not None:
             # the hard limit: the frame predicted at most half of what it may take, past the clamp to the range's top
             cap = tdiv(self.room(), 2)
-            while q < self.qmax and self.bits(t, q, lnpix) > cap:
+            while q < self.qmax and self.bits(t, self.own(t, q), lnpix) > cap:
                 q += 1
         return q
 
@@ -408,7 +423,13 @@ class Controller:
 
     def calibrate(self, q, bits):
         m = self.measure(KEY, q, bits)
-        self.S = [m, m + self.ki]
+        self.S[:2] = [m, m + self.ki]
+        self.follow()
+
+    def follow(self):
+        """until there has been one, a frame ahead of its turn is taken for two inter frames"""
+        if not self.n[AHEAD]:
+            self.S[AHEAD] = self.S[INTER] + 65536
 
     def step(self, x):
         c0, c1, g = self.c
@@ -424,13 +445,13 @@ class Controller:
     def learn(self, t, q, bits):
         m = self.measure(t, q, bits)
         n = self.n[t]
-        if t == KEY:
+        if t != INTER:
             if n == 0:
-                self.S[KEY] = m
-                if self.n[INTER] == 0:
+                self.S[t] = m
+                if t == KEY and self.n[INTER] == 0:
                     self.S[INTER] = m + self.ki
             else:
-                self.S[KEY] += ((m - self.S[KEY]) * GAIN_KEY) >> 16
+                self.S[t] += ((m - self.S[t]) * GAIN_KEY) >> 16
         else:
             s = self.S[INTER]
             if n == 0:
@@ -446,17 +467,68 @@ class Controller:
                 s = self.step(m << 8) >> 8
             self.S[INTER] = s
         self.n[t] = n + 1
+        self.follow()
+
+    def picture(self, t, attempt):
+        """ONE PICTURE of type t, as VP8's and VP9's encoders have it (0.11.8; src/rc.cyr dr_rc_open, dr_rc_again). attempt(
+        q, bare ) codes it at index q, or with nothing in it, and says its bits. Returns the index of the one that stays,
+        whether it is bare, and the attempts given up as too large, (q, bits) each. The rules: the first picture of all is
+        coded once to measure the clip, and the scales are set by it, its own type's from what it came to; then it is coded at
+        the index chosen anew, unless that is the same one. What is learned is the first attempt that could stay. While a
+        picture has more bits than it may have, it is coded again, coarser: a key frame up to the range's last index as far as
+        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index."""
+        if t != AHEAD and self.behind >= self.every:
+            self.every = 0                                # (the one that was foreseen has not come)
+        plan = self.pick(t)
+        q = self.own(t, plan)
+        bits = None
+        if self.trial is None:
+            self.trial = (q, attempt(q, False))
+            m = self.measure(t, *self.trial)
+            self.S[:2] = [m, m + self.ki] if t == KEY else [m - self.ki, m]
+            self.follow()
+            plan = self.pick(t)
+            if self.own(t, plan) == q:
+                bits = self.trial[1]
+            q = self.own(t, plan)
+        if bits is None:
+            bits = attempt(q, False)
+        self.learn(t, q, bits)
+        top, gave, bare = self.qmax, [], False
+        while self.room() is not None and bits > self.room():
+            if q == top:
+                if t == KEY:
+                    break
+                if q == self.qtop:
+                    gave.append((q, bits))
+                    bits, bare = attempt(q, True), True
+                    break
+                top = self.qtop
+            gave.append((q, bits))
+            q = top if len(gave) > RECODE_MAX else self.recode_q(t, q, bits, top)
+            bits = attempt(q, False)
+            plan = max(plan, q)
+        self.spend(t, plan, bits)
+        return q, bare, gave
 
     def spend(self, t, q, bits):
         """the accounts, of the picture kept"""
-        self.off += self.bpt - bits
+        self.off += (self.bpt if t != AHEAD else 0) - bits
         self.off = max(-2**60, min(2**60, self.off))      # held within +-DRRC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
             self.off = min(self.off, self.buf_bits() - self.init_bits())
+        self.qprev = q
+        if t == AHEAD:                                    # (beside the pictures: none of them is done by it)
+            self.behind = 0
+        else:
+            self.count(t)
+
+    def count(self, t):
+        """a picture coded, by the controller's choice or not"""
         if self.left > 0:
             self.left -= 1
-        self.qprev = q
         self.since = 1 if t == KEY else self.since + 1
+        self.behind += 1
 
 
 # ---------------------------------------------------------------- H.264 (0.9.7)
@@ -536,6 +608,8 @@ H264_C, H264_B, H264_S0, H264_KI = (-2042, -3403), (-23152, -43588), 123478, -24
 
 class H264Controller(Controller):
     """src/h264_rate.cyr's: QPs for indices, QP / 6 their log2 step, 6 QPs at most from one inter frame to the next."""
+    qtop = 51
+
     def __init__(self, w, h, bps, num, den, qmin=0, qmax=51, **kw):
         while num > 1 << 20 or den > 1 << 20:
             num, den = (num + 1) >> 1, (den + 1) >> 1

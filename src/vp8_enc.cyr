@@ -30,6 +30,16 @@
 # squared factor; five eighths of that is best over five clips at four quantizers, by 2% of the bits, for key frames
 # and for others.
 #
+# RATE CONTROL (0.11.8; vp8_encoder_set_rc): the index of each frame is the encoder's (VP8ENC_RC_FIXED), or the shared
+# controller's (src/rc.cyr, src/vp8_rate.cyr), which may ask for a frame again, at another index (dr_rc_again).
+# Nothing that an attempt leaves is read by the next, nor by a later frame unless it is the one that stays: a stream
+# coded with a target is byte for byte the one that is coded at the same indices. A key frame is finer than the plan
+# says (VP8ENC_KEY_FINE): what it has lasts where the scene stands still. Over eight clips of real footage, 33
+# pictures each, at four indices, that saves 4.4% of the bits; 10 to 19% where little moves, and it costs 1 to 3%
+# where all does. A frame that no index makes small enough for the buffer of VP8ENC_RC_CBR is coded bare: every
+# macroblock the last picture's, without motion, without a coefficient and without the loop filter, which is that
+# picture again.
+#
 # A PARTITION THAT IS TOO LONG. The first one's size has 19 bits, a token partition's 24 (9.1, 9.5), which pictures of
 # many megapixels can pass. Such a frame is coded again: with one token partition, whose size nothing says, where it
 # was one of those; where it was the first one, which holds modes and vectors, with each of its bits weighing four
@@ -54,6 +64,11 @@ enum Vp8EncConst {
     VP8ENC_MOST   = 4611686018427387904;      # 2^62: no candidate yet
     VP8ENC_DEAR   = 65536;                    # the most that a bit of the first partition weighs, 1 one of a token's
     VP8ENC_KINDS  = 7;                        # the kinds of macroblock vp8_encoder_mbs counts
+    VP8ENC_KEY_FINE = 43691;                  # with a target: how much finer a key frame is, log2 of the step, Q16
+    VP8ENC_RC_FIXED = 0;                      # vp8_encoder_set_rc: every frame at the encoder's index (the default),
+    VP8ENC_RC_VBR   = 1;                      # or at one that is chosen to spend vp8_encoder_set_bitrate's target,
+    VP8ENC_RC_CBR   = 2;                      # through vp8_encoder_set_buffer's buffer, which never runs dry,
+    VP8ENC_RC_CQ    = 3;                      # or never below the encoder's index, whatever is left
 }
 
 # Vp8Enc (VP8E_SIZE bytes, kept)
@@ -99,7 +114,14 @@ enum Vp8Enc {
     VP8E_LAMM   = 464;    # the motion search's lambda
     VP8E_KEEPJ  = 472;    # the best inter choice's cost: its record is in the scratch
     VP8E_DEAR   = 480;    # what a bit of the first partition weighs, 1 but where that was too long
-    VP8E_SIZE   = 488;
+    VP8E_RC     = 488;    # VP8ENC_RC_*,
+    VP8E_RCS    = 496;    # the controller,
+    VP8E_BPS    = 504;    # its target, 0: none,
+    VP8E_FPSN   = 512;    # and pictures a second, FPSN / FPSD
+    VP8E_FPSD   = 520;
+    VP8E_LASTQ  = 528;    # the index of the frame at work, and behind it of the last frame; -1 before the first
+    VP8E_BARE   = 536;    # 1 when that one was coded bare
+    VP8E_SIZE   = 544;
 }
 # The scratch of the search
 enum Vp8EncScr {
@@ -739,7 +761,7 @@ fn vp8_enc_behind(e, at): i64 {
 # The level of the loop filter, looked for by that error: from three eighths of the quantizer index, or from the last
 # frame's level where that leaves less, eight up and down, then four, two and one around the best so far
 fn vp8_enc_level(e): i64 {
-    var level = (load64(e + VP8E_Q) * 3) >> 3;
+    var level = (load64(e + VP8E_LASTQ) * 3) >> 3;
     var best = vp8_enc_behind(e, level);
     var sse = vp8_enc_behind(e, load64(e + VP8E_LASTLF));
     if (sse < best) { best = sse; level = load64(e + VP8E_LASTLF); }
@@ -843,7 +865,7 @@ fn vp8_enc_header(e, key, parts): i64 {
     store64(s + VP8S_SIMPLE, load64(e + VP8E_VERSION) & 1);   # (9.1's table: versions 1 and 3)
     store64(s + VP8S_SHARP, load64(e + VP8E_SHARP));
     store64(s + VP8S_PARTS, parts);
-    store64(s + VP8S_Q, load64(e + VP8E_Q));
+    store64(s + VP8S_Q, load64(e + VP8E_LASTQ));
     store64(s + VP8S_KEEP, 1);
     store64(s + VP8S_NEW_LAST, 1);
     store64(s + VP8S_SKIP, 1);
@@ -883,6 +905,35 @@ fn vp8_enc_key_due(e): i64 {
     var n = load64(e + VP8E_KEYINT);
     return (n != 0) && (load64(e + VP8E_SINCE) >= n);
 }
+# The macroblocks of a frame with nothing in it: the last picture's, where they are, and its samples
+fn vp8_enc_bare(e): i64 {
+    var d = load64(e + VP8E_DEC);
+    var w = load64(e + VP8E_WHOLE);
+    var all = load64(w + VP8F_COLS) * load64(w + VP8F_ROWS);
+    dr_fill(e + VP8E_STATS, 0, 40);
+    dr_fill(e + VP8E_FROM, 0, 32);
+    dr_fill(load64(w + VP8F_MBS), 0, (load64(w + VP8F_COLS) + 1) * (load64(w + VP8F_ROWS) + 1) * VP8MB_SIZE);
+    var i = 0;
+    while (i < all) {
+        var m = vp8_whole_mb(w, i % load64(w + VP8F_COLS), i / load64(w + VP8F_COLS));
+        store8(m + VP8MB_REF, 1);
+        store8(m + VP8MB_YMODE, VP8_ZEROMV);
+        store8(m + VP8MB_SKIP, 1);
+        i = i + 1;
+    }
+    store64(e + VP8E_STATS + 16, all);
+    store64(e + VP8E_STATS + 24, all);
+    store64(e + VP8E_FROM + 8, all);
+    var to = load64(d + VP8D_REFS);
+    var from = load64(d + VP8D_REFS + 8);
+    i = 0;
+    while (i < 3) {
+        dr_copy(dr_frame_plane_ptr(to, i), dr_frame_plane_ptr(from, i),
+          dr_frame_plane_stride(to, i) * dr_frame_plane_alloc_h(to, i) * 2);
+        i = i + 1;
+    }
+    return 0;
+}
 # The source, padded already, as a frame, key frame or not, in so many token partitions: its bytes at *out, *out_len of
 # them, and its picture, filtered. DR_ERR_OVERSIZE where a partition is too long: it may be coded again, for nothing
 # that an attempt leaves is read by the next one
@@ -892,7 +943,8 @@ fn vp8_enc_attempt(e, key, parts, out, out_len): i64 {
     var s = load64(w + VP8F_STATE);
     var rec = load64(d + VP8D_REFS);
     vp8_enc_header(e, key, parts);
-    vp8_enc_macroblocks(e);
+    var bare = load64(e + VP8E_BARE);
+    if (bare != 0) { vp8_enc_bare(e); } else { vp8_enc_macroblocks(e); }
     var all = load64(w + VP8F_COLS) * load64(w + VP8F_ROWS);
     var skipped = load64(e + VP8E_STATS + 16);
     store64(s + VP8S_P_SKIP, vp8_enc_odds(all - skipped, skipped));
@@ -905,16 +957,57 @@ fn vp8_enc_attempt(e, key, parts, out, out_len): i64 {
     var err = vp8_enc_probs(e, s);
     if (err != DR_OK) { return err; }
     store64(s + VP8S_LEVEL, load64(e + VP8E_LEVEL));
-    if (load64(e + VP8E_LEVEL) < 0) {
-        store64(s + VP8S_LEVEL, (load64(e + VP8E_Q) * 3) >> 3);
+    if (bare != 0) { store64(s + VP8S_LEVEL, 0); }
+    elif (load64(e + VP8E_LEVEL) < 0) {
+        store64(s + VP8S_LEVEL, (load64(e + VP8E_LASTQ) * 3) >> 3);
         if ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_LOOP) != 0) { store64(s + VP8S_LEVEL, vp8_enc_level(e)); }
     }
     vp8_enc_filter(e, rec);
     store64(out, vp8_write_frame(w, out_len, &err));
     return err;
 }
+# ...at the index q, or bare, coded again where a partition is too long
+fn vp8_enc_coded(e, key, q, bare, out, out_len): i64 {
+    var parts = load64(e + VP8E_PARTS);
+    store64(e + VP8E_LASTQ, q);
+    store64(e + VP8E_BARE, bare);
+    store64(e + VP8E_DEAR, 1);
+    var err = vp8_enc_attempt(e, key, parts, out, out_len);
+    while ((err == DR_ERR_OVERSIZE) && (load64(e + VP8E_DEAR) < VP8ENC_DEAR)) {
+        if (load64(load64(e + VP8E_WHOLE) + VP8F_LONG) == 0) { store64(e + VP8E_DEAR, load64(e + VP8E_DEAR) << 2); }
+        elif (parts > 1) { parts = 1; }
+        else { return err; }   # (one that no size limits is too long for memory)
+        err = vp8_enc_attempt(e, key, parts, out, out_len);
+    }
+    return err;
+}
+# ...at the index that is the encoder's, or at those that the controller asks for
+fn vp8_enc_rated(e, key, out, out_len): i64 {
+    var r = load64(e + VP8E_RCS);
+    var t = DRRC_INTER;
+    if (key != 0) { t = DRRC_KEY; }
+    if (load64(e + VP8E_RC) == VP8ENC_RC_FIXED) {
+        var err = vp8_enc_coded(e, key, load64(e + VP8E_Q), 0, out, out_len);
+        if (err == DR_OK) { dr_rc_count(r, t); }   # (for a target that may follow: its bits are held against nobody)
+        return err;
+    }
+    var q = dr_rc_open(r, t, load64(e + VP8E_W) * load64(e + VP8E_H));
+    while (1) {
+        var err = vp8_enc_coded(e, key, q, 0, out, out_len);
+        if (err != DR_OK) { return err; }
+        var next = dr_rc_again(r, load64(out_len) * 8);
+        if (next == DRRC_BARE) {
+            err = vp8_enc_coded(e, key, q, 1, out, out_len);
+            if (err != DR_OK) { return err; }
+            next = dr_rc_again(r, load64(out_len) * 8);
+        }
+        if (next == DRRC_KEPT) { return DR_OK; }
+        q = next;
+    }
+    return DR_OK;
+}
 # What the next frame has of this one, once it is the one that stays: its vectors, its filter's level, and how often it
-# skipped, was intra, and who it was predicted from
+# skipped, was intra, and who it was predicted from; of a bare one, the vectors alone
 fn vp8_enc_left(e, key): i64 {
     var w = load64(e + VP8E_WHOLE);
     var s = load64(w + VP8F_STATE);
@@ -929,6 +1022,7 @@ fn vp8_enc_left(e, key): i64 {
         }
         y = y + 1;
     }
+    if (load64(e + VP8E_BARE) != 0) { return 0; }
     store64(e + VP8E_LASTLF, load64(s + VP8S_LEVEL));
     if (key != 0) { return 0; }
     store64(e + VP8E_EST, load64(s + VP8S_P_SKIP));
@@ -954,15 +1048,7 @@ fn vp8_enc_frame(e, out, out_len): i64 {
     if (rec == 0) { return err; }
     store64(d + VP8D_REFS, rec);
     store64(w + VP8F_SHOW, 1);
-    var parts = load64(e + VP8E_PARTS);
-    store64(e + VP8E_DEAR, 1);
-    err = vp8_enc_attempt(e, key, parts, out, out_len);
-    while ((err == DR_ERR_OVERSIZE) && (load64(e + VP8E_DEAR) < VP8ENC_DEAR)) {
-        if (load64(w + VP8F_LONG) == 0) { store64(e + VP8E_DEAR, load64(e + VP8E_DEAR) << 2); }
-        elif (parts > 1) { parts = 1; }
-        else { return err; }   # (one that no size limits is too long for memory)
-        err = vp8_enc_attempt(e, key, parts, out, out_len);
-    }
+    err = vp8_enc_rated(e, key, out, out_len);
     if (err != DR_OK) { return err; }
     vp8_enc_left(e, key);
     vp8_state_end(s);
@@ -992,6 +1078,9 @@ fn vp8_encoder_new(q, decide, out_err): i64 {
     store64(e + VP8E_PARTS, 1);
     store64(e + VP8E_LEVEL, 0 - 1);
     store64(e + VP8E_LASTLF, 0 - 1);
+    store64(e + VP8E_LASTQ, 0 - 1);
+    store64(e + VP8E_FPSN, 30);
+    store64(e + VP8E_FPSD, 1);
     store64(e + VP8E_ARENA, dr_arena_new(1 << 16));
     store64(e + VP8E_DEC, vp8_decoder_new());
     store64(e + VP8E_WHOLE, dr_alloc_keep(VP8F_SIZE));
@@ -1013,6 +1102,12 @@ fn vp8_encoder_new(q, decide, out_err): i64 {
     }
     if ((old == 0) || (load64(e + VP8E_SCR) == 0)) { return 0; }
     if ((load64(e + VP8E_MVS) == 0) || (load64(e + VP8E_MVP) == 0)) { return 0; }
+    dr_persist_begin();
+    store64(e + VP8E_RCS, vp8_rate_new());
+    dr_persist_end();
+    if (load64(e + VP8E_RCS) == 0) { return 0; }
+    vp8_encoder_set_q(e, q);               # (the controller's floor too: VP8ENC_RC_CQ)
+    vp8_encoder_set_key_interval(e, 0);    # (without VP8ENC_DECIDE_P the plan has key frames alone)
     dr_fill(load64(e + VP8E_MVP), 0, 40);
     dr_fill(load64(e + VP8E_SCR), 0, VP8ES_SIZE);
     dr_fill(load64(e + VP8E_WHOLE), 0, VP8F_SIZE);
@@ -1021,12 +1116,62 @@ fn vp8_encoder_new(q, decide, out_err): i64 {
     store64(out_err, DR_OK);
     return e;
 }
-# The quantizer index of the frames coded next, 0 to 127. DR_OK, or DR_ERR_BOUNDS and it stays as it was; so all of
-# these
+# The quantizer index of the frames coded next, 0 to 127; with VP8ENC_RC_CQ the least they may have, and unused with
+# VP8ENC_RC_VBR and _CBR. DR_OK, or DR_ERR_BOUNDS and it stays as it was; so all of these
 fn vp8_encoder_set_q(e, q): i64 {
     if ((e == 0) || (q < 0) || (q > 127)) { return DR_ERR_BOUNDS; }
     store64(e + VP8E_Q, q);
+    return dr_rc_set_floor(load64(e + VP8E_RCS), q);
+}
+# RATE CONTROL (the controller is src/rc.cyr's, docs/adr/0004): how the frames coded next get their indices.
+# VP8ENC_RC_FIXED, the default: the encoder's (vp8_encoder_set_q). VP8ENC_RC_VBR: chosen so that the clip spends
+# vp8_encoder_set_bitrate's target. VP8ENC_RC_CBR: the same through vp8_encoder_set_buffer's buffer, which never runs
+# dry but at a key frame that no index of the range makes small enough, or where it does not hold even a frame with
+# nothing in it, some 20 bytes of a small picture. VP8ENC_RC_CQ: as VP8ENC_RC_VBR, but with no plan below the
+# encoder's index. In all three a key frame is finer than the plan's index says. The mode may change between pictures;
+# the last three ask for a target first. VP8ENC_RC_CBR entered from another one begins with its buffer as it starts.
+fn vp8_encoder_set_rc(e, mode): i64 {
+    if ((e == 0) || (mode < VP8ENC_RC_FIXED) || (mode > VP8ENC_RC_CQ)) { return DR_ERR_BOUNDS; }
+    if ((mode != VP8ENC_RC_FIXED) && (load64(e + VP8E_BPS) == 0)) { return DR_ERR_BOUNDS; }
+    store64(e + VP8E_RC, mode);
+    # (a fixed index leaves the controller in VBR: CBR behind it begins with its buffer as it starts)
+    if (mode == VP8ENC_RC_FIXED) { mode = VP8ENC_RC_VBR; }
+    return dr_rc_set_mode(load64(e + VP8E_RCS), (mode - VP8ENC_RC_VBR) + DRRC_VBR);
+}
+# The target: bps bits a second, 1 to 2^40, at least one and at most 2^40 a picture, at the encoder's pictures a second
+fn vp8_encoder_set_bitrate(e, bps): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    var err = dr_rc_set_target(load64(e + VP8E_RCS), bps, load64(e + VP8E_FPSN), load64(e + VP8E_FPSD));
+    if (err == DR_OK) { store64(e + VP8E_BPS, bps); }
+    return err;
+}
+# How many pictures a second there are, num / den, each 1 to 2^20; 30 until set. The stream does not say it: the target
+# is counted by it
+fn vp8_encoder_set_frame_rate(e, num, den): i64 {
+    if ((e == 0) || (num < 1) || (den < 1) || (num > DRRC_FPS_MAX) || (den > DRRC_FPS_MAX)) { return DR_ERR_BOUNDS; }
+    if (load64(e + VP8E_BPS) != 0) {
+        var err = dr_rc_set_target(load64(e + VP8E_RCS), load64(e + VP8E_BPS), num, den);
+        if (err != DR_OK) { return err; }
+    }
+    store64(e + VP8E_FPSN, num);
+    store64(e + VP8E_FPSD, den);
     return DR_OK;
+}
+# The indices that the controller may choose, 0 <= least <= most <= 127, all of them until set; how many pictures are
+# still to come, the next one among them, over which it plans (0, the default: not known); and the buffer of
+# VP8ENC_RC_CBR: size_ms milliseconds of the target, 1 to 1000000, with initial_ms of them in it at the start; 6000 and
+# 4000 until set
+fn vp8_encoder_set_q_range(e, least, most): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_range(load64(e + VP8E_RCS), least, most);
+}
+fn vp8_encoder_set_frames_left(e, n): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_left(load64(e + VP8E_RCS), n);
+}
+fn vp8_encoder_set_buffer(e, size_ms, initial_ms): i64 {
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    return dr_rc_set_buffer(load64(e + VP8E_RCS), size_ms, initial_ms);
 }
 # How many token partitions a frame has (9.5): 1, 2, 4 or 8, which a decoder may read side by side
 fn vp8_encoder_set_partitions(e, n): i64 {
@@ -1060,7 +1205,9 @@ fn vp8_encoder_set_refs(e, n): i64 {
 fn vp8_encoder_set_key_interval(e, n): i64 {
     if ((e == 0) || (n < 0)) { return DR_ERR_BOUNDS; }
     store64(e + VP8E_KEYINT, n);
-    return DR_OK;
+    if ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_P) == 0) { n = 1; }
+    dr_rc_set_key_fine(load64(e + VP8E_RCS), VP8ENC_KEY_FINE, n);
+    return dr_rc_set_keyint(load64(e + VP8E_RCS), n);   # (the plan counts the key frames to come)
 }
 # The next frame is a key frame
 fn vp8_encoder_force_key(e): i64 {
@@ -1080,6 +1227,38 @@ fn vp8_encoder_count(e): i64 {
 fn vp8_encoder_last_key(e): i64 {
     if (e == 0) { return 0; }
     return load64(e + VP8E_ISKEY);
+}
+# The quantizer index of the last frame, -1 before any; and whether that was coded bare, the picture before it again,
+# because no index made it small enough for the buffer of VP8ENC_RC_CBR
+fn vp8_encoder_last_q(e): i64 {
+    if (e == 0) { return 0 - 1; }
+    return load64(e + VP8E_LASTQ);
+}
+fn vp8_encoder_last_bare(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + VP8E_BARE);
+}
+# What the stream does not show of the controller, and who would run it again needs. The trial, the frame that was coded
+# once to measure the clip: its index and its bits, -1 and 0 before there was one. And the attempts at the last frame
+# that were given up as too large: how many, and the index and the bits of number i, 0 the first; DR_ERR_BOUNDS, -1 and
+# 0 for one there is not
+fn vp8_encoder_rc_trial(e, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if (e == 0) { return DR_ERR_BOUNDS; }
+    store64(out_q, load64(load64(e + VP8E_RCS) + DRRC_TQ));
+    store64(out_bits, load64(load64(e + VP8E_RCS) + DRRC_TBITS));
+    return DR_OK;
+}
+fn vp8_encoder_rc_recodes(e): i64 {
+    if ((e == 0) || (load64(e + VP8E_RC) == VP8ENC_RC_FIXED)) { return 0; }
+    return dr_rc_gave(load64(e + VP8E_RCS));
+}
+fn vp8_encoder_rc_recode(e, i, out_q, out_bits): i64 {
+    store64(out_q, 0 - 1);
+    store64(out_bits, 0);
+    if ((e == 0) || (i >= vp8_encoder_rc_recodes(e))) { return DR_ERR_BOUNDS; }
+    return dr_rc_gave_up(load64(e + VP8E_RCS), i, out_q, out_bits);
 }
 # How many macroblocks of the last frame were of kind k: 0 intra by one mode, 1 B_PRED, 3 predicted from another picture
 # by one vector, 4 by several; and, whatever their kind, 2 without a coefficient, 5 predicted from golden, 6 from altref

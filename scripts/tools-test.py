@@ -1421,6 +1421,102 @@ def gate_vp8_enc(at):
 
 
 @case
+def gate_vp8_rate(at):
+    """conformance-vp8.py's `rate`: a stream with a target matches when its indices, its trial and its attempts are those the controller comes to, the same
+    indices give the same bytes, the bits are the target's and the buffer holds them; and what no stream had is missed"""
+    g = load('conformance-vp8.py')
+    R, now = g.rates, {}
+    g.WORK = at
+    os.makedirs(os.path.join(at, 'enc', 'build'))
+
+    class Stream:
+        def __init__(self, tables):
+            self.n = -1
+
+        def header(self, reader, key):
+            self.n += 1
+            self.q = now['qs'][self.n]
+    g.ref = types.SimpleNamespace(Tables=lambda: None, Stream=Stream, Reader=lambda b, p: None, ivf_frames=lambda stream: now['frames'])
+
+    def settle(c, size):
+        """what an encoder whose pictures are of these sizes makes of the clip"""
+        s, lines = c.sets, []
+        ctl = R.Vp8Controller(c.w, c.h, s['bps'], s.get('fpsn', 30), 1, left=c.frames if s.get('told') else 0, mode={1: R.VBR, 2: R.CBR}[s.get('rc', 1)],
+                              buf_ms=s.get('buf', 6000), init_ms=s.get('init', 4000), floor=30).as_encoder(0)
+        now.clear()
+        now.update(qs=[], frames=[], bares=[])
+        for k in range(c.frames):
+            q, bare, gave = ctl.picture(R.KEY if not k else R.INTER, lambda at, empty: 8 * size(k, at, empty))
+            lines += ['TRIAL 0 %d %d' % ctl.trial] * (not k) + ['GAVE %d %d %d' % (k, *x) for x in gave] + ['BARE %d' % k] * bare
+            now['qs'].append(q)
+            now['bares'] += [k] * bare
+            now['frames'].append(bytes([bool(k), 0, 0]) + bytes(size(k, q, bare) - 3))
+        now.update(said='\n'.join(lines) + '\n', again=b'stream', choice=None)
+
+    def coded(c, wd, tables, asked):
+        return now.get('coded') or (b'stream', b'', '', now['said'], {})
+
+    def driver(there, c, sets):
+        now['listed'] = sets
+        with open(os.path.join(there, 'build', 'vp8-enc.q'), 'rb') as f:
+            now['q'] = list(f.read())
+        with open(os.path.join(there, 'build', 'vp8-enc.ivf'), 'wb') as f:
+            f.write(now['again'])
+        return types.SimpleNamespace(returncode=0), '', {}
+
+    def weighed(c, sets, *rest):
+        now['weighed'] = sets
+        if now['choice']:
+            raise g.choices.Wrong(now['choice'])
+        return 7
+    g.coded, g.driver, g.weighed = coded, driver, weighed
+    size = lambda k, q, bare: 20 if bare else 40 + (90000 if not k else 20000) // (q + 20)
+    vbr = g.Rate('vbr', 'a', 64, 64, 30, 4, dict(bps=80000, told=1))
+    settle(vbr, size)
+    sound = dict(now)
+    got = g.rate_case(vbr, at)
+    expect(got is not None and got[0] is True and '7 macroblocks judged' in got[1], 'the sound one: %s' % (got,))
+    expect(now['q'] == now['qs'] == now['weighed']['qs'] and now['listed'] == dict(listed=1) and now['weighed']['bares'] == [], 'coded again at its indices, and its choices judged by them')
+
+    def wrong(c, why, **k):
+        now.clear()
+        now.update(sound, **k)
+        got = g.rate_case(c, at)
+        expect(isinstance(got, str) and why in got, '%s: %s' % (why, got))
+    qs, said = sound['qs'], sound['said']
+    wrong(vbr, 'the controller comes to something else', qs=qs[:9] + [qs[9] + 1] + qs[10:])
+    wrong(vbr, 'the controller comes to something else', frames=sound['frames'][:4] + [sound['frames'][4] + bytes(900)] + sound['frames'][5:])
+    wrong(vbr, 'the trials are []', said='')
+    wrong(vbr, 'the trials are', said=said + 'TRIAL 4 9 9\n')
+    wrong(vbr, 'the controller comes to something else', said=said.replace('TRIAL 0 ', 'TRIAL 0 1'))
+    wrong(vbr, 'the controller comes to something else', said=said + 'GAVE 3 9 999\n')
+    wrong(vbr, 'the controller comes to something else', said=said + 'BARE 3\n')
+    wrong(vbr, 'another stream', again=b'strean')
+    wrong(vbr, 'macroblock 3', choice='macroblock 3')
+    wrong(vbr, 'no clip', coded='no clip')
+    tight = g.Rate('tight', 'a', 64, 64, 30, 0.0001, vbr.sets)
+    wrong(tight, 'off the target')
+    dry = g.Rate('dry', 'a', 64, 64, 30, None, dict(bps=20000, rc=2, buf=300, init=300))
+    hard = lambda k, q, bare: 20 if bare else 150 + 20000 // (q + 20)
+    settle(dry, hard)
+    got = g.rate_case(dry, at)
+    expect(got[0] is True and now['bares'] and 'listed' not in now, 'bare frames are not coded again at an index: %s' % (got,))
+    was = g.rates.replay
+    g.rates.replay = lambda *a: None                 # (a controller that forgets its buffer, in the encoder and in the judge alike)
+    sound = dict(now, said=re.sub('BARE.*\n', '', now['said']), frames=[x + bytes(400) for x in now['frames']])
+    wrong(dry, 'more than the buffer held')
+    g.rates.replay = was
+    cases = [g.Whole('rate-model'), vbr, dry]
+    expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
+    with open(os.path.join(at, 'had-tight'), 'w') as f:
+        f.write('{"gave": 9, "bare": 3, "judged": 100, "modes": 8}')
+    expect(g.all_rates(cases + [tight])[2] == 'MATCHED', 'enough of everything: %s' % (g.all_rates(cases + [tight]),))
+    os.remove(os.path.join(at, 'had-dry'))
+    expect(g.all_rates(cases + [tight])[2] == 'REGRESSED', 'one that was not judged')
+    expect(len(g.RATES) + 2 == g.CASES['rate'] and len({x[0] for x in g.RATES}) == len(g.RATES), 'as many as there are to be')
+
+
+@case
 def gate_vp8_headers(at):
     """vp8_enc_ref.py's `headers`: a stream whose every frame says what was asked for passes, and one with any field otherwise does not"""
     g = load('refs/vp8_enc_ref.py')
@@ -1700,6 +1796,7 @@ def gate_vp8_command(at):
     g.variety, g.wraps = variety, lambda cases: True
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda ran: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2], '')
+    g.all_rates = lambda ran: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2], '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP8_CONF_')}
@@ -1714,7 +1811,7 @@ def gate_vp8_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
@@ -1949,6 +2046,120 @@ def gate_vp9(at):
 
 
 @case
+def gate_vp9_rate(at):
+    """conformance-vp9.py's `rate`, as gate_vp8_rate: with pictures ahead of their turn, which have indices and bits of their own, some left out, and
+    pictures that are the last one again"""
+    g = load('conformance-vp9.py')
+    R, now = g.rates, {}
+    g.WORK = at
+    os.makedirs(os.path.join(at, 'enc', 'build'))
+
+    class Stream:
+        slots = [None] * 8
+        refresh, w, h = 1, 8, 8
+
+        def __init__(self, tables):
+            self.n = -1
+
+        def uncompressed_header(self, frame):
+            self.n += 1
+            self.q, self.frame_type = now['heads'][self.n]
+    g.ref = types.SimpleNamespace(Tables=lambda: None, Stream=Stream, Bits=lambda b: b, Slot=lambda *a: a, KEY=0, chunks=lambda stream: [b''.join(c) + b'.' * (4 * (len(c) > 1)) for c in now['chunks']],
+                                  superframe=lambda chunk: next(c for c in now['chunks'] if b''.join(c) + b'.' * (4 * (len(c) > 1)) == chunk))
+
+    def settle(c, size):
+        """what an encoder whose frames are of these sizes makes of the clip, a chunk of two frames having four bytes more"""
+        s, lines = c.sets, []
+        ctl = R.Vp9Controller(c.w, c.h, s['bps'], s.get('fpsn', 30), 1, left=c.frames if s.get('told') else 0, mode={1: R.VBR, 2: R.CBR, 3: R.CQ}[s.get('rc', 1)],
+                              buf_ms=s.get('buf', 6000), init_ms=s.get('init', 4000), floor=60).as_encoder(0)
+        now.clear()
+        now.update(heads=[], chunks=[], qs=[])
+        for k in range(c.frames):
+            n, frames, had = s.get('ahead', 0), [], [0, -1]
+            tag = bytes([k, 0])                      # (so that no two chunks are alike)
+            left = min(n - 1, c.frames - 1 - k) if n and k and (k - 1) % n == 0 else 0
+            if left > 0:
+                ctl.every = left + 1
+                q, bare, gave = ctl.picture(R.AHEAD, lambda at, empty: 8 * (not empty) * size(k, at, 1))
+                lines += ['GAVE %d 1 %d %d' % (k, *x) for x in gave] + ['DROP %d' % k] * bare
+                if not bare:
+                    frames.append(tag + bytes(size(k, q, 1) - 2))
+                    now['heads'].append((q, 1))
+                    had[1] = q
+            more = 4 * len(frames)
+            q, bare, gave = ctl.picture(R.KEY if not k else R.INTER, lambda at, empty: 8 * (more + (1 if empty else size(k, at, 0))))
+            lines += ['TRIAL 0 %d %d' % ctl.trial] * (not k) + ['GAVE %d 0 %d %d' % (k, *x) for x in gave] + ['BARE %d' % k] * bare
+            had[0] = q
+            if not bare:
+                now['heads'].append((q, int(k > 0)))
+            frames.append(bytes([0x80 + k]) if bare else tag + bytes(size(k, q, 0) - 2))
+            now['chunks'].append(frames)
+            now['qs'].append(tuple(had))
+        now.update(said='\n'.join(lines) + '\n', again=b'stream', choice=None)
+
+    def driver(there, c, sets):
+        now['listed'] = sets
+        with open(os.path.join(there, 'build', 'vp9-enc.q'), 'rb') as f:
+            now['q'] = list(f.read())
+        with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'wb') as f:
+            f.write(now['again'])
+        return types.SimpleNamespace(returncode=0), '', {}
+
+    def weighed(c, sets, *rest):
+        now['weighed'] = sets
+        if now['choice']:
+            raise g.choices.Wrong(now['choice'])
+        return 7, []
+    g.coded = lambda c, wd: now.get('coded') or (b'stream', b'', b'', now['said'], {})
+    g.driver, g.weighed = driver, weighed
+    size = lambda k, q, ahead: 40 + (90000 if not k else 60000 if ahead else 20000) // (q + 20)
+    vbr = g.Rate('vbr', 'a', 64, 64, 30, 5, dict(bps=90000, told=1, ahead=5))
+    settle(vbr, size)
+    sound = dict(now)
+    got = g.rate_case(vbr, at)
+    expect(got is not None and got[0] is True and '6 ahead of their turn' in got[1] and '7 blocks judged' in got[1], 'the sound one: %s' % (got,))
+    expect(now['q'] == [max(x, 0) for v in now['qs'] for x in v] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(ahead=5, listed=1), 'coded again at its indices, and its choices judged by them')
+
+    def wrong(c, why, **k):
+        now.clear()
+        now.update(sound, **k)
+        got = g.rate_case(c, at)
+        expect(isinstance(got, str) and why in got, '%s: %s' % (why, got))
+    heads, said, chunks, other = sound['heads'], sound['said'], sound['chunks'], 'the controller comes to something else'
+    hidden = next(i for i, c in enumerate(chunks) if len(c) > 1)
+    wrong(vbr, other, heads=heads[:9] + [(heads[9][0] + 1, 1)] + heads[10:])
+    wrong(vbr, other, heads=heads[:hidden] + [(heads[hidden][0] + 1, 1)] + heads[hidden + 1:])      # (the one ahead of its turn)
+    wrong(vbr, other, chunks=chunks[:hidden] + [[chunks[hidden][0] + bytes(300), chunks[hidden][1]]] + chunks[hidden + 1:])
+    wrong(vbr, 'the trials are []', said='')
+    wrong(vbr, other, said=said.replace('TRIAL 0 ', 'TRIAL 0 1'))
+    wrong(vbr, other, said=said + 'GAVE 3 0 9 999\n')
+    wrong(vbr, 'another stream', again=b'strean')
+    wrong(vbr, 'block 3', choice='block 3')
+    wrong(vbr, 'no clip', coded='no clip')
+    wrong(g.Rate('tight', 'a', 64, 64, 30, 0.0001, vbr.sets), 'off the target')
+    dry = g.Rate('dry', 'a', 64, 64, 30, None, dict(bps=20000, rc=2, buf=300, init=300, ahead=3))
+    settle(dry, lambda k, q, ahead: (120 if k % 2 else 900) * (1 + ahead) + 20000 // (q + 20))
+    got = g.rate_case(dry, at)
+    had = json.load(open(os.path.join(at, 'had-dry')))
+    expect(got[0] is True and had['bare'] and had['drops'] and had['hidden'] and 'listed' not in now, 'some again, some left out: %s, %s' % (got, had))
+    was, sound = g.rates.replay, dict(now, said=re.sub('BARE.*\n', '', now['said']))
+    g.rates.replay = lambda *a: None                 # (a controller that forgets its buffer, in the encoder and in the judge alike)
+    sound['heads'] = [(9, int(k > 0)) for k in range(200)]
+    sound['chunks'] = [[x + bytes(400) for x in c] for c in now['chunks']]
+    wrong(dry, 'more than the buffer held')
+    g.rates.replay = was
+    cases = [g.gate8.Whole('rate-model'), vbr, dry]
+    expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
+    with open(os.path.join(at, 'had-tight'), 'w') as f:
+        f.write('{"gave": 9, "bare": 3, "drops": 2, "hidden": 9, "judged": 100, "modes": 8}')
+    tight = g.Rate('tight', 'a', 64, 64, 30, None, {})
+    expect(g.all_rates(cases + [tight])[2] == 'MATCHED', 'enough of everything: %s' % (g.all_rates(cases + [tight]),))
+    os.remove(os.path.join(at, 'had-dry'))
+    expect(g.all_rates(cases + [tight])[2] == 'REGRESSED', 'one that was not judged')
+    expect(len(g.RATES) + 2 == g.CASES['rate'] and len({x[0] for x in g.RATES}) == len(g.RATES), 'as many as there are to be')
+
+
+@case
 def gate_vp9_enc(at):
     """conformance-vp9.py's `enc`: drishti's stream matches when its own decoder, libvpx, ffmpeg and, of a small one, the judge of its choices all
     hold with it; and what no clip had has not been judged"""
@@ -2176,6 +2387,7 @@ def gate_vp9_command(at):
     g.variety = variety
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 63 else 'REGRESSED', '')
+    g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 13 else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}
@@ -2190,7 +2402,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

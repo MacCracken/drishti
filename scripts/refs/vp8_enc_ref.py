@@ -191,6 +191,7 @@ class Judge(pic.Pictures):
         super().__init__(tables)
         self.decide, self.many, self.weighed, self.level_from, self.dear = decide, refs, 0, None, 1
         self.said, self.hints, self.filtered_once, self.kinds, self.clamped, self.taken = (128, 32, 224, 128), {}, {}, [0] * 7, 0, 0
+        self.empty = False                           # a frame with nothing in it (rate control)
         self.sent = self.both = self.bare_subs = 0   # whether new probabilities of luma's modes (1) and chroma's (2) were sent; frames with golden and altref; B_PRED without tokens
 
     # ---- what a block costs
@@ -516,6 +517,10 @@ class Judge(pic.Pictures):
     # ---- what the stream has
 
     def macroblock(self, m, x, y, see):
+        if self.empty:
+            if (m.ref, m.y, m.mv, bool(m.skip)) != (1, ref.ZERO, (0, 0), True):
+                raise Wrong('macroblock %d, %d of a bare frame: reference %d, mode %d, vector %s, skip %d' % (x, y, m.ref, m.y, m.mv, m.skip))
+            return super().macroblock(m, x, y, see)
         if not x:
             self.l9 = [0] * 9
         self.a9 = self.above[x]
@@ -653,6 +658,12 @@ class Judge(pic.Pictures):
             if self.refs.get(k) is planes:
                 self.refs[k] = self.planes
 
+    def nothing(self, s):
+        """s has read a frame with nothing in it: the last picture again. The next one goes by the probabilities and the filter of the one before"""
+        self.empty, self.hints = True, {}
+        self.make(s, False)
+        self.empty = False
+
     def filtered(self, s, key, planes, level):
         was, s.level = s.level, level
         self.planes = [[bytearray(r) for r in p] for p in planes]
@@ -710,14 +721,15 @@ def headers(stream, w, h, sets, tables=None):
         since = 0 if key else since
         golden = not key and k['refs'] > 1 and since % GOLDEN == 0
         since += 1
-        q = (k['q'] + (n - 1) * k['qstep']) % 128
+        q = k['qs'][n - 1] if 'qs' in k else (k['q'] + (n - 1) * k['qstep']) % 128   # (qs: each frame's, of a stream with a target)
+        bare = n - 1 in k.get('bares', ())
         want = dict(key=bool(due), shown=1, version=k['version'], q=q, sharp=k['sharp'], simple=k['version'] & 1, parts=k['parts'], keep=1, new_last=1, seg=0, adjust=0,
                     new_gf=int(key or golden), new_arf=int(key), copy_gf=0, copy_arf=2 * (golden and k['refs'] > 2), q_delta=[0] * 5, can_skip=1, bias=[0] * 4)
         have = dict({x: getattr(s, x) for x in want if hasattr(s, x) and x != 'key'}, key=key, shown=tag >> 4 & 1)
         if key:
             want['size'], have['size'] = (w, h), tuple(int.from_bytes(f[i:i + 2], 'little') for i in (6, 8))   # (and not to be scaled)
-        if k['level'] >= 0 or not k['decide'] & LOOP:
-            want['level'], have['level'] = k['level'] if k['level'] >= 0 else q * 3 >> 3, s.level
+        if bare or k['level'] >= 0 or not k['decide'] & LOOP:
+            want['level'], have['level'] = 0 if bare else k['level'] if k['level'] >= 0 else q * 3 >> 3, s.level
         if k['first']:
             want['fits'], have['fits'] = True, tag >> 5 <= k['first']
         bad = ['%s is %s and not %s' % (x, have[x], want[x]) for x in want if have[x] != want[x]]
@@ -744,7 +756,10 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
         for _ in ref.read(one, s):
             pass
         try:
-            g.frame(s, key, k['level'] < 0, (prices or {}).get(n, 1))
+            if n in k.get('bares', ()):
+                g.nothing(s)
+            else:
+                g.frame(s, key, k['level'] < 0, (prices or {}).get(n, 1))
             if recon is not None:
                 size = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
                 if shown(g.planes, w, h) != recon[n * size:(n + 1) * size]:
