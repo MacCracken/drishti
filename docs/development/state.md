@@ -2713,7 +2713,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   (`tests/vp8/invalid.tsv`; `invalid`), 12 files of several streams one behind the other (`joined`), and 92 clips that libvpx's
   encoder makes there, judged by the port, libvpx and ffmpeg (`vpxenc`). Since 0.11.5 the 62 and 500 drawn streams read and
   written again (`rewrite`), and 491 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's decoder, each
-  header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Four minutes.
+  header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Since 0.11.8 its rate
+  control, by a second controller (`rate`), and its bits beside two passes of vpxenc's (`bd`); since 0.11.9 every kind of size,
+  any two settings together and settings that change in mid-stream (`matrix`). Some five minutes.
 - `make conformance-vp9` (0.11.1) — VP9's gate: each of the 314 streams libvpx's own suite decodes
   (`tests/vp9/vectors.tsv`, cached as VP8's are), every header field, bool, coefficient, block, segment map and saved
   probability held to a traced libvpx, and every picture, shown or not (0.11.2, 0.11.3), those that a player gets to their
@@ -2725,7 +2727,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   several streams of other sizes, depths and formats one behind the other (`joined`), and 133 clips that libvpx's encoder
   makes there, in every profile and with each of its tools (`vpxenc`). Since 0.11.6 the 306 streams of 8 bits and 643 drawn ones
   read and written again (`rewrite`), and 563 clips through drishti's encoder, judged by libvpx, ffmpeg and drishti's
-  decoder, each header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`). Nine minutes.
+  decoder, each header held to what was asked for, the small ones choice by choice by a second encoder in Python (`enc`); and
+  `rate`, `bd` and `matrix` as VP8's. Some twenty minutes.
 - `make bench-vpx` (0.11.4) — VP8's and VP9's decoders over all of libvpx's streams against libvpx without SIMD, and ffmpeg; red
   when either takes more than 1.5 times libvpx's CPU time over its streams together (`scripts/vpx-bench.py`).
 - `make conformance-h265` (0.10.0) — the H.265 arc's gate: the 147 streams of the JCT-VC folder HEVC_v1
@@ -2764,15 +2767,16 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   Since 0.9.7 `rate` holds 18 streams coded with a target (every QP to a second controller's, the same bytes at the same
   QPs without one, the target, the level's limits on bits by Annex C's times) and `matrix` 96 geometries, each with
   settings of its own. At 0.9.8: 1263 cases with the memory section whole.
-- `make build` — the smoke codes and decodes AV1 and H.264 through `dist/drishti.cyr`, decodes H.265 (0.10.7) and VP8
-  (0.11.0), and takes a number through the bool coder VP8 and VP9 share, exit 0; a dropped `#inline` fails it (0.9.8)
+- `make build` — the smoke codes and decodes AV1, H.264, and VP8 and VP9 (0.11.10) through `dist/drishti.cyr`, decodes
+  two pictures each of others' H.265 (0.10.7), VP8 (0.11.0) and VP9 (0.11.3), and takes a number through the bool coder
+  VP8 and VP9 share, exit 0; a dropped `#inline` fails it (0.9.8)
 - `make tools-test` (0.9.8) — the scripts that judge drishti, each given the faults it is there to catch
 - `make test` — per-suite counts are NOT duplicated here; the current totals live in the newest version entry above, which is refreshed every cut (run `make test` for the current
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
 - `make fuzz` — **7,546 assertions** over nineteen harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of AV1, H.264, H.265 and VP8, AV1's header writers, all four encoders, the H.264 / H.265 / VP8 / VP9 parsers,
+  real streams of AV1, H.264, H.265, VP8 and VP9, AV1's header writers, all four encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
 - `make bench` — bitreader/VLC numbers in CHANGELOG
@@ -2789,7 +2793,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   committed with 0.8.11's bite 5, and `programs/smoke.cyr` compiles and runs the bundle itself
 - `make dup-check` (0.8.12, also run by `make lint`) — `scripts/dup-check.sh`: no function, enum member or global (0.9.8) is
   defined twice in `src/` (cyrius keeps the last definition with only a warning), and no function is there that nothing
-  in the repository names (0.10.7)
+  in the repository names (0.10.7); and `scripts/heads-check.py` (0.11.10): the heads of the shared modules and of VP8's and
+  VP9's name the modules that they take from
 - **adversarial spec reviews** — field-by-field cross-checks against the
   AV1 spec markdown: the frame-header parser (12 slices → 1 confirmed
   critical, the tile-count overflow, fixed + regressed), the symbol

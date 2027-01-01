@@ -13,8 +13,9 @@ too, and [VP9](#decoding-vp9-srcvp9_deccyr), which [encodes](#encoding-vp9-srcvp
 ## Conventions
 
 - **Linking.** Include `dist/drishti.cyr`, and call `alloc_init()` (the Cyrius standard library's) once before
-  anything else. drishti builds its own tables on first use; `av1_tables_init()` builds them all up front when a
-  caller wants an out-of-memory failure reported there rather than at the first frame.
+  anything else. drishti builds its own tables on first use; `av1_tables_init()` builds all of AV1's up front when a
+  caller wants an out-of-memory failure reported there rather than at the first frame (VP8's and
+  VP9's are built by their `_new` calls, which then give 0).
 - **Values.** Every function returns an `i64`, but those that give a text, `dr_err_name`, `h264_refusal_name`, `h265_err_name`, `h265_refusal_name`, `vp8_err_name` and `vp9_err_name`:
   theirs is a `cstring`, so that `println(dr_err_name(rc))` prints the words (0.9.8). A handle (decoder, encoder, frame,
   IVF reader) is a pointer, and 0 means none.
@@ -118,7 +119,7 @@ too, and [VP9](#decoding-vp9-srcvp9_deccyr), which [encodes](#encoding-vp9-srcvp
 - **Your heap.** A program may send every `alloc()` to an allocator of its own for a while (`alloc_push(al)` …
   `alloc_pop()`, cyrius 6.7.19) and reuse that memory afterwards. drishti may be used inside such a scope (0.9.6):
   - its tables, built on first use, are the process's: they outlast the scope, and `alloc_reset()` too. They take one or
-    two mappings of 2 MiB (one for H.264 alone, two for AV1 or both);
+    two mappings of 2 MiB (two with AV1, one for the other families together);
   - a decoder, an encoder or an IVF writer belongs to the allocator that `alloc()` went to when it was made: the global
     heap outside any scope, the innermost scope's inside one. All it takes later comes from there, and so do the picture,
     the temporal unit and the reconstruction a call returns, whatever scope the call is in: none, the same one, or a

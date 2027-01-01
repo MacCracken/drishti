@@ -573,7 +573,7 @@ Added by 0.11.9, against libvpx's controls, settings and options.
 - **Encoder:** VP8: pictures coded ahead of their turn, hidden, out of what is to come (m); Hidden and key pictures
   filtered over time before they are coded (m); VP9: hidden pictures within hidden ones, groups as long as their
   content allows, how much each block is worth to those that refer to it (m); Two passes, or rate control that looks
-  ahead (m); A quantizer that changes within a frame: segments by detail, by motion, for a region the caller names, or
+  ahead (m); Golden pictures finer than the others, under CBR or at a fixed index (s); A quantizer that changes within a frame: segments by detail, by motion, for a region the caller names, or
   refreshed in turn (m); Coefficients chosen by what they cost (a trellis) (m); A frame decided twice, the second time
   by the probabilities that the first came to (s); Speeds: from the best there is to real time (l); Other goals than
   squared error: SSIM, screens, film grain; noise taken out first (m); The offsets of the other quantizers: of DC, of

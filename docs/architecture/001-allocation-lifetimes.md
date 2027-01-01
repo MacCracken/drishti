@@ -2,7 +2,8 @@
 
 **True since 0.8.5** for AV1's streaming decoder ([ADR 0002](../adr/0002-decoder-memory-frame-arena-and-pool.md)) and
 **since 0.8.10** for its encoder ([ADR 0003](../adr/0003-encoder-memory-the-decoders-arena-and-pool.md)); for H.264's,
-below, since 0.9.3 and 0.9.4. "The decoder" and "the encoder" are AV1's until then.
+below, since 0.9.3 and 0.9.4, and for VP8's and VP9's since 0.11.0. "The decoder" and "the encoder" are AV1's until
+then.
 
 While `av1_decoder_decode` runs, every `dr_alloc` is served from the decoder's frame arena (`dr_alloc_scope`). The
 arena is rewound when the next frame starts: a frame header (`FRAME_HEADER` or `FRAME`, outside large-scale tile
@@ -80,6 +81,18 @@ So:
 | the padded source, the reconstruction returned | until the next call, but for a reconstruction that is a reference |
 | the encoder's record, its parameter sets, the macroblock records, the last picture's vectors, the rate controller | as long as the encoder: made in `h264_encoder_new` or at the first picture |
 | a reference's filtered planes (`src/h264_me.cyr`) | as long as the encoder, taken when a picture first searches that many references |
+
+**VP8's and VP9's (0.11.x)** are the simplest: one arena each, which their decoder rewinds at every frame (of VP9 at
+every frame of a chunk) and their encoder at every call. In a decoder next to nothing is taken there, the frame tag's record
+or the header's bit reader: what a frame is read into was taken with `dr_alloc_keep`, and grows with `dr_alloc_room`. So:
+
+| It is... | It lives |
+|---|---|
+| a decoder's state, its records, its maps and working memory | as long as the decoder, and is used again for each frame |
+| the picture returned | until the next call; longer only as one that later pictures refer to |
+| the bool encoders, the frame returned, and those of every attempt when a picture is coded again | until the encoder's next call |
+| the records and levels of a frame, the padded source, the picture that the loop filter is tried on, the rate controller, the tables of costs | as long as the encoder |
+| the pictures that VP9's lookahead holds | as long as the encoder: taken at the second picture, inside the encoder's own scope (`vp9_look_room`), for that call may come in any scope of the caller's |
 
 **How a mistake shows up.** `make conformance` poisons the arena at every reset: after it the whole arena reads 0xA5
 (the reset fills what was handed out since the last one; the rest still reads 0xA5 from that one). It then

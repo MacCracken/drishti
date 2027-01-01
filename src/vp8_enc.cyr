@@ -1,8 +1,9 @@
 # @public — drishti VP8: THE ENCODER (0.11.5): a picture in, a VP8 frame out, and the picture that every decoder makes
 # of it.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr, src/metric.cyr and the
-# whole of VP8 before it. Every symbol carries the vp8_ prefix: vp8_encoder_* is the interface, vp8_enc_* the rest.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr, src/metric.cyr,
+# src/rc.cyr, src/vpx_bool.cyr (what a bool costs), the whole of VP8 before it, and src/vp8_enc_p.cyr, which it calls
+# and is called by. Every symbol carries the vp8_ prefix: vp8_encoder_* is the interface, vp8_enc_* the rest.
 #
 # THE RECONSTRUCTION IS THE DECODER'S OWN. The encoder has a decoder (Vp8Dec) and fills its records by deciding where
 # that one fills them by reading: prediction, transforms, residue, the loop filter and who refers to what are the
@@ -297,17 +298,6 @@ fn vp8_block_cost(c, first, near, lev, places): i64 {
 #inline
 fn vp8_enc_cost(e, sse, rate): i64 { return (sse << 8) + ((load64(e + VP8E_LAM) * rate) >> 8); }
 
-# w x h samples from one place to another, their rows so many bytes apart
-fn vp8_enc_copy(to, ts, from, fs, w, h): i64 {
-    while (h > 0) {
-        var x = 0;
-        while (x < (w * 2)) { store64(to + x, load64(from + x)); x = x + 8; }
-        to = to + ts;
-        from = from + fs;
-        h = h - 1;
-    }
-    return 0;
-}
 # the samples of the macroblock at work, out of the reconstruction (back 0) or into it (1): luma (planes 1), chroma (2)
 fn vp8_enc_samples(e, planes, at, back): i64 {
     var c = planes - 1;
@@ -316,7 +306,7 @@ fn vp8_enc_samples(e, planes, at, back): i64 {
     while (c < end) {
         var p = load64(e + VP8E_PLANES + (c * 32));
         var ss = load64(e + VP8E_PLANES + (c * 32) + 8);
-        if (back != 0) { vp8_enc_copy(p, ss, at, n * 2, n, n); } else { vp8_enc_copy(at, n * 2, p, ss, n, n); }
+        if (back != 0) { dr_copy_block(p, ss, at, n * 2, n, n); } else { dr_copy_block(at, n * 2, p, ss, n, n); }
         at = at + (n * n * 2);
         c = c + 1;
     }
@@ -338,9 +328,8 @@ fn vp8_enc_sse(e, planes): i64 {
 
 # n x n blocks of a plane, the first of them number k of the macroblock: the source less the prediction that is in the
 # reconstruction, to levels and what these come to. Their rate, their tokens, VP8TK_* and the squared error of their
-# prediction are added to the choice ch.
-# y2: 1 where the first coefficients go to Y2; cost: vp8_costs_set's for the type; a, l: which blocks above and on the
-# left have tokens, bytes, and behind the call which of these
+# prediction are added to the choice ch. y2: 1 where the first coefficients go to Y2; cost: vp8_costs_set's for the
+# type; a, l: which blocks above and on the left have tokens, bytes, and behind the call which of these
 fn vp8_enc_plane(e, plane, n, k, y2, q, cost, a, l, ch): i64 {
     var s = load64(e + VP8E_SCR);
     var at = e + VP8E_PLANES + (plane * 32);
@@ -492,7 +481,7 @@ fn vp8_enc_chroma(e, mode, ch, most): i64 {
     var left = load64(e + VP8E_LEFT) + 4;
     var q = load64(e + VP8E_SCR) + VP8ES_Q + (2 * VP8Q_SIZE);
     var cost = load64(e + VP8E_COSTS) + 2048;
-    var near[8];
+    var near[8];   # bytes: above, then on the left
     store32(&near, load32(above));
     store32(&near + 4, load32(left));
     store64(ch + VP8C_RATE, 0);
@@ -518,15 +507,18 @@ fn vp8_enc_told(e): i64 { return load64(load64(e + VP8E_SCR) + VP8ES_W + VP8W_CO
 
 fn vp8_enc_modes(e): i64 { return vp8_enc_told(e) * load64(e + VP8E_DEAR); }
 
+# the choice two takes the place of one, which keeps the levels' buffer that is free now
+fn vp8_enc_change(one, two): i64 {
+    var lev = load64(one + VP8C_LEV);
+    dr_copy(one, two, VP8C_SIZE);
+    return store64(two + VP8C_LEV, lev);
+}
 # the better of the choices one and two is `one`, with its samples at `at`, behind the call: two's are in the
 # reconstruction
 fn vp8_enc_better(e, planes, one, two, at): i64 {
     if (load64(two + VP8C_J) >= load64(one + VP8C_J)) { return 0; }
     vp8_enc_samples(e, planes, at, 0);
-    var lev = load64(one + VP8C_LEV);
-    dr_copy(one, two, VP8C_SIZE);
-    store64(two + VP8C_LEV, lev);
-    return 1;
+    return vp8_enc_change(one, two);
 }
 
 # B_PRED as a choice: each block's mode by itself, over the blocks before it as they come to be. limit: a J that is no
@@ -550,12 +542,12 @@ fn vp8_enc_subs(e, mode, limit, ch, uv, say_mb, most): i64 {
     var beyond = vp8_intra_beyond(p, stride, up, last);
     var around = s + VP8ES_E + 2;
     var dear = load64(e + VP8E_DEAR);
-    var near[8];
+    var near[8];   # bytes: above, then on the left
     store32(&near, load32(load64(e + VP8E_ABOVE)));
     store32(&near + 4, load32(load64(e + VP8E_LEFT)));
     var try[32];    # bytes: the levels of the mode tried,
-    var pred[32];   # its prediction,
-    var best[32];   # and the best one's samples
+    var pred[32];   # bytes: its prediction,
+    var best[32];   # bytes: and the best one's samples
     var rate = mode;
     var say = mode;
     var sse = 0;
@@ -590,14 +582,14 @@ fn vp8_enc_subs(e, mode, limit, ch, uv, say_mb, most): i64 {
             var r = mine + load16(cost + (by * 32));
             var j = vp8_enc_cost(e, d, r);
             if (places != 0) {
-                vp8_enc_copy(&pred, 8, at, stride, 4, 4);
+                dr_copy_block(&pred, 8, at, stride, 4, 4);
                 vp8_block_add(at, stride, c, places > 1);
                 var dd = dr_sse(at, stride, of, fs, 4, 4);
                 var rr = mine + vp8_block_cost(cost, 0, by, &try, places);
                 var jj = vp8_enc_cost(e, dd, rr);
                 if (jj < j) { j = jj; d = dd; r = rr; }
                 else {
-                    vp8_enc_copy(at, stride, &pred, 8, 4, 4);
+                    dr_copy_block(at, stride, &pred, 8, 4, 4);
                     places = 0;
                     dr_fill(&try, 0, 32);
                 }
@@ -608,12 +600,12 @@ fn vp8_enc_subs(e, mode, limit, ch, uv, say_mb, most): i64 {
                 one_rate = r;
                 one = places;
                 store8(m + VP8MB_BMODES + i, b);
-                vp8_enc_copy(&best, 8, at, stride, 4, 4);
+                dr_copy_block(&best, 8, at, stride, 4, 4);
                 dr_copy(lev, &try, 32);
             }
             b = b + 1;
         }
-        vp8_enc_copy(at, stride, &best, 8, 4, 4);
+        dr_copy_block(at, stride, &best, 8, 4, 4);
         store8(&near + (i & 3), one != 0);
         store8(&near + 4 + (i >> 2), one != 0);
         has = has | ((one != 0) << i);
@@ -735,8 +727,8 @@ fn vp8_enc_odds(n0, n1): i64 {
 fn vp8_enc_bools(n0, n1, p): i64 { return (n0 * vp8_cost0(p)) + (n1 * vp8_cost1(p)); }
 # The n probabilities at p, whose bools have been counted at counts, changed where that is worth the bits: `each` by
 # itself with the flag of the probability at flags, or 0 all of them together behind one flag at even odds. send: what a
-# new one costs. even: 1 for those that can only be even, or 1; dear: how
-# much more a bit weighs that says one than those it saves
+# new one costs. even: 1 for those that can only be even, or 1; dear: how much more a bit weighs that says one than
+# those it saves
 fn vp8_enc_better_odds(p, counts, n, flags, send, even, dear): i64 {
     var i = 0;
     var all = 0;
@@ -1333,7 +1325,7 @@ fn vp8_encoder_set_version(e, version): i64 {
     store64(e + VP8E_VERSION, version);
     return DR_OK;
 }
-# The loop filter (9.6): its level, 0 (none) to 63, or -1 for the encoder's choice, which it is at first; and its
+# The loop filter (9.4): its level, 0 (none) to 63, or -1 for the encoder's choice, which it is at first; and its
 # sharpness, 0 to 7
 fn vp8_encoder_set_loop_filter(e, level, sharpness): i64 {
     if ((e == 0) || (level < (0 - 1)) || (level > 63) || (sharpness < 0) || (sharpness > 7)) { return DR_ERR_BOUNDS; }
@@ -1341,8 +1333,8 @@ fn vp8_encoder_set_loop_filter(e, level, sharpness): i64 {
     store64(e + VP8E_SHARP, sharpness);
     return DR_OK;
 }
-# How many pictures a macroblock may be predicted from (9.7): 1, the last one; 2, the golden one too,
-# which is the last key frame, or a later frame, a new one every VP8ENC_GOLDEN; 3, altref too, the golden one before
+# How many pictures a macroblock may be predicted from (9.7): 1, the last one; 2, the golden one too, which is the last
+# key frame, or a later frame, a new one every VP8ENC_GOLDEN; 3, the default, altref too, the golden one before
 fn vp8_encoder_set_refs(e, n): i64 {
     if ((e == 0) || (n < 1) || (n > 3)) { return DR_ERR_BOUNDS; }
     store64(e + VP8E_REFS, n);

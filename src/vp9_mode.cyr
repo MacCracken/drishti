@@ -1,9 +1,12 @@
 # @public — drishti VP9: what a block says before its coefficients: its segment, whether it has any, transform size,
 # intra modes, references, inter modes and filter (6.4.5 to 6.4.17, with the contexts of 9.3.2; 0.11.1).
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/frame.cyr (dr_clip3), src/vpx_bool.cyr,
-# src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr (the block's record, the tile). Every symbol
-# carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill), src/frame.cyr (dr_clip3),
+# src/vpx_bool.cyr, src/vp9_tab.cyr, src/vp9_prob.cyr, src/vp9_hdr.cyr and src/vp9_mv.cyr (the block's record, the
+# tile). Every symbol carries the vp9_ prefix.
+#
+# THE CONTEXTS that a block's neighbours give (vp9_ctx_*) are asked for here and by who writes a block
+# (src/vp9_write.cyr).
 
 # One bool by the probability at p, counted at c [ 2 ]
 fn vp9_read_counted(t, p, c): i64 {
@@ -60,26 +63,27 @@ fn vp9_read_segment(t): i64 {
     if (said != 0) { return vp9_kept_segment(t); }
     return vp9_read_tree(b, VP9TR_SEGMENT, s + VP9S_SEG_TREE);
 }
+# The context of skip (9.3.2): how many of the blocks above and on the left are skipped
+fn vp9_ctx_skip(t): i64 {
+    var ctx = 0;
+    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
+    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    return ctx;
+}
 # read_skip( ), 6.4.8
 fn vp9_read_skip(t, m): i64 {
     if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) { return 1; }
     var s = load64(t + VP9TL_STATE);
-    var ctx = 0;
-    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
-    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    var ctx = vp9_ctx_skip(t);
     return vp9_read_counted(t, s + VP9S_PROBS + VP9P_SKIP + ctx, s + VP9S_COUNTS + VP9C_SKIP + (ctx * 8));
 }
-# read_tx_size( ), 6.4.10
-fn vp9_read_tx_size(t, select): i64 {
-    var s = load64(t + VP9TL_STATE);
-    var size = load64(t + VP9TL_SIZE);
-    var most = size / 3;                      # max_txsize_lookup
-    if (most > 3) { most = 3; }
-    var mode = load64(s + VP9S_TX_MODE);
-    if ((select == 0) || (mode < 4) || (most == 0)) {
-        if (mode < most) { return mode; }     # (TX_MODE_SELECT is above any: tx_mode_to_biggest_tx_size)
-        return most;
-    }
+# The largest transform of a block of `size` (max_txsize_lookup; size_group_lookup is the same numbers)
+fn vp9_most_tx(size): i64 {
+    if (size > 8) { return 3; }
+    return size / 3;
+}
+# The context of tx_size (9.3.2), 0 or 1, of a block whose largest transform is `most`
+fn vp9_ctx_tx(t, most): i64 {
     var up = load64(t + VP9TL_UP);
     var left = load64(t + VP9TL_LEFT);
     var a = most;
@@ -88,7 +92,18 @@ fn vp9_read_tx_size(t, select): i64 {
     if (left != 0) { if (load8(left + VP9MI_SKIP) == 0) { l = load8(left + VP9MI_TX); } }
     if (left == 0) { l = a; }
     if (up == 0) { a = l; }
-    var ctx = (a + l) > most;
+    return (a + l) > most;
+}
+# read_tx_size( ), 6.4.10
+fn vp9_read_tx_size(t, select): i64 {
+    var s = load64(t + VP9TL_STATE);
+    var most = vp9_most_tx(load64(t + VP9TL_SIZE));
+    var mode = load64(s + VP9S_TX_MODE);
+    if ((select == 0) || (mode < 4) || (most == 0)) {
+        if (mode < most) { return mode; }     # (TX_MODE_SELECT is above any: tx_mode_to_biggest_tx_size)
+        return most;
+    }
+    var ctx = vp9_ctx_tx(t, most);
     var b = load64(t + VP9TL_BOOLS);
     var p = s + VP9S_PROBS;
     var c = s + VP9S_COUNTS;
@@ -102,6 +117,18 @@ fn vp9_read_tx_size(t, select): i64 {
     return vp9_counted(c + VP9C_TX32 + (ctx * 16), v);
 }
 
+# By which nine probabilities the mode of the 4x4 at x, y (0 or 1) of the block m is coded in an intra frame: by the
+# modes above and on the left (default_intra_mode)
+fn vp9_kf_odds(t, m, x, y): i64 {
+    var sub = m + VP9MI_SUB;
+    var up = load64(t + VP9TL_UP);
+    var left = load64(t + VP9TL_LEFT);
+    var a = 0;
+    var l = 0;
+    if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
+    if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
+    return VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9);
+}
 # The modes of an intra block's 4x4 (sub_modes): of an intra frame by the modes above and on the left
 # (default_intra_mode), of another by its size; and then the mode of its chroma
 fn vp9_read_intra_modes(t, m): i64 {
@@ -109,10 +136,7 @@ fn vp9_read_intra_modes(t, m): i64 {
     var b = load64(t + VP9TL_BOOLS);
     var size = load64(t + VP9TL_SIZE);
     var intra = load64(s + VP9S_INTRA);
-    var up = load64(t + VP9TL_UP);
-    var left = load64(t + VP9TL_LEFT);
-    var group = size / 3;                     # size_group_lookup
-    if (group > 3) { group = 3; }
+    var group = vp9_most_tx(size);            # size_group_lookup
     var p = s + VP9S_PROBS + VP9P_YMODE + (group * 9);
     var c = s + VP9S_COUNTS + VP9C_YMODE + (group * 40);
     var sub = m + VP9MI_SUB;
@@ -125,13 +149,8 @@ fn vp9_read_intra_modes(t, m): i64 {
     while (y < 2) {
         var x = 0;
         while (x < 2) {
-            if (intra != 0) {
-                var a = 0;
-                var l = 0;
-                if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
-                if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
-                mode = vp9_read_tree(b, VP9TR_INTRA_MODE, VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9));
-            } else { mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, p)); }
+            if (intra != 0) { mode = vp9_read_tree(b, VP9TR_INTRA_MODE, vp9_kf_odds(t, m, x, y)); }
+            else { mode = vp9_counted(c, vp9_read_tree(b, VP9TR_INTRA_MODE, p)); }
             store8(sub + (y * 2) + x, mode);
             if (across == 2) { store8(sub + (y * 2) + 1, mode); }
             if (down == 2) { store16(sub + 2, load16(sub)); }
@@ -331,18 +350,24 @@ fn vp9_read_inter_mode(t, ctx): i64 {
     vp9_count(s + VP9S_COUNTS + VP9C_INTER_MODE + (ctx * 16), v);
     return 10 + v;
 }
-# interp_filter
-fn vp9_read_filter(t): i64 {
-    var s = load64(t + VP9TL_STATE);
-    if (load64(s + VP9S_FILTER) != 4) { return load64(s + VP9S_FILTER); }
+# The context of interp_filter (9.3.2): the filter of the blocks above and on the left, where they agree or only one has
+# one, or 3
+fn vp9_ctx_filter(t): i64 {
     var up = load64(t + VP9TL_UP);
     var left = load64(t + VP9TL_LEFT);
     var a = 3;
     var l = 3;
     if (up != 0) { if (load8(up + VP9MI_REF) != 0) { a = load8(up + VP9MI_FILTER); } }
     if (left != 0) { if (load8(left + VP9MI_REF) != 0) { l = load8(left + VP9MI_FILTER); } }
-    var ctx = 3;
-    if ((l == a) || (a == 3)) { ctx = l; } elif (l == 3) { ctx = a; }
+    if ((l == a) || (a == 3)) { return l; }
+    if (l == 3) { return a; }
+    return 3;
+}
+# interp_filter
+fn vp9_read_filter(t): i64 {
+    var s = load64(t + VP9TL_STATE);
+    if (load64(s + VP9S_FILTER) != 4) { return load64(s + VP9S_FILTER); }
+    var ctx = vp9_ctx_filter(t);
     var v = vp9_read_tree(load64(t + VP9TL_BOOLS), VP9TR_FILTER, s + VP9S_PROBS + VP9P_FILTER + (ctx * 2));
     return vp9_counted(s + VP9S_COUNTS + VP9C_FILTER + (ctx * 12), v);
 }
@@ -415,7 +440,7 @@ fn vp9_read_inter_info(t, m): i64 {
     var pair = 0;
     if (mode != 12) {
         var found[16];   # bytes: 2 i64
-        var bests[16];
+        var bests[16];   # bytes: 2 i64
         var near = mode == 11;
         var list = 0;
         while (list <= two) {   # (both are searched before the first is read: the order the bools stand in)

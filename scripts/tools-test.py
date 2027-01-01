@@ -179,6 +179,28 @@ def dup_check(at):
 
 
 @case
+def heads_check(at):
+    """heads-check.py: a module that takes from another than its head names, or from none that it names (0.11.10)."""
+    t = Tree(at, 'scripts/heads-check.py', 'src')
+    heads = ('python3', '-I', 'scripts/heads-check.py')
+    out = t.green(*heads)
+    expect(re.search(r'ok \((\d+) modules', out) and int(re.search(r'\((\d+)', out)[1]) > 40, 'it read next to nothing: ' + out)
+    for f, old, new, said in (
+            ('vp8_mode', 'src/frame.cyr (dr_clip3),', '', 'takes dr_clip3 from src/frame.cyr, and'),
+            ('vp8_ftx', 'Depends on src/vp8_recon.cyr', 'Depends on src/rc.cyr, src/vp8_recon.cyr', 'nothing from it'),
+            ('vp9_enc', ', and src/vp9_enc_p.cyr and\n', ', and\n', 'from src/vp9_enc_p.cyr, a later module'),
+            ('vp9_look', 'Depends on', 'It uses', 'takes DR_ERR_BOUNDS from src/drishti.cyr'),
+            ('ivf', '\nenum DrIvfLimits {', '\nfn dr_x(): i64 { return vp8_mv(1, 2); }\nenum DrIvfLimits {', 'from src/vp8_mode.cyr, a later')):
+        sound = t.read('src/%s.cyr' % f)
+        expect(sound.count(old) == 1, '%s.cyr has no longer one %r' % (f, old))
+        t.write('src/%s.cyr' % f, sound.replace(old, new))
+        t.red(said, *heads)
+        t.write('src/%s.cyr' % f, sound)
+    t.write('src/ivf.cyr', t.read('src/ivf.cyr') + '\n# vp8_mv is another family\'s\n')   # a comment takes nothing
+    t.green(*heads)
+
+
+@case
 def dist_check(at):
     """dist-check.sh: a module wired in src/main.cyr and not in cyrius.cyml, or out of order there, or in neither; a
     stale bundle; one that uses names it does not define (TIDY-1)."""
@@ -225,6 +247,7 @@ def version_check(at):
             ('README.md', '## Status — ' + now, '## Status — 0.0.1', "README.md's status heading"),
             ('README.md', '## Status — ' + now, '## News', "README.md's status heading"),
             ('README.md', ' × `src/h265_*.cyr`', '0 × `src/h265_*.cyr`', 'src/h265_*.cyr'),
+            ('README.md', ' × `src/vp9*.cyr`', '0 × `src/vp9*.cyr`', 'src/vp9*.cyr'),
             ('cyrius.cyml', '"src/ivf.cyr",', '', "state.md's Source heading"),
             ('docs/development/state.md', '| `src/ivf.cyr`', '| `src/fvi.cyr`', "state.md's Source table"),
             ('src/drishti.cyr', 'fn drishti_version(', 'fn drishti_edition(', 'could not read'),

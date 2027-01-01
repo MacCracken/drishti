@@ -3,8 +3,8 @@
 # src/vp9_mv.cyr, src/vp9_token.cyr, src/vp9_recon.cyr and src/vp9_dec.cyr, and takes the records that one fills.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr (the bit writer),
-# src/vpx_bool.cyr (the bool encoder, and what a bool costs) and the whole of VP9's reading. Every symbol carries the
-# vp9_ prefix.
+# src/frame.cyr (dr_clip3), src/vpx_bool.cyr (the bool encoder, and what a bool costs) and the whole of VP9 before it.
+# Every symbol carries the vp9_ prefix.
 #
 # ONE WALK, THREE USES. All goes through vp9_put, a bool and the place of its probability, and that to a Vp9Put: with a
 # bool encoder it is written; without one what it costs is added up; and where values are counted, they go to
@@ -142,6 +142,7 @@ fn vp9_put_tree_counted(w, tree, p, c, v): i64 {
 
 # ================================================================ the uncompressed header (6.2), by a bit writer
 
+# s( n ) (4.10.2): a value of n bits, then its sign
 fn vp9_write_signed(bw, v, n): i64 {
     if (v < 0) {
         dr_bw_put_bits(bw, 0 - v, n);
@@ -186,6 +187,7 @@ fn vp9_write_size_with_refs(bw, s): i64 {
     if (found == 0) { vp9_write_size(bw, s); }
     return vp9_write_render(bw, s);
 }
+# frame_sync_code( ), 6.2.1
 fn vp9_write_sync(bw): i64 {
     return dr_bw_put_bits(bw, (VP9_SYNC_0 << 16) | (VP9_SYNC_1 << 8) | VP9_SYNC_2, 24);
 }
@@ -475,16 +477,10 @@ fn vp9_write_segment(w, t, m): i64 {
 fn vp9_write_skip(w, t, m, skip): i64 {
     if (vp9_has_feature(t, m, VP9SF_SKIP) != 0) { return 0; }
     var s = load64(t + VP9TL_STATE);
-    var ctx = 0;
-    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
-    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
+    var ctx = vp9_ctx_skip(t);
     return vp9_put_counted(w, s + VP9S_PROBS + VP9P_SKIP + ctx, s + VP9S_COUNTS + VP9C_SKIP + (ctx * 8), skip);
 }
-# The largest transform of a block of `size` (max_txsize_lookup), and the one it has where it does not say one
-fn vp9_most_tx(size): i64 {
-    if (size > 8) { return 3; }
-    return size / 3;
-}
+# The transform size that a block of `size` has where it does not say one
 fn vp9_unsaid_tx(s, size): i64 {
     var most = vp9_most_tx(size);
     if (load64(s + VP9S_TX_MODE) < most) { return load64(s + VP9S_TX_MODE); }
@@ -495,15 +491,7 @@ fn vp9_write_tx_size(w, t, m, select): i64 {
     var s = load64(t + VP9TL_STATE);
     var most = vp9_most_tx(load64(t + VP9TL_SIZE));
     if ((select == 0) || (load64(s + VP9S_TX_MODE) < 4) || (most == 0)) { return 0; }
-    var up = load64(t + VP9TL_UP);
-    var left = load64(t + VP9TL_LEFT);
-    var a = most;
-    var l = most;
-    if (up != 0) { if (load8(up + VP9MI_SKIP) == 0) { a = load8(up + VP9MI_TX); } }
-    if (left != 0) { if (load8(left + VP9MI_SKIP) == 0) { l = load8(left + VP9MI_TX); } }
-    if (left == 0) { l = a; }
-    if (up == 0) { a = l; }
-    var ctx = (a + l) > most;
+    var ctx = vp9_ctx_tx(t, most);
     var p = s + VP9S_PROBS;
     var c = s + VP9S_COUNTS;
     var tx = load8(m + VP9MI_TX);
@@ -513,24 +501,12 @@ fn vp9_write_tx_size(w, t, m, select): i64 {
     }
     return vp9_put_tree_counted(w, VP9TR_TX32, p + VP9P_TX32 + (ctx * 3), c + VP9C_TX32 + (ctx * 16), tx);
 }
-# by which nine probabilities the mode of the 4x4 at x, y (0 or 1) of the block m is coded in an intra frame: by the
-# modes above and on the left (default_intra_mode)
-fn vp9_kf_odds(t, m, x, y): i64 {
-    var sub = m + VP9MI_SUB;
-    var up = load64(t + VP9TL_UP);
-    var left = load64(t + VP9TL_LEFT);
-    var a = 0;
-    var l = 0;
-    if (y > 0) { a = load8(sub + x); } elif (up != 0) { a = load8(up + VP9MI_SUB + 2 + x); }
-    if (x > 0) { l = load8(sub + (y * 2)); } elif (left != 0) { l = load8(left + VP9MI_SUB + 1 + (y * 2)); }
-    return VP9_T + VP9T_KF_YMODE + (((a * 10) + l) * 9);
-}
 # The modes of an intra block's 4x4, and its chroma's
 fn vp9_write_intra_modes(w, t, m): i64 {
     var s = load64(t + VP9TL_STATE);
     var size = load64(t + VP9TL_SIZE);
     var intra = load64(s + VP9S_INTRA);
-    var group = vp9_most_tx(size);            # (size_group_lookup is the same numbers)
+    var group = vp9_most_tx(size);            # size_group_lookup
     var p = s + VP9S_PROBS + VP9P_YMODE + (group * 9);
     var c = s + VP9S_COUNTS + VP9C_YMODE + (group * 40);
     var across = 1 + (size > 1);
@@ -589,14 +565,7 @@ fn vp9_write_inter_mode(w, t, ctx, mode): i64 {
 fn vp9_write_filter(w, t, m): i64 {
     var s = load64(t + VP9TL_STATE);
     if (load64(s + VP9S_FILTER) != 4) { return 0; }
-    var up = load64(t + VP9TL_UP);
-    var left = load64(t + VP9TL_LEFT);
-    var a = 3;
-    var l = 3;
-    if (up != 0) { if (load8(up + VP9MI_REF) != 0) { a = load8(up + VP9MI_FILTER); } }
-    if (left != 0) { if (load8(left + VP9MI_REF) != 0) { l = load8(left + VP9MI_FILTER); } }
-    var ctx = 3;
-    if ((l == a) || (a == 3)) { ctx = l; } elif (l == 3) { ctx = a; }
+    var ctx = vp9_ctx_filter(t);
     return vp9_put_tree_counted(w, VP9TR_FILTER, s + VP9S_PROBS + VP9P_FILTER + (ctx * 2),
       s + VP9S_COUNTS + VP9C_FILTER + (ctx * 12), load8(m + VP9MI_FILTER));
 }

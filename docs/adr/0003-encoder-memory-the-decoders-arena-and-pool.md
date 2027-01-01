@@ -113,15 +113,20 @@ is written, for its probabilities stand in front of what is read by them), the l
 that is returned: at most ten times the longest frame. `make conformance-vp8` holds every clip of its section `enc` to
 the sum, and `tests/vp8_enc.tcyr` that nothing is taken once the pictures referred to have all been different.
 
-## Amendment (0.11.10): VP9's encoder, and a picture that is tried as a key frame
+## Amendment (0.11.6 to 0.11.8): VP9's encoder
 
-VP9's encoder (0.11.6, 0.11.7) is the same over a `Vp9Dec`: the source in whole superblocks and a picture the loop
-filter is tried on, 6 bytes a luma sample of whole superblocks; the reconstruction and the three pictures referred to,
-3 bytes each; levels and records, 5; and some 480 KiB whatever the picture's size (the decoder's working memory, its
-tables, what the vectors that are weighed predict). A lookahead has 3 bytes a sample for each picture it holds.
+The same over a `Vp9Dec`. Kept for good, for each luma sample of whole superblocks of 64x64: six bytes, the source and a
+picture that the loop filter is tried on; 3.2 of levels; 1.8 of records; and three for each picture in the pool, which
+are five, the last, the golden one, the one before it, the key frame (a key frame goes into all eight slots, and nothing
+takes its place in the upper ones) and the one that is made. That is 26 bytes, 29 where pictures are coded ahead of their
+turn, and three more for each picture of a lookahead's group; and less than a megabyte whatever the size. (Measured at
+0.11.9, 24 pictures of 640x384 and of 1280x768: 25.97 bytes for each further sample, 52.97 with groups of eight.) A call's
+arena has what VP8's has, twice where it makes two frames.
 
-Until 0.11.10 a picture that came out intra, and was tried as a key frame, was coded a third time where the key frame
-cost more. What it was as an inter frame is kept now while the key frame is made: its records, in the call's arena (0.4
-bytes a sample in VP8, 0.9 in VP9), and its picture, one more in the pool from the first such trial on. So there may be
-five pictures, and the bounds that `make conformance-vp8` and `-vp9` hold every clip to are 25 bytes a luma sample for
-VP8 and 27 for VP9, beside what does not grow with the picture and ten times the longest frame.
+## Amendment (0.11.10): a picture that is tried as a key frame
+
+Until 0.11.10 a picture that came out intra, and was tried as a key frame, was coded a third time by VP8's and by VP9's
+encoder where the key frame cost more. What it was as an inter frame is kept now while the key frame is made: its records,
+in the call's arena (0.4 bytes a sample in VP8, 0.9 in VP9), and its picture, one more in the pool from the first such
+trial on. So the bounds that `make conformance-vp8` and `-vp9` hold every clip to are 25 bytes a luma sample for VP8 and 33
+for VP9, beside what does not grow with the picture and ten times the longest frame.

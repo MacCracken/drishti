@@ -19,7 +19,7 @@ The API a consumer calls, AV1, H.264, VP8 and VP9, decode and encode, and H.265'
 
 Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, `src/ivf.cyr`, `src/frame.cyr`,
 `src/metric.cyr`, `src/rc.cyr`): error codes and format sniffing, an
-MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of all four families), the IVF container,
+MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of AV1, H.264 and H.265), the IVF container,
 the shared YUV frame buffer, and the encoders' distances and rate controller.
 
 ## Status — 0.11.9: AV1, H.264 and H.265 closed and audited, VP8 and VP9 complete
@@ -149,6 +149,7 @@ make bench-codecs                                    # drishti against dav1d, ao
 make bench-h264                                      # drishti against ffmpeg, x264, openh264 (docs/benchmarks.md)
 make bench-h265                                      # drishti against libde265 and ffmpeg, and its bar
 make bench-vpx                                       # VP8 and VP9 against libvpx without SIMD and ffmpeg, and their bar
+make bench-vpx-encode                                # what a picture costs their encoders, beside vpxenc without SIMD
 make dist                                            # regenerate dist/drishti.cyr
 make dist-check                                      # dist/drishti.cyr is current with src/ and whole (writes nothing)
 make conformance                                     # the external gate (needs aomenc/aomdec/ffmpeg/dav1d)
@@ -190,7 +191,7 @@ via a `[deps.drishti]` entry pointing at a git tag.
   fixed footprint ([ADR 0002](docs/adr/0002-decoder-memory-frame-arena-and-pool.md),
   [ADR 0003](docs/adr/0003-encoder-memory-the-decoders-arena-and-pool.md)); what a call returns is valid until the
   next call on the same instance. A caller with untrusted streams should also set the largest frame it will accept
-  (`av1_decoder_set_frame_size_limit`, and those of `h264_`, `h265_` and `vp8_decoder_`): a few
+  (`av1_decoder_set_frame_size_limit`, and those of `h264_`, `h265_`, `vp8_` and `vp9_decoder_`): a few
   hundred bytes may otherwise ask for the largest picture the format allows.
 
 ## License

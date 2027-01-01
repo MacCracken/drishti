@@ -45,6 +45,10 @@ SECTIONS:
            index of every frame, the trial, and each attempt that was given up are those that a second controller comes to over the stream's own sizes
            (scripts/refs/vpx_rate_ref.py); the same pictures at the same indices, with no target, are the same bytes; the bits are the target's;
            and no buffer runs dry but for a key frame. `rate-model`: the model is the fit of the measured curves, and the steps are the standard's.
+  matrix   every kind of size and every setting (0.11.9): each of the 64 ways that a picture may end within a block of eight, and of the 64 numbers of
+           such blocks in the last superblock, 96 sizes under settings chosen so that any two values of any two of them are together in some
+           clip, and settings that change before any picture; judged as enc's and rate's are. `matrix-all`: between them the clips have what
+           settings can bring about.
   bd       its compression (0.11.8): eight clips of footage at four targets each, beside vpxenc's two passes at the same (scripts/vpx-bd.py). `bd-all`: over all
            of them drishti needs no more bits at equal PSNR, of no clip a quarter more, and of each what it needed when its figure was pinned.
 
@@ -56,7 +60,7 @@ a stream, no libvpx, no text of the standard). VP9_CONF_ALLOW_SKIP=1 accepts a p
 
 ENVIRONMENT:
   VP9_CONF_ONLY      a regex: run only the cases whose name matches
-  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate,bd (default all)
+  VP9_CONF_SECTIONS  comma list of tables,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate,matrix,bd (default all)
   VP9_CONF_JOBS      parallel cases (default: the CPU count)
   VP9_CONF_KEEP=1    keep the work directories (build/vp9-conformance/)
 """
@@ -107,7 +111,7 @@ LONG = 200       # pictures: a stream of more is a long one
 JOINED = 20      # files of several streams
 REDRAWN = 20     # cases of random streams that are written again; those of 8 bits,
 EIGHT = 643      # and how many of them there are
-KEPT = (27, 1 << 20)   # bytes the encoder may keep: for each luma sample of whole superblocks (ADR 0003), and besides
+KEPT = (33, 1 << 20)   # bytes the encoder may keep: for each luma sample of whole superblocks (ADR 0003), and besides
 OWN = 12         # clips a case of drishti's encoder
 MOVING = 6       # and of those that move
 JUDGED = 5200    # luma samples of all pictures of a clip, those of inter frames five times, for it to be judged choice by choice

@@ -1,8 +1,10 @@
 # @public — drishti VP9: THE ENCODER (0.11.6): a picture in, a VP9 frame out, and the picture that every decoder makes
 # of it. Profile 0. Key frames are here, and all that they share with inter frames, whose own is in src/vp9_enc_p.cyr.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr, src/metric.cyr and the
-# whole of VP9 before it. Every symbol carries the vp9_ prefix: vp9_encoder_* is the interface, vp9_enc_* the rest.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/frame.cyr, src/metric.cyr,
+# src/rc.cyr, src/vpx_bool.cyr (what a bool costs), the whole of VP9 before it, and src/vp9_enc_p.cyr and
+# src/vp9_look.cyr, which it calls and is called by. Every symbol carries the vp9_ prefix: vp9_encoder_* is the
+# interface, vp9_enc_* the rest.
 #
 # THE RECONSTRUCTION IS THE DECODER'S OWN. The encoder has a decoder (Vp9Dec) and fills its records by deciding where
 # that one fills them by reading: prediction, transforms, the loop filter and who refers to what are the decoder's
@@ -213,12 +215,9 @@ enum Vp9Choice {
 }
 # A square that is kept
 enum Vp9EncKeep {
-    VP9EK_J     = 0;
-    VP9EK_SSE   = 8;
-    VP9EK_RATE  = 16;
-    VP9EK_CTX   = 24;     # vp9_enc_context's 80 bytes
-    VP9EK_MIS   = 104;    # its records and where the grid has them, 56 bytes for each 8x8
-    VP9EK_YUV   = 3688;   # its samples
+    VP9EK_CTX   = 0;      # vp9_enc_context's 80 bytes
+    VP9EK_MIS   = 80;     # its records and where the grid has them, 56 bytes for each 8x8
+    VP9EK_YUV   = 3664;   # its samples
 }
 
 # ================================================================ what tokens and modes cost
@@ -365,19 +364,6 @@ fn vp9_enc_tokens(c, scan, last, ctx, lev, eob, cache): i64 {
 #inline
 fn vp9_enc_cost(e, sse, rate): i64 { return (sse << 12) + ((load64(e + VP9E_LAM) * rate) >> 8); }
 
-# w x h samples from one place to another, their rows so many bytes apart
-fn vp9_enc_copy(to, ts, from, fs, w, h): i64 {
-    w = w * 2;
-    while (h > 0) {
-        var x = 0;
-        while (x < w) { store64(to + x, load64(from + x)); x = x + 8; }
-        to = to + ts;
-        from = from + fs;
-        h = h - 1;
-    }
-    return 0;
-}
-
 # The plane of the block at work, tried with transforms of the size tx
 fn vp9_enc_job(e, plane, tx): i64 {
     var j = load64(e + VP9E_SCR) + VP9ES_JOB;
@@ -476,13 +462,13 @@ fn vp9_enc_step(e, ch, near, x, y, mode, right, limit): i64 {
             store64(ch + VP9CH_SSE, had + sse);
             return store64(ch + VP9CH_RATE, said + rate);
         }
-        vp9_enc_copy(scr + VP9ES_PRED, n * 2, p, ps, n, n);
+        dr_copy_block(scr + VP9ES_PRED, n * 2, p, ps, n, n);
         vp9_itx_add(p, ps, load64(t + VP9TL_COEFS), tx + 2, (got >> 16) & 65535, type, 8, load64(t + VP9TL_WORK));
         var d = dr_sse(p, ps, f, fs, w, h);
         var worth = (vp9_enc_cost(e, d, r) < vp9_enc_cost(e, sse, rate)) || (type == VP9X_WHT);
         if ((worth != 0) && (vp9_fits(got, tx + 2, type, load64(t + VP9TL_WORK)) != 0)) { sse = d; rate = r; }
         else {
-            vp9_enc_copy(p, ps, scr + VP9ES_PRED, n * 2, n, n);
+            dr_copy_block(p, ps, scr + VP9ES_PRED, n * 2, n, n);
             eob = 0;
         }
     }
@@ -531,7 +517,7 @@ fn vp9_enc_as_source(e, x, y): i64 {
     var ps = load64(j + VP9J_PS);
     var fs = load64(j + VP9J_FS);
     var f = load64(j + VP9J_F) + (y * 4 * fs) + (x * 8);
-    return vp9_enc_copy(load64(j + VP9J_P) + (y * 4 * ps) + (x * 8), ps, f, fs, n, n);
+    return dr_copy_block(load64(j + VP9J_P) + (y * 4 * ps) + (x * 8), ps, f, fs, n, n);
 }
 # ...of all transforms of the plane, for each of the ten modes, added to the ten i64 at `guess`
 fn vp9_enc_guesses(e, guess): i64 {
@@ -665,8 +651,8 @@ fn vp9_enc_samples(e, at, n, back): i64 {
     var ps = load64(j + VP9J_PS);
     var w = load64(j + VP9J_XS) * 4;
     var h = load64(j + VP9J_YS) * 4;
-    if (back != 0) { return vp9_enc_copy(p, ps, at, n * 2, w, h); }
-    return vp9_enc_copy(at, n * 2, p, ps, w, h);
+    if (back != 0) { return dr_copy_block(p, ps, at, n * 2, w, h); }
+    return dr_copy_block(at, n * 2, p, ps, w, h);
 }
 # the choice `two` is `one` behind the call, its levels where one's were to begin
 fn vp9_enc_take(one, two, lev): i64 {
@@ -896,11 +882,7 @@ fn vp9_enc_error(e): i64 {
 }
 # Where the probability is by which the block says whether it is to be skipped (read_skip( ), 6.4.8)
 fn vp9_enc_skip_odds(e): i64 {
-    var t = load64(e + VP9E_TILE);
-    var ctx = 0;
-    if (load64(t + VP9TL_UP) != 0) { ctx = load8(load64(t + VP9TL_UP) + VP9MI_SKIP); }
-    if (load64(t + VP9TL_LEFT) != 0) { ctx = ctx + load8(load64(t + VP9TL_LEFT) + VP9MI_SKIP); }
-    return load64(e + VP9E_STATE) + VP9S_PROBS + VP9P_SKIP + ctx;
+    return load64(e + VP9E_STATE) + VP9S_PROBS + VP9P_SKIP + vp9_ctx_skip(load64(e + VP9E_TILE));
 }
 # The block at work predicted from its own picture: its record, its samples, and the choices y and uv, whose levels are
 # from lev to VP9CH_END of uv. J, with VP9E_SSE and VP9E_RATE, of which `here` is what says that it is such a one; or
@@ -1023,7 +1005,8 @@ fn vp9_enc_keep(e, r, c, log, back): i64 {
     while (plane < 3) {
         var stride = load64(t + VP9TL_STRIDES + (plane * 8));
         var p = load64(t + VP9TL_PLANES + (plane * 8)) + (((r * stride) + (c * 2)) * (8 >> (plane > 0)));
-        if (back != 0) { vp9_enc_copy(p, stride, at, w * 2, w, w); } else { vp9_enc_copy(at, w * 2, p, stride, w, w); }
+        if (back != 0) { dr_copy_block(p, stride, at, w * 2, w, w); }
+        else { dr_copy_block(at, w * 2, p, stride, w, w); }
         at = at + (w * w * 2);
         if (plane == 0) { w = w >> 1; }
         plane = plane + 1;

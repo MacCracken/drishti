@@ -4,9 +4,10 @@
 # THE CONTROLLER spends a target bitrate over a clip: one pass, no lookahead, integers only (logarithms in Q16:
 # dr_rc_log2, dr_rc_exp2). Its design, and what it takes from libaom's one-pass controller and from rav1e's
 # (src/rate.rs), is docs/adr/0004; scripts/refs/rc_ref.py writes it out again from the design, and holds every known
-# answer tests/av1_enc_rc.tcyr and tests/h264_rate.tcyr assert. A FAMILY gives it the steps of its quantizer indices
-# (dr_rc_set_step) and a model of its own rate curves (dr_rc_set_model): src/av1_rc.cyr is AV1's, src/h264_rate.cyr
-# H.264's.
+# answer that tests/av1_enc_rc.tcyr and tests/h264_rate.tcyr assert, and with vpx_rate_ref.py beside it those of
+# tests/vp8_rate.tcyr and tests/vp9_rate.tcyr. A FAMILY gives it the steps of its quantizer indices (dr_rc_set_step) and
+# a model of its own rate curves (dr_rc_set_model): src/av1_rc.cyr, src/h264_rate.cyr, src/vp8_rate.cyr,
+# src/vp9_rate.cyr.
 #   - THE MODEL. A frame of type t (key, inter) at index q costs
 #       log2( bits ) = S[ t ] + log2( pixels ) + B[ t ] L + C[ t ] L^2,
 #     L the log2 of q's quantizer step. drishti's rates are not a power of the step (libaom's bits ~ 1 / q, rav1e's ~
@@ -18,10 +19,12 @@
 #     overspent). (Until 0.11.8 a told clip's rest was the window however long: a debt was spread over all of it, and
 #     with a scene every 12 pictures, whose key frames nobody foresees, it only grew: 37% over the target.) A binary
 #     search over [ qmin, qmax ], then the nearer of the two indices around the budget (libaom's
-#     find_closest_qindex_by_rate). One index for key and inter frames alike: both families measured a finer key frame
-#     not to pay on average. With the encoder's key frame interval (dr_rc_set_keyint), the window counts the key frames
-#     it holds, as rav1e's guess_frame_subtypes does (rav1e then ends its window at the last of them; drishti keeps it
-#     whole). A key frame nothing schedules — forced, or at a scene cut — is not foreseen.
+#     find_closest_qindex_by_rate). One index for key and inter frames alike: AV1 and H.264 measured a finer key frame
+#     not to pay on average. For VP8 and VP9 it does, and a frame ahead of its turn too: those are finer than the plan's
+#     index by as much as the family says (dr_rc_set_fine), and the window counts them so. With the encoder's key frame
+#     interval (dr_rc_set_keyint), the window counts the key frames it holds, as rav1e's guess_frame_subtypes does
+#     (rav1e then ends its window at the last of them; drishti keeps it whole). A key frame nothing schedules — forced,
+#     or at a scene cut — is not foreseen.
 #   - THE STEP of an inter frame after the first stays near the last frame's, either way (rav1e's clamp on its base
 #     quantizer, 5/4; the family's to say).
 #   - THE TRIAL (rav1e's trial encode). Nothing measures a clip before its first picture: the encoder codes the key
@@ -52,7 +55,7 @@
 #   - CQ (DRRC_CQ) is VBR with a FLOOR, libaom's AOM_CQ: no index below it (held within the range). The target is
 #     a ceiling then: where the floor binds, the clip spends less.
 #
-# FLAT module (no includes) — wiring in src/main.cyr, after src/frame.cyr. Every symbol carries the core prefix
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr. Every symbol carries the core prefix
 # (dr_rc_*, DRRC_*).
 
 # ================================================================
@@ -129,7 +132,7 @@ enum DrRcOff {
     DRRC_BPT    = 24;   # bits per picture: BPS * FPSD / FPSN, at least 1
     DRRC_QMIN   = 32;   # the range of quantizer indices the controller chooses in
     DRRC_QMAX   = 40;
-    DRRC_LEFT   = 48;   # pictures still to come, the next one included (0: not known)
+    DRRC_LEFT   = 48;   # pictures still to come, the next one included (0: not known); 56 to 87 are free
     DRRC_OFF    = 88;   # bits off target: BPT for each picture coded, minus its bits (above 0: under spent)
     DRRC_QPREV  = 96;   # the index the last frame was coded at (-1: none yet)
     DRRC_DELAY  = 104;  # the inter scale's follower: its delay, in frames
@@ -457,7 +460,7 @@ fn dr_rc_set_floor(r, q): i64 {
     return DR_OK;
 }
 # A key frame the controller was not told of as one: a scene cut the encoder kept as a key frame is, to the
-# controller, the inter frame it chose a index for — it learns it as one (dr_rc_update), as its inter scale always
+# controller, the inter frame it chose an index for — it learns it as one (dr_rc_update), as its inter scale always
 # carried a cut's cost — but the interval counts from it, as the encoder's does: the next picture is 1 after it.
 fn dr_rc_key_restart(r): i64 {
     store64(r + DRRC_SINCE, 1);

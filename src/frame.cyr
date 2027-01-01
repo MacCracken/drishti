@@ -8,9 +8,7 @@
 # without per-sample edge branching.
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on
-# src/drishti.cyr (DR_ERR_*) only. This is the "shared planar-frame
-# record" the roadmap parks under the AV1 intra-decode milestone (it
-# lands with the first decoder to emit pixels); VP8/H.264/H.265 reuse it.
+# src/drishti.cyr (DR_ERR_*, the allocators and their guard).
 #
 # Sample storage: u16 little-endian (store16/load16). A plane's samples
 # live in a buffer of (stride * (alloc_h + 2*border)) u16 words, stride =
@@ -27,12 +25,13 @@
 # Dimension-bomb guard: reject luma dimensions beyond this (a lying header
 # must not drive an unbounded allocation). 16384 per side is AV1's level
 # maximum (Annex A.3, MaxHSize at levels 6.x) and keeps width*height*2 in
-# range. It is BELOW the level-6 extremes of the other families: H.264
+# range. It is BELOW the level-6 extremes of two other families: H.264
 # A.3.1 admits Sqrt(MaxFS * 8) = 1055 MBs (16880 samples) per side, H.265
-# A.4.1 Sqrt(MaxLumaPs * 8) = 16888 (33776 at level 7), VP9 (libvpx vp9_level_defs) 16832.
-# drishti refuses those by design: the H.264, H.265 and VP9 parameter
-# parsers return DR_ERR_OVERSIZE above this cap (0.8.12), so a header
-# parses only if a DrFrame can hold its picture.
+# A.4.1 Sqrt(MaxLumaPs * 8) = 16888 (33776 at level 7). drishti refuses
+# those by design: the H.264 and H.265 parameter parsers return
+# DR_ERR_OVERSIZE above this cap (0.8.12), so a header parses only if a
+# DrFrame can hold its picture. (VP8 has 14 bits for a side; VP9's goes up
+# to DR_FRAME_WIDE_DIM, by dr_frame_new_within.)
 # The border is capped too (0.8.12): it was checked only for < 0, and
 # (alloc + 2*border)^2 * 2 wraps for a border near 2^62 — a "successful"
 # frame of a few bytes whose documented range ran into other allocations.
@@ -226,12 +225,11 @@ fn dr_frame_lay_plane(f, p, buf, width, height, alloc_w, alloc_h, subx, suby, bo
 # for every coded frame grew memory by the frame size each time. While a pool is ACTIVE (dr_frame_pool_use),
 # dr_frame_new / dr_frame_new_ext take from it: a frame no root holds whose plane buffers are large enough is laid
 # out again and zeroed (exactly what a fresh one would hold), but for an owner that writes every sample of a frame
-# before one is read (dr_frame_pool_set_raw): it gets the frame as it lies. When no free frame is large enough, an
-# IDLE one with the
-# same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one (0.8.12; the
-# largest such): each plane buffer too small for the request is replaced by one of at least twice its capacity, or as
-# large as the owner's largest frame needs (DR_FPOOL_MOST, 0.9.8), if that is less (the old one is abandoned: the
-# allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
+# before one is read (dr_frame_pool_set_raw): it gets the frame as it lies. When no free frame is large enough, an IDLE
+# one with the same plane count — neither taken nor held since DR_FPOOL_IDLE sweeps ago — is REGROWN if there is one
+# (0.8.12; the largest such): each plane buffer too small for the request is replaced by one of at least twice its
+# capacity, or as large as the owner's largest frame needs (DR_FPOOL_MOST, 0.9.8), if that is less (the old one is
+# abandoned: the allocator cannot free it). Otherwise a new frame is kept (dr_alloc_keep) and registered.
 # Before 0.8.12 there was no regrowth: a stream of growing frames left every smaller frame free for ever and the pool
 # held the SUM of every size it had seen. Now a frame that has fallen out of use is recycled, so the entry count stays
 # near the most frames held at once and what growth abandons is a doubling series per entry, under twice the entry's
@@ -503,8 +501,8 @@ fn dr_frame_plane_alloc_w(f, p): i64 { return load64(f + DR_FRAME_PLANE_AW + (p 
 fn dr_frame_plane_alloc_h(f, p): i64 { return load64(f + DR_FRAME_PLANE_AH + (p * 8)); }
 
 # Lay the w x h luma samples of f from ( left, top ) on, and the chroma over them, into the record v (DR_FRAME_SIZE
-# bytes) as a frame of its own: the same samples, its origin moved and its extent cut (0.10.2; H.264's picture buffer
-# had it). Where a plane is subsampled the four are even.
+# bytes) as a frame of its own: the same samples, its origin moved and its extent cut (0.10.2). Where a plane is
+# subsampled the four are even.
 fn dr_frame_view(v, f, left, top, w, h): i64 {
     dr_copy(v, f, DR_FRAME_SIZE);
     store64(v + DR_FRAME_WIDTH, w);
@@ -530,8 +528,7 @@ fn dr_frame_view(v, f, left, top, w, h): i64 {
 }
 
 # cols x rows samples of a plane (base, ss bytes a row, pw x ph samples) from ( x0, y0 ), each coordinate clamped into
-# the plane, into out, `wide` bytes a row: what a filter takes of a reference picture past its edges (0.10.3; H.264's
-# until then). out.
+# the plane, into out, `wide` bytes a row: what a filter takes of a reference picture past its edges (0.10.3). out.
 fn dr_frame_edge(base, ss, pw, ph, x0, y0, cols, rows, out, wide): i64 {
     var from = dr_clip3(0, cols, 0 - x0);     # columns 0 .. from - 1 lie left of the plane,
     var to = dr_clip3(from, cols, pw - x0);   # to .. cols - 1 right of it; those between are read as they are
@@ -582,8 +579,31 @@ fn dr_turn4(from, fs, to, ts): i64 {
     return 0;
 }
 
+# w x h samples of 16 bits, w a multiple of 4, from one place to another, their rows `ts` and `fs` bytes apart
+fn dr_copy_block(to, ts, from, fs, w, h): i64 {
+    var x = 0;
+    w = w * 2;
+    while (h > 0) {
+        x = w;
+        while (x >= 32) {
+            x = x - 32;
+            var p = from + x;
+            var q = to + x;
+            store64(q, load64(p));
+            store64(q + 8, load64(p + 8));
+            store64(q + 16, load64(p + 16));
+            store64(q + 24, load64(p + 24));
+        }
+        while (x > 0) { x = x - 8; store64(to + x, load64(from + x)); }
+        from = from + fs;
+        to = to + ts;
+        h = h - 1;
+    }
+    return 0;
+}
+
 # src into the larger frame dst, of its planes and subsampling: each row's last sample repeated to dst's edge, then the
-# last row to its bottom (0.11.5: until then H.264's encoder's). For who encodes whole macroblocks.
+# last row to its bottom (0.11.5). For who encodes whole macroblocks or superblocks.
 fn dr_frame_spread(src, dst): i64 {
     var p = 0;
     while (p < 3) {

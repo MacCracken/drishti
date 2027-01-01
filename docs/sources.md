@@ -1,6 +1,6 @@
 # drishti — Sources
 
-> Last Updated: 2026-12-27
+> Last Updated: 2027-01-01
 
 The citation index for drishti's algorithmic and domain content. AGNOS
 codec crates carry a sources file so every nontrivial parse/coding step
@@ -497,6 +497,6 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   (9.2.3), and a last byte that would look like the end of a superframe's index has a zero behind it (Annex B). A hidden frame stands before the
   shown one of its chunk, never behind it: libvpx shows nothing of a chunk whose last frame is hidden. New vectors stay where 8.5.2.2 does not cut
   them and where 7.4.13 lets them be said.
-- **ffmpeg**, of VP9 so far: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the profile's
-  bit split. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with headers of streams ffmpeg encodes from testsrc2
-  through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.
+- Read of ffmpeg's VP9 decoder: `libavcodec/vp9.c` ("YUV 4:2:0 not supported in profile %d"), field order and the
+  profile's bit split; else it is asked for its pictures alone. `tests/families/fuzz.cyr` (0.8.12) seeds its fuzzing with
+  headers of streams ffmpeg encodes from testsrc2 through libx264, libx265, libvpx and libvpx-vp9, copied in as hex.

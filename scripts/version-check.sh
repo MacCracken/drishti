@@ -48,6 +48,12 @@ for f in av1 h264 h265; do
         fail=1
     fi
 done
+for f in vp8 vp9; do
+    if ! grep -qF "$(ls src/"$f"*.cyr | wc -l) × \`src/${f}*.cyr\`" README.md; then
+        echo "  FAIL: README.md's table does not say that there are $(ls src/"$f"*.cyr | wc -l) src/${f}*.cyr"
+        fail=1
+    fi
+done
 MODULES=$(sed -n '/^modules = \[/,/^\]/p' cyrius.cyml | grep -c '"src/')
 if ! grep -qF "## Source ($MODULES \`[lib]\` modules" docs/development/state.md; then
     echo "  FAIL: docs/development/state.md's Source heading does not say $MODULES modules, as cyrius.cyml lists"

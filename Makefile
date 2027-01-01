@@ -13,6 +13,7 @@
 #   make bench-h264     — drishti against ffmpeg, x264 and openh264 (docs/benchmarks.md)
 #   make bench-h265     — drishti's H.265 decoder against libde265 and ffmpeg, and its bar (docs/benchmarks.md)
 #   make bench-vpx      — drishti's VP8 and VP9 decoders against libvpx without SIMD and ffmpeg, and their bar (docs/benchmarks.md)
+#   make bench-vpx-encode — what a picture costs their encoders, beside vpxenc without SIMD (docs/benchmarks.md)
 #   make conformance-h264 — the H.264 gate: JVT vectors vs JM, other encoders' streams and drishti's own vs ffmpeg + openh264
 #   make conformance-h265 — the H.265 gate: the 147 streams of HEVC_v1 vs HM and ffmpeg, and what else was made for it
 #   make conformance-vp8 — the VP8 gate: libvpx's 62 streams, 2,000 drawn ones and drishti's own, vs libvpx and ffmpeg
@@ -202,11 +203,14 @@ lint:
 	done; \
 	[ $$fail -eq 0 ] || { echo "lint: warnings present"; exit 1; }
 	@./scripts/dup-check.sh
+	@./scripts/heads-check.py
 
 .PHONY: dup-check
-# a function, global or enum member defined twice in src/ (cyrius keeps the last definition, and warns at most): 0.8.12
+# a function, global or enum member defined twice in src/ (cyrius keeps the last definition, and warns at most): 0.8.12;
+# and a module's head that does not name the modules it takes from: 0.11.10
 dup-check:
 	@./scripts/dup-check.sh
+	@./scripts/heads-check.py
 
 .PHONY: fmt-check
 fmt-check:

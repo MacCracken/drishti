@@ -1,8 +1,9 @@
 # How drishti verifies a spec transcription
 
-A how-to for the loop used on every AV1 bite from 0.7.57 onward and on every H.264 one
-(0.9.x). It is not ceremony: each step below exists because skipping it shipped a real
-defect that the step then caught. The failures are named so you can judge the technique
+A how-to for the loop used on every AV1 bite from 0.7.57 onward and on every one of the
+families behind it (H.264's 0.9.x, H.265's 0.10.x, VP8's and VP9's 0.11.x). It is not
+ceremony: each step below exists because skipping it shipped a real defect that the step
+then caught. The failures are named so you can judge the technique
 rather than take it on faith. Most examples are AV1's, where the loop was learned.
 
 The core problem: **a codec is a transcription, and a transcription can be
@@ -15,7 +16,8 @@ with the code and prove nothing. Everything here is an attack on that.
    `AOMediaCodec/av1-spec`, raw.githubusercontent; H.264: the ITU's PDF, which
    `make h264-spec-text` turns into the text the ports read; H.265: the same,
    `make h265-spec-text`; VP8: RFC 6386, which
-   `scripts/refs/vp8_ref.py` reads), quote it in a comment, cross-check against ≥2 implementations
+   `scripts/refs/vp8_ref.py` reads; VP9: the standard's PDF, whose words
+   `scripts/refs/vp9_ref.py text` takes out), quote it in a comment, cross-check against ≥2 implementations
    (dav1d and libaom; JM, ffmpeg, openh264 and x264; HM, which
    `scripts/refs/h265_hm.py build` makes, ffmpeg and libde265; libvpx, which
    `scripts/refs/vpx_ref.py build` makes, and ffmpeg). Never port from one.

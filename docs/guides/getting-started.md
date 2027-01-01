@@ -158,7 +158,8 @@ What no code can say, a damaged stream that still decodes, is under **Damage** i
    up cold" block names the next task concretely; the arc plan is in
    [`../development/roadmap.md`](../development/roadmap.md).
 2. Derive from the spec; cite sections inline; cross-check ≥2 implementations (AV1: dav1d and
-   libaom; H.264: JM, ffmpeg, openh264, x264; H.265: HM, ffmpeg, libde265), never port from one; extend
+   libaom; H.264: JM, ffmpeg, openh264, x264; H.265: HM, ffmpeg, libde265; VP8 and VP9: libvpx, ffmpeg), never port
+   from one; extend
    [`../sources.md`](../sources.md).
 3. Write a **spec-literal reference port** in [`../../scripts/refs/`](../../scripts/refs/)
    — transcribed from the spec *text*, never from the Cyrius — and generate the known

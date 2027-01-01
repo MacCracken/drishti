@@ -5,7 +5,7 @@ again, and the bar that `make conformance-vp8` and `make conformance-vp9` hold t
   scripts/vpx-bd.py vp8|vp9 [--only REGEX] [--jobs N] [--prog PATH] [--set "look=0"] [--pins] [--vpxenc PATH]
 
 Eight clips of 60 pictures: real footage, out of the output of two of the JVT's H.264 streams and five of the JCT-VC's H.265 streams (`make conformance-h264` and `make
-conformance-h265` fetch them; here they are pictures and no more), and one that is four pieces of these in a row. Each is coded at four targets by drishti (programs/vp8-enc.cyr,
+conformance-h265` fetch them; here they are pictures and no more), and one that is five pieces of these in a row. Each is coded at four targets by drishti (programs/vp8-enc.cyr,
 vp9-enc.cyr: VBR, told how many pictures there are, every decision, VP9 looking ahead by groups of eight) and by vpxenc at the same four: --good --cpu-used=0, two passes, a lag of 25
 with altref pictures, VBR, --tune=psnr. The targets are what one pass of vpxenc took at a fixed quantizer: 14, 24, 36 and 50 for VP8, 20, 30, 42 and 54 for VP9.
 

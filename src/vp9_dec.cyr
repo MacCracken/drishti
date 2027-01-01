@@ -2,7 +2,8 @@
 # headers, tiles, partitions and blocks (VP9 6.1, 6.4 to 6.4.4, 8.1; 0.11.1), and its picture (0.11.2, 0.11.3).
 #
 # FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr, src/bits.cyr, src/frame.cyr (the
-# pictures and their pool), src/vpx_bool.cyr and the whole of VP9 before it. Every symbol carries the vp9_ prefix.
+# pictures and their pool), src/vpx_bool.cyr, the whole of VP9 before it and, with VBOOL_TRACE, src/trace.cyr. Every
+# symbol carries the vp9_ prefix.
 #
 # WHAT A CHUNK IS: the payload of one IVF frame, or of one WebM or Matroska block: a frame, or several with an index
 # behind them (a superframe, Annex B; vp9_superframe). It gives one picture, or none when none of them is to be shown:
@@ -18,10 +19,10 @@
 # frame_context_idx 0; or it is error resilient). What comes before the first of these is VP9_ERR_NO_KEY_FRAME and is
 # passed over: nothing stops, unless it is an intra-only frame whose header is wrong. So is a frame behind an intra-only
 # one that reading began with, if it asks for a picture or probabilities from before that one, and what comes behind it
-# up to the next such beginning (0.11.10: until then an error, in a sound stream). libvpx keeps the saved contexts
-# over an error, and goes on at any intra-only frame, by probabilities that lost frames may have changed. Not so here
-# (0.11.4): what comes out is what the encoder meant. libvpx's encoder begins the context anew at each of its intra-only
-# frames (reset_frame_context 2 and frame_context_idx 0, or error resilient).
+# up to the next such beginning (0.11.10). libvpx keeps the saved contexts over an error, and goes on at any intra-only
+# frame, by probabilities that lost frames may have changed. Not so here (0.11.4): what comes out is what the encoder
+# meant. libvpx's encoder begins the context anew at each of its intra-only frames (reset_frame_context 2 and
+# frame_context_idx 0, or error resilient).
 #
 # DATA THAT END EARLY are DR_ERR_TRUNCATED, as in libvpx: a header, a tile or a decoder's bools that reach past their
 # bytes.
@@ -123,7 +124,8 @@ fn vp9_decoder_err(d): i64 {
 }
 
 # The picture of the frame read last, a DrFrame: of one that was decoded, whether it is to be shown or not, or of the
-# one that it shows again. 0 where there is none: behind an error. The next frame that is read may overwrite it.
+# one that it shows again. 0 where there is none: behind an error. The next frame that is read may overwrite it. (No
+# caller in src/: the gate's driver and the suites see hidden pictures by it)
 fn vp9_dec_picture(d): i64 {
     if (d == 0) { return 0; }
     return load64(d + VP9D_FRAME);
@@ -143,17 +145,6 @@ fn vp9_err_name(e): cstring {
     return dr_err_name(e);
 }
 
-# Room for `need` bytes at the pointer d + at, whose size is behind it. DR_OK, DR_ERR_OOM
-fn vp9_dec_room(d, at, need): i64 {
-    var had = load64(d + at + 8);
-    if (had >= need) { return DR_OK; }
-    if (need < (2 * had)) { need = 2 * had; }
-    var p = dr_alloc_keep(need);
-    if (p == 0) { return DR_ERR_OOM; }
-    store64(d + at, p);
-    store64(d + at + 8, need);
-    return DR_OK;
-}
 # A picture for a frame of the size in the state that no slot holds, and where its planes are
 fn vp9_dec_frame_take(d): i64 {
     var s = load64(d + VP9D_STATE);
@@ -199,8 +190,8 @@ fn vp9_dec_place(d): i64 {
     var cols = load64(s + VP9S_COLS);
     var n = cols * load64(s + VP9S_ROWS);
     var wide = (cols + 7) & (0 - 8);
-    var e = vp9_dec_room(d, VP9D_BLOCKS, n * ((2 * (8 + VP9MI_BYTES)) + 2));
-    if (e == DR_OK) { e = vp9_dec_room(d, VP9D_ABOVE, wide * 8); }
+    var e = dr_alloc_room(d + VP9D_BLOCKS, n * ((2 * (8 + VP9MI_BYTES)) + 2));
+    if (e == DR_OK) { e = dr_alloc_room(d + VP9D_ABOVE, wide * 8); }
     if (e != DR_OK) { return e; }
     var p = load64(d + VP9D_BLOCKS);
     var turn = load64(d + VP9D_TURN);

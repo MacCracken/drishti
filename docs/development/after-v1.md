@@ -1020,7 +1020,7 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
 - **Streams that survive loss: no context from the frame before, no adaptation behind it** (small).
   Today: error_resilient_mode 0, frame_parallel_decoding_mode 0, every frame's contexts kept (vp9_enc_header, src/vp9_enc.cyr:1299).
   Worth: A lost frame costs its picture and not all that follow; decoders may begin a frame before the last is done.
-  Defined by: VP9, 7.2; RFC 6386, 9.11; `vpxenc --error-resilient`, `--frame-parallel`, VP8_EFLAG_NO_UPD_ENTROPY
+  Defined by: VP9, 7.2; RFC 6386, 19.2; `vpxenc --error-resilient`, `--frame-parallel`, VP8_EFLAG_NO_UPD_ENTROPY
 - **VP9's other profiles: 4:2:2, 4:4:0, 4:4:4, 10 and 12 bits** (medium).
   Today: Profile 0 (vp9_enc_takes, src/vp9_enc.cyr:1813). The decoder has all four. The user's decision for this arc (2026-12-29).
   Worth: HDR, and editing.

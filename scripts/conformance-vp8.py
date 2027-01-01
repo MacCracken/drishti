@@ -39,6 +39,9 @@ SECTIONS:
            over the stream's own sizes (scripts/refs/vpx_rate_ref.py); the same pictures at the same indices, with no target, are the
            same bytes; the bits are the target's, or the index is the last there is on the way to it; and no buffer runs dry but for a
            key frame. `rate-model`: the model is the fit of the measured curves, and the steps are the RFC's.
+  matrix   every kind of size and every setting (0.11.9): each of the 256 ways that a picture may end within a macroblock, 96 sizes under settings
+           chosen so that any two values of any two of them are together in some clip, and settings that change before any picture; judged as
+           enc's and rate's are. `matrix-all`: between them the clips have what settings can bring about.
   bd       its compression (0.11.8): eight clips of footage at four targets each, beside vpxenc's two passes at the same (scripts/vpx-bd.py). `bd-all`: over all
            of them drishti needs no more bits at equal PSNR, of no clip a quarter more, and of each what it needed when its figure was pinned.
 
@@ -50,7 +53,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate,bd (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate,matrix,bd (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
