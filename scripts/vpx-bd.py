@@ -201,6 +201,15 @@ def held(codec, points):
     return not bad, '%+.2f%% bits against vpxenc: %s%s' % (mean, ', '.join('%s %+.1f' % x for x in got.items()), ''.join('; ' + x for x in bad))
 
 
+def built(codec, prog):
+    """the encoder's driver, made anew: a build that says it is done and writes nothing must not leave the last one's"""
+    if os.path.exists(prog):
+        os.remove(prog)
+    b = subprocess.run(['cyrius', 'build', 'programs/%s-enc.cyr' % codec, prog], cwd=ROOT, capture_output=True, text=True)
+    if b.returncode or not os.path.exists(prog):
+        raise SystemExit('vpx-bd: the driver does not build\n' + b.stdout[-2000:] + b.stderr[-2000:])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('codec', choices=('vp8', 'vp9'))
@@ -218,9 +227,7 @@ def main():
         raise SystemExit('vpx-bd: --only %s matches no clip (there are %s)' % (opt.only, ', '.join(CLIPS)))
     prog = os.path.abspath(opt.prog or os.path.join(ROOT, 'build', 'drishti-%s-enc' % opt.codec))
     if opt.prog is None:
-        b = subprocess.run(['cyrius', 'build', 'programs/%s-enc.cyr' % opt.codec, prog], cwd=ROOT, capture_output=True, text=True)
-        if b.returncode:
-            raise SystemExit('vpx-bd: the driver does not build\n' + b.stdout[-2000:])
+        built(opt.codec, prog)
     os.makedirs(WORK, exist_ok=True)
     work = tempfile.mkdtemp(dir=WORK)
 

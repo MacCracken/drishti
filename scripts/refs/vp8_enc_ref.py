@@ -750,6 +750,7 @@ def headers(stream, w, h, sets, tables=None):
         have = dict({x: getattr(s, x) for x in want if hasattr(s, x) and x != 'key'}, key=key, shown=tag >> 4 & 1)
         if key:
             want['size'], have['size'] = (w, h), tuple(int.from_bytes(f[i:i + 2], 'little') for i in (6, 8))   # (and not to be scaled)
+            want['color'], have['color'], want['clamping'], have['clamping'] = 0, s.color, 0, s.clamping   # (9.2: YUV, whose samples a decoder has to clamp)
         if bare or k['level'] >= 0 or not k['decide'] & LOOP:
             want['level'], have['level'] = 0 if bare else k['level'] if k['level'] >= 0 else q * 3 >> 3, s.level
         if bare:

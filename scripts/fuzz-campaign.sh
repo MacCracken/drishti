@@ -27,7 +27,8 @@ case "$H" in
     *) echo "fuzz-campaign: no harness $H"; exit 2 ;;
 esac
 export EXT SAID OF
-cyrius build "tests/$SRC.fcyr" build/fuzz/corpus-fuzz > build/fuzz/build.log 2>&1 || {
+rm -f build/fuzz/corpus-fuzz   # (a build that says it is done and writes nothing must not leave the last one's, another codec's perhaps)
+cyrius build "tests/$SRC.fcyr" build/fuzz/corpus-fuzz > build/fuzz/build.log 2>&1 && [ -x build/fuzz/corpus-fuzz ] || {
     echo "fuzz-campaign: the harness did not build (build/fuzz/build.log)"; exit 2; }
 work() {
     local s=$1 n=$2 d="build/fuzz/w$1" rc

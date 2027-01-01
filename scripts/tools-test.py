@@ -12,6 +12,7 @@ Usage: scripts/tools-test.py [REGEX]     (make tools-test; only the cases whose 
 Exit 0: every case held; 1 otherwise, or when no case matches.
 """
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -392,9 +393,12 @@ def clean_spares_the_caches(at):
             'fuzz/found-1.ivf', 'departures/cache.json', 'h264-review-093/tool.py', 'notes.log']
     made = ['drishti-smoke', 'drishti-h264-enc', 'conformance/src.yuv', 'conformance/par/c1/x', 'conformance-input.ivf',
             'conformance-out-1.yuv', 'h264-conformance/decode/x', 'h264-bd/1/x', 'h264-bench/x', 'h264-benchdecode/x',
-            'bench/x', 'bench-vpx.x/build/bench-input.ivf', 'vp8-conformance/x', 'vp9-conformance/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y'] + [
+            'bench/x', 'bench-vpx.x/build/bench-input.ivf', 'vpx-bd/x/in.yuv', 'vp8-conformance/x', 'vp9-conformance/x', 'oom/sites.txt', 'enc-out.ivf', 'h264-out.yuv', 'h264-enc.264', 'tools-test.x/y'] + [
         'h265-%s' % x for x in ('conformance/x', 'input.265', 'trace.txt', 'sums.txt', 'data.bin', 'pictures.txt', 'out.yuv', 'out2.yuv',
                               'words', 'check', 'highest', 'again')]
+    for name in sorted(x for x in os.listdir(os.path.join(ROOT, 'programs')) if x.startswith(('vp8', 'vp9'))):   # (whatever the drivers of these two read and write)
+        with open(os.path.join(ROOT, 'programs', name)) as f:
+            made += set(re.findall(r'"build/([\w.-]+)"', f.read())) - set(made)
     for p in kept + made:
         t.write(os.path.join('build', p), '')
     t.write('elsewhere/v.zip', '')
@@ -472,13 +476,13 @@ def spec_text_pinned_h265(at):
 
 # ---------------------------------------------------------------- a port nobody can find
 @case
-def h265_ports_listed(at):
-    """scripts/refs/README.md says of each of H.265's ports what it covers and what asserts it. (AV1's older ones are not
-    all there.)"""
+def ports_listed(at):
+    """scripts/refs/README.md says of each of H.265's, VP8's and VP9's ports what it covers and what asserts it. (AV1's older
+    ones are not all there.)"""
     with open(os.path.join(ROOT, 'scripts', 'refs', 'README.md'), encoding='utf-8') as f:
         rows = re.findall(r'(?m)^\| `(\w+\.py)` \|', f.read())
-    ports = [f for f in sorted(os.listdir(os.path.join(ROOT, 'scripts', 'refs'))) if re.fullmatch(r'h265_\w+_ref\.py', f)]
-    expect(len(ports) >= 8, 'scripts/refs holds %d ports of H.265' % len(ports))
+    ports = [f for f in sorted(os.listdir(os.path.join(ROOT, 'scripts', 'refs'))) if re.fullmatch(r'(h265|vp8|vp9)_\w*ref\.py|vpx_rate_ref\.py', f)]
+    expect(len(ports) >= 16, 'scripts/refs holds %d ports of H.265, VP8 and VP9' % len(ports))
     lost = [f for f in ports if rows.count(f) != 1]
     expect(not lost, 'without a row of their own in scripts/refs/README.md: ' + ', '.join(lost))
 
@@ -534,6 +538,10 @@ def fuzz_campaign(at):
     with open(t.path('build/fuzz/found-1.log')) as f:
         expect('configuration 7' in f.read(), 'the log that names it')
     t.red('no harness h264_enc', *run, env=dict(FUZZ_HARNESS='h264_enc'))
+    t.write('harness.sh', '#!/bin/sh\nread seed n save < fuzz.cfg; echo "corpus fuzz: $n mutants"\n')
+    t.green(*run)
+    t.stub('cyrius', 'echo OK\n')                    # (that harness still lies there)
+    t.red('the harness did not build', *run, env=dict(FUZZ_HARNESS='vp9'))
 
 
 # ---------------------------------------------------------------- a decoder that fails
@@ -1231,6 +1239,8 @@ def gate_vp8(at):
     v.pictures = 3
     expect(told('decode')[0] == 'REGRESSED', 'fewer pictures than the manifest has')
     v.pictures = 2
+    v.files = lambda: ((os.path.join(at, 'v'), sums[:1]), None)
+    expect(told('decode')[0] == 'REGRESSED', 'a picture of which no sum is published')
     v.files = lambda: (None, 'skip: no network')
     expect(told('decode') == ('SKIPPED', 'no network'), 'a stream that is not there')
     v.files = lambda: (None, 'another file')
@@ -1297,6 +1307,9 @@ def gate_vp8(at):
         was, end['frames'] = end['frames'], frames
         judged('damaged', says='its frames are')
         end['frames'] = was
+    was, hurt[4], end['frames'] = (hurt[4], end['frames']), 'E 1 1', ['decoded', 'refused', 'decoded', 'refused', 'decoded']
+    judged('damaged', says='not every kind of frame was there')             # (none is passed over)
+    hurt[4], end['frames'] = was
     hurt[3] = 'p 7 7 7 7'
     judged('damaged', says='other frames than without')
     g.driven = plain
@@ -1313,6 +1326,10 @@ def gate_vp8(at):
     expect(g.variety(draws)[2] == 'REGRESSED', 'a thing less than there was')
     g.THINGS, g.PORT = 2, 1
     expect(g.variety(draws)[2] == 'REGRESSED', 'another number that rests on the port alone')
+    expect(not g.wraps(draws), 'none of them leaves 16 bits')
+    with open(os.path.join(at, 'had-r1'), 'w') as f:
+        f.write('["past 16 bits"]')
+    expect(g.wraps(draws) and not g.wraps(draws[:1]), 'one of them does')
     ref.tables = lambda: 'x'
     expect(told('tables')[0] == 'REGRESSED', "tables that are not the RFC's")
     with open(os.path.join(ROOT, 'src', 'vp8_prob.cyr')) as f:
@@ -1337,8 +1354,10 @@ def gate_vp8_rewrite(at):
     g = load('conformance-vp8.py')
     g.WORK, g.PROG_AGAIN, g.vpx.TRACED, g.ref.SPEC = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'rfc')
     os.makedirs(g.vpx.TRACED)
-    for name in (os.path.join(g.vpx.TRACED, 'vpxdec'), g.ref.SPEC, os.path.join(at, 'v')):
-        open(name, 'w').close()
+    two = g.ref.ivf([b'one', b'two'], 3, 1)          # (and written again, the first of them as it was)
+    for name, b in ((os.path.join(g.vpx.TRACED, 'vpxdec'), b''), (g.ref.SPEC, b''), (os.path.join(at, 'v'), two), (os.path.join(at, 'again'), g.ref.ivf([b'one', b'three'], 3, 1))):
+        with open(name, 'wb') as f:
+            f.write(b)
     good = ['F 0 1 1 0 3 1', 'b 0 9 0a', 'p 1 1 1 1', 'F 1 0 0 0 3 1', 'b 0 9 0c', 'p 2 1 1 2']
     v = g.Vector('v\t0\t0\t2\n')
     v.files = lambda: ((os.path.join(at, 'v'), []), None)
@@ -1348,7 +1367,7 @@ def gate_vp8_rewrite(at):
     def told(summary='SUMMARY frames=2 same=1 error=0', code=0, v=v, **lines):
         says.update({'before': good, 'behind': good}, **lines)
         with open(g.PROG_AGAIN, 'w') as f:
-            f.write("#!/bin/sh\n[ -e build/vp8-input.ivf ] || exit 9\necho '%s'\nexit %d\n" % (summary, code))
+            f.write("#!/bin/sh\n[ -e build/vp8-input.ivf ] || exit 9\ncp '%s' build/vp8-again.ivf\necho '%s'\nexit %d\n" % (os.path.join(at, 'again'), summary, code))
         os.chmod(g.PROG_AGAIN, 0o755)
         return g.case(v, 'rewrite')
     expect(told()[2:] == ('MATCHED', '2 frames, 1 of them the same bytes'), 'the sound one: %s' % (told(),))
@@ -1356,15 +1375,16 @@ def gate_vp8_rewrite(at):
     for what, k, why in (('another picture', dict(behind=good[:2] + ['p 1 2 1 1'] + good[3:]), 'line 2'), ('a frame less', dict(behind=good[:3]), '2 lines, the other 4'),
                          ('one that libvpx cannot read', dict(behind=None), '0 lines, the other 4'), ('one that it never could', dict(before=None, behind=None), 'does not decode'),
                          ('a driver that stops', dict(summary='SUMMARY frames=2 same=1 error=1'), 'exit 0'), ('one that fails', dict(code=1), 'exit 1'),
-                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 error=0'), '1 frames written')):
+                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 error=0'), '1 frames written'),
+                         ('one that says of itself what is not so', dict(summary='SUMMARY frames=2 same=2 error=0'), 'says that 2 frames are the same bytes, and 1 are')):
         got = told(**k)
         expect(got[2] == 'REGRESSED' and why in got[3], '%s: %s' % (what, got))
-    g.ref.Tables, g.ref.drawn = lambda: None, lambda seed, tables, large: (b'%d' % seed,)
+    g.ref.Tables, g.ref.drawn = lambda: None, lambda seed, tables, large: (two,)
     drawn = g.Seeds('drawn', 1, 3)
     expect(told(v=drawn)[1:] == ('drawn-1', 'MATCHED', '6 frames, 3 of them the same bytes'), 'three drawn ones: %s' % (told(v=drawn),))
     g.SAME = 3
     whole = lambda *n: [('rewrite', 'v%d' % i, 'MATCHED', '9 frames, %d of them the same bytes' % x) for i, x in enumerate(n)] + [('rewrite', 'drawn-0', 'MATCHED', '9 frames, 9 of them the same bytes')]
-    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == 'REGRESSED', 'as many as there were')
+    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == g.the_same(whole(1, 3))[2] == 'REGRESSED', 'as many as there were')
     expect(g.the_same(whole(5) + [('rewrite', 'v9', 'REGRESSED', 'line 3')])[2] == 'REGRESSED', 'one that was not judged')
     os.remove(os.path.join(g.vpx.TRACED, 'vpxdec'))
     expect(told()[2] == 'SKIPPED', 'without libvpx')
@@ -1428,6 +1448,7 @@ def gate_vp8_enc(at):
                          ('one that stops', dict(says='SUMMARY stopped: encode 5\n'), 'stopped'), ('one frame of two', dict(says='SUMMARY frames=1 taken=0\n'), 'exit 0'),
                          ('one that takes a byte too many', dict(says='SUMMARY frames=2 largest=100 taken=531689\n'), 'it took 531689 bytes'), ('another picture', dict(decoded=[sums[0]] * 2), 'the first other one [1]'),
                          ('a picture less', dict(decoded=sums[:1]), 'has 1 pictures'), ('a reconstruction less', dict(recon=pics[0]), 'the encoder 1'),
+                         ('a picture less of both', dict(decoded=sums[:1], recon=pics[0]), 'the encoder 1'),
                          ('a judge that has another', dict(judges='libvpx, line 3'), 'libvpx, line 3'), ('a choice that costs more', dict(choice='macroblock 1'), 'macroblock 1'),
                          ('a setting without effect', dict(header='sharp is 0'), 'sharp is 0'), ('a frame too many', dict(frames=3), 'other frames')):
         got = told(**k)
@@ -1437,6 +1458,11 @@ def gate_vp8_enc(at):
     again.again = True
     expect(told(v=g.Owns('own-3', [again])) == ('REGRESSED', '%s: it fits, and was to be too long' % again), 'one that is there to be coded again, and is not')
     expect(told(v=g.Owns('own-3', [again]), says='PRICE 1 16\nSUMMARY frames=2 largest=100 taken=0\n')[0] == 'MATCHED' and now['asked'][2] == {1: 16}, 'and is: at its price')
+    scenes = g.Owns('own-4', [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7)])
+    scenes.clips[0].cuts = True
+    expect('none of its scenes' in told(v=scenes)[1], 'scenes that the encoder takes no notice of')
+    g.choices.tried = lambda said, *k: ([1], [1])
+    expect(told(v=scenes, says='SCENE 1 1 9 8 7 6\nSUMMARY frames=2 largest=100 taken=0\n') == ('MATCHED', '2 frames of 1 clips, 40 macroblocks judged, 1 scenes'), 'and one of them')
     long = dict(v=g.Owns('own-2', [g.Own('testsrc2=s=16x16', 3, 1, 60, q=7)]), source=420, recon=b''.join(pics) * 30, decoded=sums * 30, choice='it was asked',
                 says='SUMMARY frames=60 largest=100 taken=0\n')
     long['frames'] = 60
@@ -1451,6 +1477,33 @@ def gate_vp8_enc(at):
     expect(len(g.owns()) == g.CASES['enc'] - 1 and len({str(c) for o in g.owns() for c in o.clips}) > 450, 'as many as there are to be, and not one of them twice')
     there.clear()
     expect(told()[0] == 'SKIPPED', 'without ffmpeg')
+
+
+def rate_rest(g, at):
+    """what the sections `rate` and `matrix` of both gates do besides the streams with a target: the model, a clip whose footage is not there, and which judge a clip of
+    the matrix goes to. (It puts stubs in the gate's place: the last thing a case does)"""
+    eight, ran, fine = getattr(g, 'gate8', g), {}, "1\n2\n3\nthe steps are the standard's\n"
+    was, g.subprocess = g.subprocess, types.SimpleNamespace(run=lambda how, **k: types.SimpleNamespace(**ran))
+    for code, out, says in ((0, fine, ''), (1, fine, 'no fit'), (0, '1\n2\n3\n4\n', 'cannot judge')):
+        ran.update(returncode=code, stdout=out, stderr='no fit')
+        got = g.rate_case(eight.Whole('rate-model'), at)
+        expect(says in got if says else got == (True, "the steps are the standard's"), 'the model, %s: %s' % (says or 'which fits', got))
+    g.subprocess, eight.VDIR = was, at
+    expect(g.rate_case(g.Rate(*next(x for x in g.RATES if x[1] == g.FOOTAGE)), at).startswith('skip: no ' + g.FOOTAGE), 'footage that is not there')
+    nine, free, target = eight is not g, g.Own('a', 16, 16, 2, q=7), g.Own('a', 16, 16, 2, q=7, bps=9000)
+    g.coded = lambda *a: now['coded']
+    g.followed = lambda *a: now['followed']
+    g.weighed = lambda *a: (5, []) if nine else 5
+    g.ref.chunks, g.ref.superframe = lambda stream: [], lambda chunk: []
+    now = dict(coded=(b'', bytes(768), bytes(768), '', {}), followed=dict(gave=3, shown=[], first=0, qs=[], bits=[]))
+    expect(g.judge_clip(free, at)['judged'] == 5 and g.judge_clip(target, at)['gave'] == 3 and 'judged' not in g.judge_clip(target, at), 'a clip with a target, and one without')
+    now['followed'] = 'the controller comes to something else'
+    expect(g.judge_clip(target, at) == now['followed'] and g.judge_clip(free, at)['judged'] == 5, 'a target that is missed')
+    if nine:                                         # (at index 0 nothing may be lost)
+        now['coded'] = b'', bytes(768), bytes(767) + b'x', '', {}
+        expect('picture 1 is not what it was' in g.judge_clip(g.Own('a', 16, 16, 2, q=0), at) and g.judge_clip(free, at)['judged'] == 5, 'something lost')
+    now['coded'] = 'no clip'
+    expect(g.judge_clip(free, at) == g.judge_clip(target, at) == 'no clip', 'one that is not made')
 
 
 @case
@@ -1502,15 +1555,18 @@ def gate_vp8_rate(at):
         now.update(said='\n'.join(lines) + '\n', again=b'stream', choice=None)
 
     def coded(c, wd, tables, asked):
+        with open(os.path.join(wd, 'enc', 'build', 'vp8-enc.ivf'), 'wb') as f:
+            f.write(b'stream')
         return now.get('coded') or (b'stream', b'', '', now['said'], {})
 
     def driver(there, c, sets):
         now['listed'] = sets
         with open(os.path.join(there, 'build', 'vp8-enc.q'), 'rb') as f:
             now['q'] = list(f.read())
-        with open(os.path.join(there, 'build', 'vp8-enc.ivf'), 'wb') as f:
-            f.write(now['again'])
-        return types.SimpleNamespace(returncode=0), '', {}
+        if now['again'] is not None:
+            with open(os.path.join(there, 'build', 'vp8-enc.ivf'), 'wb') as f:
+                f.write(now['again'])
+        return types.SimpleNamespace(returncode=now.get('ends', 0)), '', {}
 
     def weighed(c, sets, *rest):
         now['weighed'] = sets
@@ -1536,10 +1592,13 @@ def gate_vp8_rate(at):
     wrong(vbr, 'the controller comes to something else', frames=sound['frames'][:4] + [sound['frames'][4] + bytes(900)] + sound['frames'][5:])
     wrong(vbr, 'the trials are []', said='')
     wrong(vbr, 'the trials are', said=said + 'TRIAL 4 9 9\n')
+    wrong(vbr, 'the trials are [(1, ', said=said.replace('TRIAL 0 ', 'TRIAL 1 '))
     wrong(vbr, 'the controller comes to something else', said=said.replace('TRIAL 0 ', 'TRIAL 0 1'))
     wrong(vbr, 'the controller comes to something else', said=said + 'GAVE 3 9 999\n')
     wrong(vbr, 'the controller comes to something else', said=said + 'BARE 3\n')
     wrong(vbr, 'another stream', again=b'strean')
+    for k in (dict(again=None), dict(again=b'stream', ends=3)):   # (the first run's stream still lies there)
+        wrong(vbr, 'the encoder ended with exit %d' % k.get('ends', 0), **k)
     wrong(vbr, 'macroblock 3', choice='macroblock 3')
     wrong(vbr, 'no clip', coded='no clip')
     tight = g.Rate('tight', 'a', 64, 64, 30, 0.0001, vbr.sets)
@@ -1551,6 +1610,8 @@ def gate_vp8_rate(at):
     expect(got[0] is True and now['bares'] and 'listed' not in now, 'bare frames are not coded again at an index: %s' % (got,))
     was = g.rates.replay
     g.rates.replay = lambda *a: None                 # (a controller that forgets its buffer, in the encoder and in the judge alike)
+    sound = dict(now, frames=[x + bytes(400) for x in now['frames']])
+    wrong(dry, 'is the last one again, in ')         # (and in many bytes)
     sound = dict(now, said=re.sub('BARE.*\n', '', now['said']), frames=[x + bytes(400) for x in now['frames']])
     wrong(dry, 'more than the buffer held')
     g.rates.replay = was
@@ -1573,6 +1634,7 @@ def gate_vp8_rate(at):
     os.remove(os.path.join(at, 'had-dry'))
     expect(g.all_rates(cases + [tight])[2] == 'REGRESSED', 'one that was not judged')
     expect(len(g.RATES) + 2 == g.CASES['rate'] and len({x[0] for x in g.RATES}) == len(g.RATES), 'as many as there are to be')
+    rate_rest(g, at)
 
 
 @case
@@ -1637,7 +1699,7 @@ def gate_vp8_headers(at):
         stream = []
         for i in range(n):
             key = i in (0, 4, 13)
-            said.append(dict(q=(120 + 3 * i) % 128, sharp=5, level=9, simple=1, parts=4, keep=1, new_last=1, seg=0, adjust=0, new_gf=int(key or i == 12), new_arf=int(key), copy_gf=0,
+            said.append(dict(color=0, clamping=0, q=(120 + 3 * i) % 128, sharp=5, level=9, simple=1, parts=4, keep=1, new_last=1, seg=0, adjust=0, new_gf=int(key or i == 12), new_arf=int(key), copy_gf=0,
                              copy_arf=2 * (i == 12), q_delta=[0] * 5, can_skip=1, bias=[0] * 4))
             tag = (0 if key else 1) | 1 << 1 | 1 << 4 | 40 << 5
             stream.append(tag.to_bytes(3, 'little') + (b'\x9d\x01\x2a' + (33).to_bytes(2, 'little') + (17).to_bytes(2, 'little') if key else b'') + bytes([i]) * 40)
@@ -1656,6 +1718,10 @@ def gate_vp8_headers(at):
             said[i][x] = [1] + was[1:] if isinstance(was, list) else was ^ 1
             got = str(told(stream))
             expect(got.startswith('frame %d, its header: %s is %s and not %s' % (i, x, said[i][x], was)), '%s of frame %d: %s' % (x, i, got))
+    for x in ('color', 'clamping'):                  # (which a key frame alone says)
+        stream = right(16)
+        said[4][x] = 1
+        expect(str(told(stream)).startswith('frame 4, its header: %s is 1 and not 0' % x), '%s: %s' % (x, told(stream)))
     for x, v in (('q', 121), ('qstep', 4), ('sharp', 0), ('level', 0), ('parts', 1), ('version', 3), ('force', 0), ('force', 5), ('keyint', 0), ('keyint', 8), ('refs', 1), ('refs', 2), ('decide', 15), ('first', 39)):
         expect('its header' in str(told(right(16), **{x: v})), 'another %s' % x)
     expect(told(right(16), level=-1) == 16, "a level that is the encoder's")
@@ -1828,12 +1894,14 @@ def gate_vpx_streams(at):
     def run(how, **k):
         ran.append(how)
         fails = len(ran) in fail
-        if how[0] != 'ffmpeg' and not fails:
+        if how[0] != 'ffmpeg' and fails == odd:
             with open(how[how.index('-o') + 1], 'wb') as f:
                 f.write(b'stream')
         return types.SimpleNamespace(returncode=int(fails), stderr='')
     g.subprocess, g.ENCODER = types.SimpleNamespace(run=run, DEVNULL=0), 'vpxenc'
-    for fail, want in (((), (b'stream', None)), ((1,), (None, 'cannot judge: ffmpeg makes no clip')), ((2,), (None, 'cannot judge: vpxenc makes no stream: '))):
+    none = (None, 'cannot judge: vpxenc makes no stream: ')
+    for fail, odd, want in (((), False, (b'stream', None)), ((1,), False, (None, 'cannot judge: ffmpeg makes no clip')), ((2,), False, none),
+                            ((2,), True, none), ((), True, none)):   # (one that fails and leaves a part, one that is well and leaves nothing)
         ran.clear()
         for f in os.listdir(at):
             if f == 'clip.ivf':
@@ -1841,9 +1909,32 @@ def gate_vpx_streams(at):
         expect(g.encoded(clip, at, 'vp9') == want, 'encoded: %s' % (want,))
         expect('34x18' in ran[0][ran[0].index('-i') + 1] and ran[0][ran[0].index('-pix_fmt') + 1] == 'yuv444p' and '5' in ran[0], 'the clip as it is asked for')
     ran.clear()
-    fail = ()
+    fail, odd = (), False
     g.encoded(clip, at, 'vp9')
     expect({'--codec=vp9', '--good', '--cpu-used=1', '--width=34', '--height=18', '--threads=1'} <= set(ran[1]), 'the encoder as it is asked: %s' % ran[1])
+
+
+def made_once(g, *names):
+    """the lists of a gate's clips, which are the same each time it runs, and take two seconds: once for all of a case's runs"""
+    for name in names:
+        setattr(g, name, functools.lru_cache(None)(getattr(g, name)))
+
+
+@case
+def gate_vpx_generated(at):
+    """the known answers that a port makes are held to it: a file changed by hand, a port that has changed, one that fails"""
+    port, answers = os.path.join(at, 'port.py'), os.path.join(at, 'answers.cyr')
+    for name in ('conformance-vp8.py', 'conformance-vp9.py'):
+        g = load(name)
+        g.NEED['tables'], g.WORK, g.GENERATED = (), at, {answers: (port, 'suite')}
+        v = getattr(g, 'gate8', g).Whole(answers)
+        for says, code, holds, fine in (('one', 0, 'one', True), ('one', 0, 'two', False), ('one', 3, 'one', False)):
+            with open(port, 'w') as f:
+                f.write('import sys\nprint(%r if sys.argv[1:] == ["suite"] else "")\nsys.exit(%d)\n' % (says, code))
+            with open(answers, 'w') as f:
+                f.write(holds + '\n')
+            got = g.case(v, 'tables')[2:]
+            expect(got[0] == ('MATCHED' if fine else 'REGRESSED') and (fine or 'is not what' in got[1]), '%s, %s, exit %d: %s' % (name, holds, code, got))
 
 
 @case
@@ -1879,6 +1970,7 @@ def gate_vp8_command(at):
     # all of the sections, each case a stub: the number of cases there are to be, and what the random ones had between them
     g = load('conformance-vp8.py')
     g.WORK, g.SEEDS_AT = t.path('build/work'), t.path('tests/vp8/seeds')
+    made_once(g, 'owns', 'sizes', 'long', 'matrix')
     for n in range(14):
         t.write('tests/vp8/seeds/s%d.ivf' % n, '')
     g.subprocess = types.SimpleNamespace(run=lambda how, **k: (open(how[-1], 'w').close(), types.SimpleNamespace(returncode=0))[1], DEVNULL=0)
@@ -1909,7 +2001,11 @@ def gate_vp8_command(at):
                 del os.environ[k]
             os.environ.update(old)
     os.makedirs(g.WORK)
+    left = [g.Seeds('random', 0, 1), g.Seeds('large', 0, 1), g.owns()[0], g.Rate(*g.RATES[0]), g.matrix()[0], g.points('vp8')[0]]
+    for v in left:                                   # (what the last run had is not what this one has)
+        t.write('build/work/had-' + v.name, '{}')
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
+    expect(not [x for x in os.listdir(g.WORK) if x.startswith('had-')], 'what the cases of another run had is still there')
     sound = g.case
     for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'all sizes', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
@@ -1937,7 +2033,7 @@ def gate_vp9_rewrite(at):
     g.WORK, g.PROG_AGAIN, g.vpx.TRACED, g.ref.SPEC = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'text')
     os.makedirs(g.vpx.TRACED)
     plain, deep = g.ivf([b'\x82one', b'\x86two']), g.ivf([b'\x82one', b'\x92two'])
-    for name, b in ((os.path.join(g.vpx.TRACED, 'vpxdec'), b''), (g.ref.SPEC, b''), (os.path.join(at, 'v'), plain)):
+    for name, b in ((os.path.join(g.vpx.TRACED, 'vpxdec'), b''), (g.ref.SPEC, b''), (os.path.join(at, 'v'), plain), (os.path.join(at, 'again'), g.ivf([b'\x82one', b'\x86three']))):
         with open(name, 'wb') as f:
             f.write(b)
     expect(g.eight(plain) and not g.eight(deep), 'profile 2 has more than 8 bits')
@@ -1949,7 +2045,7 @@ def gate_vp9_rewrite(at):
     def told(summary='SUMMARY frames=2 same=1 alike=2 error=0', code=0, v=v, **lines):
         says.update({'before': (good, 0), 'behind': (good, 0)}, **lines)
         with open(g.PROG_AGAIN, 'w') as f:
-            f.write("#!/bin/sh\n[ -e build/vp9-input.ivf ] || exit 9\necho '%s'\nexit %d\n" % (summary, code))
+            f.write("#!/bin/sh\n[ -e build/vp9-input.ivf ] || exit 9\ncp '%s' build/vp9-again.ivf\necho '%s'\nexit %d\n" % (os.path.join(at, 'again'), summary, code))
         os.chmod(g.PROG_AGAIN, 0o755)
         return g.case(v, 'rewrite')
     expect(told()[2:] == ('MATCHED', '2 frames of 1 streams, 1 of them the same bytes'), 'the sound one: %s' % (told(),))
@@ -1958,7 +2054,8 @@ def gate_vp9_rewrite(at):
                          ('a frame less', dict(behind=(good[:4], 0)), 'behind the writers'), ('one that libvpx cannot read', dict(behind=(good, 1)), 'exit 1'),
                          ('one that it never could', dict(before=(good, 1)), 'does not decode'), ('one of which it says nothing', dict(before=([], 0)), 'does not decode'),
                          ('a driver that stops', dict(summary='SUMMARY frames=2 same=1 alike=2 error=1'), 'exit 0'), ('one that fails', dict(code=1), 'exit 1'),
-                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 alike=1 error=0'), '1 frames written')):
+                         ('one that leaves out a frame', dict(summary='SUMMARY frames=1 same=1 alike=1 error=0'), '1 frames written'),
+                         ('one that says of itself what is not so', dict(summary='SUMMARY frames=2 same=2 alike=2 error=0'), 'says that 2 frames are the same bytes, and 1 are')):
         got = told(**k)
         expect(got[2] == 'REGRESSED' and why in got[3], '%s: %s' % (what, got))
     g.ref.Tables, g.ref.drawn = lambda: None, lambda seed, tables, large: (deep if seed == 4 else plain,)
@@ -1966,7 +2063,7 @@ def gate_vp9_rewrite(at):
     expect(told(v=drawn)[1:] == ('drawn-1', 'MATCHED', '4 frames of 2 streams, 2 of them the same bytes'), 'two of three drawn ones: %s' % (told(v=drawn),))
     g.SAME, g.EIGHT = 3, 5
     whole = lambda *n: [('rewrite', 'v%d' % i, 'MATCHED', '9 frames of 1 streams, %d of them the same bytes' % x) for i, x in enumerate(n)] + [('rewrite', 'drawn-0', 'MATCHED', '9 frames of 5 streams, 9 of them the same bytes')]
-    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == 'REGRESSED', 'as many as there were')
+    expect(g.the_same(whole(1, 2))[2] == 'MATCHED' and g.the_same(whole(1, 1))[2] == g.the_same(whole(1, 3))[2] == 'REGRESSED', 'as many as there were')
     g.EIGHT = 6
     expect(g.the_same(whole(1, 2))[2] == 'REGRESSED', 'a drawn stream less')
     expect(g.the_same(whole(5) + [('rewrite', 'v9', 'REGRESSED', 'line 3')])[2] == 'REGRESSED', 'one that was not judged')
@@ -1981,7 +2078,7 @@ def gate_vp9(at):
     g = load('conformance-vp9.py')
     ref, vpx = g.ref, g.vpx
     g.WORK, g.PROG, vpx.TRACED, g.SEEDS_AT = at, os.path.join(at, 'driver'), os.path.join(at, 'traced'), os.path.join(at, 'seeds')
-    ref.SPEC = os.path.join(at, 'text')
+    g.PROG_PLAIN, ref.SPEC = os.path.join(at, 'plain'), os.path.join(at, 'text')
     os.makedirs(vpx.TRACED)
     os.makedirs(g.SEEDS_AT)
     chunk = b'\x80'
@@ -1996,15 +2093,19 @@ def gate_vp9(at):
     md5 = [hashlib.md5(x).hexdigest() for x in (b'one', b'another', b'one')]
     v = types.SimpleNamespace(name='v', seeds=range(2), pictures=3, files=lambda: ((os.path.join(at, 'v'), md5), None))
 
-    def driver(lines=flat, summary='SUMMARY used=%d frames 3 passed 0 error 0 unlike 0', code=0, used=None, sees=True, yuv='oneanotherone',
-               sizes=((0, 3), (1, 7), (2, 3))):
-        with open(g.PROG, 'w') as f:
+    def driver(lines=flat, shipped=None, **k):
+        """the two builds: the one without the trace has no bools and no tokens to speak of"""
+        build(g.PROG, lines, **k)
+        build(g.PROG_PLAIN, shipped or [x[0] + ' 1 0 7' if x[0] in 'bt' else x for x in lines], **k)
+
+    def build(prog, lines, summary='SUMMARY used=%d frames 3 passed 0 error 0 unlike 0', code=0, used=None, sees=True, yuv='oneanotherone', sizes=((0, 3), (1, 7), (2, 3))):
+        with open(prog, 'w') as f:
             f.write("#!/bin/sh\ncat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(lines))
             f.write("printf %%s '%s' > build/vp9-out.yuv\nprintf '%s' > build/vp9-out.txt\n" % (yuv, ''.join(' %d %d\\n' % x for x in sizes)))
             if used is not None:
                 f.write("[ -e build/vp9-poison ] && cat > build/vp9-frames.txt <<'E'\n%s\nE\n" % '\n'.join(used))
             f.write("u=0; [ -e build/vp9-poison ] && u=%d\nprintf '%s\\n' $u\nexit %d\n" % (sees, summary, code))
-        os.chmod(g.PROG, 0o755)
+        os.chmod(prog, 0o755)
     libvpx = {'lines': flat, 'code': 0}
 
     def trace(stream, **out):
@@ -2034,6 +2135,10 @@ def gate_vp9(at):
             ('one that does not see that its memory is to be used', dict(sees=False), 'SUMMARY used=0')):
         got = told('bools', **k)
         expect(got[0] == 'REGRESSED' and says in got[1], '%s: %s' % (what, got))
+    for i, x in enumerate(flat):
+        got = told('bools', shipped=flat[:i] + [x + '1'] + flat[i + 1:])
+        expect(got[0] == ('MATCHED' if x[0] in 'bt' else 'REGRESSED') and (x[0] in 'bt' or 'in used memory' in got[1]), 'line %d is another as it is shipped: %s' % (i, got))
+    expect(told('bools', shipped=flat[:8])[0] == 'REGRESSED', 'a frame less as it is shipped')
     v.files = lambda: ((os.path.join(at, 'v'), md5[:2]), None)
     expect('3 pictures are shown, and there are 2 MD5s' in told('bools')[1], 'fewer MD5s than pictures')
     v.files = lambda: ((os.path.join(at, 'v'), md5), None)
@@ -2120,6 +2225,8 @@ def gate_vp9(at):
     ref.stray = lambda c: True
     judged(theirs=[])
     ref.stray = lambda c: False
+    end['frames'] = [('refused', 'why'), ('refused', 'why'), ('passed', None)]
+    judged('not every kind of frame was there', lines=['E 0 9', 'E 1 9', 'E 2 77'], theirs=['E 0'])
     end['frames'] = [('read', f) for f in good]
     libvpx.update(lines=flat, code=0)
     expect(told('damaged')[0] == 'REGRESSED', 'nothing refused at all')
@@ -2169,6 +2276,8 @@ def gate_vpx_matrix(at):
     """the sections `matrix`: no two values of two settings that are never together, no way in which a picture ends that none has, no setting that does not change; what a
     case says of its clips, and what of too few"""
     a, b = load('conformance-vp8.py'), load('conformance-vp9.py')
+    made_once(a, 'sizes', 'long', 'matrix')
+    made_once(b, 'sizes', 'ahead', 'exact', 'matrix')
     for g, cells, levels in ((a, a.spread([dict(w=w, h=h) for w in a.MATRIX_W for h in a.MATRIX_H], a.MATRIX, 1194), a.MATRIX), (b, a.spread([dict(w=w, h=h) for w in b.MATRIX_W for h in b.MATRIX_H], b.MATRIX, 1219), b.MATRIX)):
         names = ['w', 'h'] + list(levels)
         of = dict(levels, w=g.MATRIX_W, h=g.MATRIX_H)
@@ -2307,6 +2416,26 @@ def gate_vpx_bar(at):
         raise b.Missing('no stream')
     b.drishti = gone
     expect(g.bd_case(cases[0], at) == 'skip: no stream', 'a stream that is not there')
+    # the driver that a comparison by hand is made with (and scripts/vpx-bench.py's encoders): this build's, or none
+    prog, real, writes = os.path.join(at, 'driver'), b.subprocess, {'x': 'new', 'code': 0}
+
+    def compiler(how, **k):
+        if writes['x']:
+            with open(how[-1], 'w') as f:
+                f.write(writes['x'])
+        return types.SimpleNamespace(returncode=writes['code'], stdout='', stderr='')
+    b.subprocess = types.SimpleNamespace(run=compiler)
+    for what, code, fine in (('new', 0, True), ('', 0, False), ('new', 1, False)):
+        with open(prog, 'w') as f:
+            f.write('the last build')
+        writes.update(x=what, code=code)
+        try:
+            b.built('vp8', prog)
+            with open(prog) as f:
+                expect(fine and f.read() == 'new', 'a driver of an older build')
+        except SystemExit:
+            expect(not fine, 'a build that is done')
+    b.subprocess = real
     # the clips: another stream's pictures are none of them, and one that is not there says where it comes from
     b.H264 = b.H265 = at
     for name in ('foreman', 'horses', 'cuts'):
@@ -2357,6 +2486,12 @@ def gate_vp9_rate(at):
         for k in range(c.frames):
             n, frames, had = s.get('ahead', 0), [], [0, -1]
             tag = bytes([k, 0])                      # (so that no two chunks are alike)
+            if k < s.get('from', 0):                 # (before there is a target: at the encoder's index)
+                now['heads'].append((s['q'], int(k > 0)))
+                now['chunks'].append([tag + bytes(size(k, s['q'], 0) - 2)])
+                now['qs'].append((s['q'], -1))
+                ctl.count(R.INTER if k else R.KEY)
+                continue
             left = min(n - 1, c.frames - 1 - k) if n and k and (k - 1) % n == 0 else 0
             if left > 0:
                 ctl.every = left + 1
@@ -2368,7 +2503,7 @@ def gate_vp9_rate(at):
                     had[1] = q
             more = 4 * len(frames)
             q, bare, gave = ctl.picture(R.KEY if not k else R.INTER, lambda at, empty: 8 * (more + (1 if empty else size(k, at, 0))))
-            lines += ['TRIAL 0 %d %d' % ctl.trial] * (not k) + ['GAVE %d 0 %d %d' % (k, *x) for x in gave] + ['BARE %d' % k] * bare
+            lines += ['TRIAL %d %d %d' % (k, *ctl.trial)] * (k == s.get('from', 0)) + ['GAVE %d 0 %d %d' % (k, *x) for x in gave] + ['BARE %d' % k] * bare
             had[0] = q
             if not bare:
                 now['heads'].append((q, int(k > 0)))
@@ -2381,17 +2516,22 @@ def gate_vp9_rate(at):
         now['listed'] = sets
         with open(os.path.join(there, 'build', 'vp9-enc.q'), 'rb') as f:
             now['q'] = list(f.read())
-        with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'wb') as f:
-            f.write(now['again'])
-        return types.SimpleNamespace(returncode=0), '', {}
+        if now['again'] is not None:
+            with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'wb') as f:
+                f.write(now['again'])
+        return types.SimpleNamespace(returncode=now.get('ends', 0)), '', {}
 
     def weighed(c, sets, *rest):
         now['weighed'] = sets
         if now['choice']:
             raise g.choices.Wrong(now['choice'])
         return 7, []
-    g.coded = lambda c, wd: now.get('coded') or (b'stream', b'', b'', now['said'], {})
-    g.driver, g.weighed = driver, weighed
+
+    def coded(c, wd):
+        with open(os.path.join(wd, 'enc', 'build', 'vp9-enc.ivf'), 'wb') as f:
+            f.write(b'stream')
+        return now.get('coded') or (b'stream', b'', b'', now['said'], {})
+    g.coded, g.driver, g.weighed = coded, driver, weighed
     size = lambda k, q, ahead: 40 + (90000 if not k else 60000 if ahead else 20000) // (q + 20)
     vbr = g.Rate('vbr', 'a', 64, 64, 30, 5, dict(bps=90000, told=1, ahead=5))
     settle(vbr, size)
@@ -2413,7 +2553,11 @@ def gate_vp9_rate(at):
     wrong(vbr, 'the trials are []', said='')
     wrong(vbr, other, said=said.replace('TRIAL 0 ', 'TRIAL 0 1'))
     wrong(vbr, other, said=said + 'GAVE 3 0 9 999\n')
+    wrong(vbr, 'the trials are [(1, ', said=said.replace('TRIAL 0 ', 'TRIAL 1 '))
+    wrong(g.Rate('late', 'a', 64, 64, 30, None, dict(vbr.sets, **{'from': 3})), 'attempts at [(1, 0)]', said=said.replace('TRIAL 0 ', 'TRIAL 3 ') + 'GAVE 1 0 9 999\n')
     wrong(vbr, 'another stream', again=b'strean')
+    for k in (dict(again=None), dict(again=b'stream', ends=3)):   # (the first run's stream still lies there)
+        wrong(vbr, 'the encoder ended with exit %d' % k.get('ends', 0), **k)
     wrong(vbr, 'block 3', choice='block 3')
     wrong(vbr, 'no clip', coded='no clip')
     wrong(g.Rate('tight', 'a', 64, 64, 30, 0.0001, vbr.sets), 'off the target')
@@ -2428,6 +2572,20 @@ def gate_vp9_rate(at):
     sound['chunks'] = [[x + bytes(400) for x in c] for c in now['chunks']]
     wrong(dry, 'more than the buffer held')
     g.rates.replay = was
+    # a target that comes later: until then each picture is at the encoder's index, and the source where that is 0
+    for own in (77, 0):
+        late = g.Rate('late', 'a', 64, 64, 30, None, dict(bps=90000, told=1, q=own, **{'from': 3}))
+        settle(late, size)
+        sound, same = dict(now), bytes(30)
+        got = g.rate_case(late, at)
+        expect(got[0] is True and now['qs'][:3] == [(own, -1)] * 3, 'the sound one that comes later: %s' % (got,))
+        heads = sound['heads']
+        wrong(late, 'picture 1 at [%d, -1] without a target, and not at [%d, -1]' % (own + 1, own), heads=heads[:1] + [(own + 1, 1)] + heads[2:])
+        for k, x in ((1, 'picture 1 is not what it was, at index 0'), (4, None)):   # (the fifth has a target, and may lose something)
+            now.clear()
+            now.update(sound, coded=(b'stream', same, same[:k] + b'x' + same[k + 1:], sound['said'], {}))
+            got = g.rate_case(late, at)
+            expect(got == x if x and not own else got[0] is True, 'picture %d is another, index %d: %s' % (k, own, got))
     cases = [g.gate8.Whole('rate-model'), vbr, dry]
     expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
     with open(os.path.join(at, 'had-tight'), 'w') as f:
@@ -2437,6 +2595,7 @@ def gate_vp9_rate(at):
     os.remove(os.path.join(at, 'had-dry'))
     expect(g.all_rates(cases + [tight])[2] == 'REGRESSED', 'one that was not judged')
     expect(len(g.RATES) + 2 == g.CASES['rate'] and len({x[0] for x in g.RATES}) == len(g.RATES), 'as many as there are to be')
+    rate_rest(g, at)
 
 
 @case
@@ -2520,6 +2679,16 @@ def gate_vp9_enc(at):
     expect(told(exact, **sound)[0] == 'MATCHED', 'nothing lost: %s' % (told(exact, **sound),))
     lost = [same[0], b'......,']
     expect('picture 1 is not what it was' in told(exact, recon=b''.join(lost), decoded=[hashlib.md5(x).hexdigest() for x in lost], shown=[hashlib.md5(x).hexdigest() for x in lost])[1], 'the last sample')
+    # scenes that the encoder takes no notice of, and a lookahead that codes more or fewer pictures ahead of their turn than there are to be
+    scenes, looks = (g.gate8.Owns(name, [g.Own('testsrc2=s=16x16', 3, 1, 2, q=7, **k)]) for name, k in (('own-4', {}), ('own-5', dict(look=3))))
+    scenes.clips[0].cuts, looks.clips[0].early = True, 1
+    expect('none of its scenes' in told(scenes)[1], 'no scene: %s' % (told(scenes),))
+    g.choices.tried = lambda said, *k: ([1], [1])
+    expect(told(scenes, says='SCENE 1 1 9 8 7 6\n' + says % (','.join(['40'] * 22), most))[0] == 'MATCHED', 'and one of them')
+    for n in (1, 0, 2):
+        g.choices.early = lambda k, frames: dict.fromkeys(range(n), 2)
+        got = told(looks)
+        expect(got[0] == 'MATCHED' if n == 1 else '%d frames ahead of their turn, and 1 are to be' % n in got[1], '%d ahead: %s' % (n, got))
     # a clip that is made by a rule, whatever its size, is judged
     ruled = g.gate8.Owns('moving-9', [g.Own('rule=4', 90, 90, 2, q=7)])
     expect(ruled.clips[0].judged(), 'which move')
@@ -2649,7 +2818,8 @@ def gate_vp9_command(at):
         t.write('tests/vp9/seeds/s%d.ivf' % n, '')
     g = load('conformance-vp9.py')
     g.WORK, g.SEEDS_AT, g.vpx.TRACED = t.path('build/work'), t.path('tests/vp9/seeds'), t.path('build/none')
-    g.PROG, g.PROG_AGAIN, g.PROG_ENC = (t.path('build/' + x) for x in ('p', 'r', 's'))
+    made_once(g, 'owns', 'sizes', 'ahead', 'exact', 'matrix')
+    g.PROG, g.PROG_PLAIN, g.PROG_AGAIN, g.PROG_ENC = (t.path('build/' + x) for x in ('p', 'q', 'r', 's'))
     built = {'code': 0, 'writes': True}
 
     def run(how, **k):
@@ -2683,7 +2853,12 @@ def gate_vp9_command(at):
                 del os.environ[k]
             os.environ.update(old)
     os.makedirs(g.WORK)
+    left = [g.gate8.Seeds('random', 0, 1), g.gate8.Seeds('large', 0, 1), g.owns()[0], g.Rate(*g.RATES[0]), g.matrix()[0], g.gate8.points('vp9')[0]]
+    for v in left:
+        with open(os.path.join(g.WORK, 'had-' + v.name), 'w') as f:
+            f.write('{}')
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
+    expect(not [x for x in os.listdir(g.WORK) if x.startswith('had-')], 'what the cases of another run had is still there')
     sound = g.case
     for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'all sizes', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')

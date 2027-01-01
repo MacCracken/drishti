@@ -125,6 +125,11 @@ fn test_ivf_read_frames() {
     assert_eq(dr_ivf_reader_err(r), DR_OK, "clean end is not an error");
     # End is repeatable.
     assert_eq(dr_ivf_next_frame(r, &p, &sz, &pts), DR_IVF_END, "end repeats");
+    # A header that says it has 47 bytes: the frames begin behind those, which is where frame 1 stands.
+    dr_wr_le16(b + 6, 47);
+    r = dr_ivf_reader_init(b, len, &e);
+    assert_eq(dr_ivf_next_frame(r, &p, &sz, &pts), DR_OK, "a frame behind a longer header");
+    assert_eq((pts * 1000) + load8(p), 1221, "frame 1, and not what stands at 32");
     return 0;
 }
 
@@ -199,13 +204,14 @@ fn test_ivf_write_read_roundtrip() {
     var f1 = alloc(2);
     store8(f1, 9); store8(f1 + 1, 8);
     assert_eq(dr_ivf_write_frame(w, f0, 4, 0), DR_OK, "frame 0 written");
-    assert_eq(dr_ivf_write_frame(w, f1, 2, 3003), DR_OK, "frame 1 written");
+    assert_eq(dr_ivf_write_frame(w, f1, 2, 0x0102030405060708), DR_OK, "frame 1 written");
     assert_eq(dr_ivf_writer_frames(w), 2, "2 frames counted");
     assert_eq(dr_ivf_writer_len(w), 62, "32 + 16 + 14 bytes");
     var flen = 0;
     var fbuf = dr_ivf_writer_finish(w, &flen);
     assert(fbuf != 0, "finish returns buffer");
     assert_eq(flen, 62, "finish length");
+    assert_eq((load8(fbuf + 52) * 100) + load8(fbuf + 59), 801, "eight bytes of a pts, the lowest first");
     # Sniff agrees.
     assert_eq(dr_sniff(fbuf, flen), DR_SNIFF_IVF, "written file sniffs IVF");
     assert_eq(dr_sniff_fourcc(fbuf, flen), DR_FOURCC_AV01, "sniff fourcc");
@@ -228,7 +234,7 @@ fn test_ivf_write_read_roundtrip() {
     assert_eq(load8(p + 3), 4, "rt frame 0 byte 3");
     assert_eq(dr_ivf_next_frame(r, &p, &sz, &pts), DR_OK, "rt frame 1");
     assert_eq(sz, 2, "rt frame 1 size");
-    assert_eq(pts, 3003, "rt frame 1 pts");
+    assert_eq(pts, 0x0102030405060708, "rt frame 1 pts, all 64 bits of it");
     assert_eq(load8(p), 9, "rt frame 1 byte 0");
     assert_eq(dr_ivf_next_frame(r, &p, &sz, &pts), DR_IVF_END, "rt clean end");
     return 0;
@@ -251,10 +257,13 @@ fn test_ivf_writer_edges() {
     var i = 0;
     while (i < 64) { store8(payload + i, i); i = i + 1; }
     i = 0;
+    var taken = dr_alloc_global_bytes();
     while (i < 200) {
         assert_eq(dr_ivf_write_frame(w, payload, 64, i), DR_OK, "frame appends");
         i = i + 1;
     }
+    # (2, 4, 8 and 16 KiB: a buffer that grew by a frame at a time would have taken a hundred times the file)
+    assert_eq(dr_alloc_global_bytes() - taken, 30720, "its memory doubles");
     var flen = 0;
     var fbuf = dr_ivf_writer_finish(w, &flen);
     assert_eq(flen, 32 + (200 * 76), "200 frames of 64+12 bytes");

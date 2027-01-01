@@ -112,10 +112,7 @@ def encoders(which):
     print('| | drishti, a picture | pictures a second | over vpxenc, no SIMD: instructions | CPU time |\n|---|---:|---:|---:|---:|')
     for codec in which:
         prog = os.path.join(ROOT, 'build', 'drishti-%s-enc' % codec)
-        r = subprocess.run(['cyrius', 'build', 'programs/%s-enc.cyr' % codec, prog], cwd=ROOT, capture_output=True, text=True)
-        if r.returncode:
-            print('vpx-bench: the driver did not build:\n' + r.stdout + r.stderr)
-            return 1
+        bd.built(codec, prog)
 
         def one_clip(name):
             rate = bd.VPXENC[codec][name][1][0]

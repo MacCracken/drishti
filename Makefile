@@ -269,7 +269,7 @@ BUILT = build/drishti-* build/tools-test.* build/bench build/h264-bench* build/h
         build/vp8-out.yuv build/vp8-frames.txt build/vp8-bools.bin build/vp8-poison build/vp8-words build/vp8-again.ivf build/vp8-enc.* \
         build/vp8-enc-recon.yuv \
         build/vp9-conformance build/vp9-input.ivf build/vp9-frames.txt build/vp9-out.yuv build/vp9-out.txt \
-        build/vp9-poison build/vp9-enc.* build/vp9-enc-recon.yuv build/bench-vpx.*
+        build/vp9-poison build/vp9-again.ivf build/vp9-enc.* build/vp9-enc-recon.yuv build/vpx-bd build/bench-vpx.*
 
 .PHONY: clean
 clean:

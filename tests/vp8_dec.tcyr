@@ -208,6 +208,15 @@ fn test_references() {
     return 0;
 }
 
+# the n bytes at p, the last of them before a page that nobody may read: whoever reads past them ends the suite (the
+# syscalls are x86_64 Linux's, as in tests/drishti.tcyr)
+fn fenced(p, n): i64 {
+    var size = (n + 4095) & (0 - 4096);
+    var m = syscall(9, 0, size + 4096, 3, 0x22, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, PRIVATE | ANONYMOUS)
+    syscall(10, m + size, 4096, 0);                          # mprotect(the last page, PROT_NONE)
+    dr_copy(m + size - n, p, n);
+    return m + size - n;
+}
 fn test_errors() {
     test_group("errors stay, and a reset goes on");
     key(0);
@@ -215,6 +224,8 @@ fn test_errors() {
     assert_eq(push(), 0, "a key frame cut short");
     assert_eq(E, DR_ERR_TRUNCATED, "is an error");
     assert_eq(vp8_decoder_err(D), DR_ERR_TRUNCATED, "that stays");
+    vp8_decoder_decode(D, Buf, 0, &E);
+    assert_eq(E, DR_ERR_TRUNCATED, "and is said of a frame of no bytes, too");
     assert_eq(key(1), 0, "whatever comes");
     assert_eq(E, DR_ERR_TRUNCATED, "is not looked at");
     vp8_decoder_reset(D);
@@ -234,7 +245,7 @@ fn test_errors() {
     assert_eq(E, VP8_ERR_NO_KEY_FRAME, "and one of version 7");
     assert_eq(vp8_decoder_err(D), DR_OK, "nothing stops for them");
     assert_eq(luma(key(1)), 127, "and the next key frame begins");
-    # cut anywhere: an error, or bytes that no bool needed
+    # cut anywhere: an error, or bytes that no bool needed; and nothing behind the cut is read
     fields();
     F_W = 40; F_H = 40; F_Mode = 2; F_Parts = 1; F_Token = 4;
     var n = frame();
@@ -242,7 +253,7 @@ fn test_errors() {
     var cut = 1;
     while (cut < n) {
         vp8_decoder_reset(D);
-        var f = vp8_decoder_decode(D, Buf, cut, &E);
+        var f = vp8_decoder_decode(D, fenced(Buf, cut), cut, &E);
         if (E == DR_OK) {
             whole = whole + 1;
             if (luma(f) != 129) { assert_eq(luma(f), 129, "the picture all the same"); }

@@ -531,6 +531,15 @@ fn tiles(s, ones, none, cols, most, least): i64 {
     assert_eq(load64(s + VP9S_TILE_ROWS), 0, "one row");
     return 0;
 }
+# the n bytes at p, the last of them before a page that nobody may read: whoever reads past them ends the suite (the
+# syscalls are x86_64 Linux's, as in tests/drishti.tcyr)
+fn fenced(p, n): i64 {
+    var size = (n + 4095) & (0 - 4096);
+    var m = syscall(9, 0, size + 4096, 3, 0x22, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, PRIVATE | ANONYMOUS)
+    syscall(10, m + size, 4096, 0);                          # mprotect(the last page, PROT_NONE)
+    dr_copy(m + size - n, p, n);
+    return m + size - n;
+}
 fn test_data() {
     test_group("data out of step");
     key_then(0);
@@ -565,13 +574,13 @@ fn test_data() {
     assert_eq(seen, 40, "a bit in any byte of them");
     store8(Buf + HeadLen + CompLen - 1, load8(Buf + HeadLen + CompLen - 1) | 1);
     assert_eq(read(), VP9_ERR_BAD_BOOLS, "the last bit of the compressed header");
-    # cut anywhere: an error, or zeros that no bool needed
+    # cut anywhere: an error, or zeros that no bool needed; and nothing behind the cut is read
     key_then(0);
     frame();
     var whole = 0;
     i = 1;
     while (i < Len) {
-        var e = vp9_dec_read(D, Buf, i);
+        var e = vp9_dec_read(D, fenced(Buf, i), i);
         if (e == DR_OK) { whole = whole + 1; }
         elif (e != DR_ERR_TRUNCATED) { assert_eq(e, DR_ERR_TRUNCATED, "or it is"); }
         vp9_decoder_reset(D);
@@ -582,6 +591,15 @@ fn test_data() {
     key_then(0);
     F_Rows = 2;
     assert_eq(again(), DR_OK, "tiles without a block");
+    i = 1;
+    seen = 0;
+    while (i < Len) {
+        vp9_decoder_reset(D);
+        if (vp9_dec_read(D, fenced(Buf, i), i) == DR_ERR_TRUNCATED) { seen = seen + 1; }
+        i = i + 1;
+    }
+    vp9_decoder_reset(D);
+    assert_eq(seen, Len - 3, "cut anywhere they end early, but for the two zeros at the end");
     var at = Buf + HeadLen + CompLen;
     store8(at + 4, 128);
     assert_eq(read(), VP9_ERR_BAD_BOOLS, "have a marker bit all the same");
@@ -799,6 +817,8 @@ fn test_limits() {
     assert_eq(vp9_decoder_set_frame_size_limit(D, 63), DR_OK, "one sample fewer than 8x8");
     fields(0);
     assert_eq(again(), DR_ERR_OVERSIZE, "is too few");
+    vp9_decoder_reset(D);
+    assert_eq(read(), DR_ERR_OVERSIZE, "behind a reset too");
     vp9_decoder_reset(D);
     vp9_decoder_set_frame_size_limit(D, 64);
     assert_eq(again(), DR_OK, "as many as there are");
@@ -1196,6 +1216,16 @@ fn test_player() {
     assert_eq(all_of(128, 3, 8), 1, "each of which has a picture,");
     var f = vp9_decoder_decode(D, C, C_Len, &P_Err);
     assert_eq((f != 0) && (f != vp9_dec_picture(D)), 1, "in another place than the one that is shown");
+    chunk_new();                                    # as many as an index can have
+    fields(0);
+    add();
+    fields(2);
+    F_Hidden = 1; F_Refresh = 0;
+    while (C_N < 7) { add(); }
+    F_Hidden = 0; F_W = 6;
+    add();
+    index(0);
+    assert_eq(play(), 6, "of eight frames the last");
     chunk_new();                                    # three layers, each larger than the one before
     fields(0);
     F_W = 4; F_H = 2;
@@ -1238,6 +1268,21 @@ fn test_player() {
     assert_eq(play(), 0, "an index that lies");
     assert_eq(P_Err, DR_ERR_TRUNCATED, "is an error behind a key frame");
     assert_eq(vp9_decoder_err(D), DR_ERR_TRUNCATED, "and stops it");
+    C_Len = 0;
+    play();
+    assert_eq(P_Err, DR_ERR_TRUNCATED, "which is said of a chunk of no bytes, too");
+    vp9_decoder_reset(D);
+    play_one();
+    fields(2);
+    chunk_new();
+    add();
+    index(1);
+    play();
+    assert_eq(P_Err, DR_ERR_TRUNCATED, "and it is one before an inter frame, which no decode could begin with");
+    fields(0);
+    chunk_new();
+    add();
+    index(1);
     vp9_decoder_reset(D);
     assert_eq(play(), 0, "and so it is of one that would begin");
     assert_eq(P_Err, DR_ERR_TRUNCATED, "with a key frame");
@@ -1431,6 +1476,16 @@ fn oom_op(a): i64 {
     }
     return e;
 }
+fn named(e, word: cstring): i64 {
+    var name = vp9_err_name(e);
+    var n = strlen(word);
+    var i = 0;
+    while (i < strlen(name)) {
+        if (memeq(name + i, word, n)) { return assert_eq(i > 0, 1, word); }
+        i = i + 1;
+    }
+    return assert_eq(0, 1, word);
+}
 fn test_oom() {
     test_group("no memory, and the codes");
     O_Key = alloc(4096);
@@ -1454,7 +1509,103 @@ fn test_oom() {
         assert_eq(streq(vp9_err_name(e), dr_err_name(e)), 0, "each of its codes has a name of its own");
         e = e + 1;
     }
+    # which has which: a word that is in no other
+    named(VP9_ERR_BAD_MARKER, "marker");
+    named(VP9_ERR_BAD_SYNC, "sync");
+    named(VP9_ERR_NO_KEY_FRAME, "key");
+    named(VP9_ERR_NO_REF, "there");
+    named(VP9_ERR_BAD_REF, "reference");
+    named(VP9_ERR_NO_PROBS, "probabilities");
+    named(VP9_ERR_BAD_BOOLS, "entropy");
+    named(VP9_ERR_BAD_BLOCK, "block");
+    named(VP9_ERR_BAD_MV, "vector");
     assert(streq(vp9_err_name(DR_ERR_OVERSIZE), dr_err_name(DR_ERR_OVERSIZE)), "the core's as the core has them");
+    return 0;
+}
+
+# THE SEEDS, BY THE DECODER AS IT IS SHIPPED (0.11.10). tests/vp9.tcyr, the fuzzer and the gate hold it to what libvpx
+# reads, bool by bool, in a build of its own that says so (VBOOL_TRACE), and the encoders' suites ask the other for 8
+# bits alone. The digest is of what vpxdec (libvpx 1.17.0, --rawvideo) makes of each: d = (31 d + sample + n) mod 2^31
+# over every sample of the pictures shown, Y, U and V by rows
+var Sd = 0;
+var Sn = 0;
+fn shown(f): i64 {
+    var c = 0;
+    while ((c < 3) && (f != 0)) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, c)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, c)) {
+                Sd = ((Sd * 31) + dr_frame_get(f, c, x, y) + Sn) % 2147483648;
+                Sn = Sn + 1;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        c = c + 1;
+    }
+    return 0;
+}
+fn seed(dec, name: cstring, samples, digest): i64 {
+    var n = file_read_all(name, Buf, 131072);
+    var e = DR_OK;
+    var r = 0;
+    if (n > 0) { r = dr_ivf_reader_init(Buf, n, &e); }
+    if (r == 0) { return assert_eq(1, 0, name); }
+    vp9_decoder_reset(dec);
+    Sd = 0;
+    Sn = 0;
+    var p = 0;
+    var size = 0;
+    var pts = 0;
+    while (dr_ivf_next_frame(r, &p, &size, &pts) == DR_OK) { shown(vp9_decoder_decode(dec, p, size, &e)); }
+    assert_eq(vp9_decoder_err(dec), DR_OK, name);
+    assert_eq(Sn, samples, "...as many samples as vpxdec writes");
+    return assert_eq(Sd, digest, "...and they are the same");
+}
+# a chunk that is written here, two digits a byte
+fn written(dec, hex: cstring): i64 {
+    var i = 0;
+    var e = DR_OK;
+    while (load8(hex + i) != 0) {
+        var v = load8(hex + i) - 48;
+        if (v > 9) { v = v - 39; }
+        if ((i & 1) == 0) { store8(Buf + (i >> 1), v << 4); }
+        else { store8(Buf + (i >> 1), load8(Buf + (i >> 1)) | v); }
+        i = i + 1;
+    }
+    return shown(vp9_decoder_decode(dec, Buf, i >> 1, &e));
+}
+fn test_seeds(): i64 {
+    test_group("the seeds, without the trace");
+    var dec = vp9_decoder_new();
+    seed(dec, "tests/vp9/seeds/key-frames.ivf", 18432, 823086378);
+    seed(dec, "tests/vp9/seeds/altref.ivf", 221184, 178591482);
+    seed(dec, "tests/vp9/seeds/segments.ivf", 110592, 1914696164);
+    seed(dec, "tests/vp9/seeds/lossless.ivf", 4800, 1019044372);
+    seed(dec, "tests/vp9/seeds/rows.ivf", 57600, 326591087);
+    seed(dec, "tests/vp9/seeds/resilient.ivf", 36864, 142858952);
+    seed(dec, "tests/vp9/seeds/turning.ivf", 36864, 164305632);
+    seed(dec, "tests/vp9/seeds/intra-only.ivf", 845, 1893924443);
+    seed(dec, "tests/vp9/seeds/scaled.ivf", 74, 1563804711);
+    seed(dec, "tests/vp9/seeds/shown-again.ivf", 154, 1578910487);      # 10 bits
+    seed(dec, "tests/vp9/seeds/profile-1.ivf", 27648, 1321687162);      # 4:4:4
+    seed(dec, "tests/vp9/seeds/profile-2.ivf", 13824, 1271788954);      # 10 bits
+    seed(dec, "tests/vp9/seeds/profile-3.ivf", 18432, 850190515);       # 4:2:2, 12 bits
+    # two pictures of 8x8 in 12 bits by vpxenc --lossless=1, a checker of black and white with noise on it: the largest
+    # coefficients there are. The digest is the source's too
+    vp9_decoder_reset(dec);
+    Sd = 0;
+    Sn = 0;
+    written(dec, "92498342800038003b001c120e0c0000001000001e0238b7bffee680cddfd96f590fffff1fffffec80f7cc46a28d7fe9"
+      + "ff9c3faa92fed65ffffff1fffffe4d2ff651e185401a096f1abe357447fff9ffffff2cfc7f38b3a9bfe2db22cea3626f"
+      + "985bf9ffffff2ce1bfae7fe0d86b637fe394dc44caaf4aef3ff3fffffea8ffc111e136e850dff00ddb3afc0629ff3fff"
+      + "ffe4a480");
+    written(dec, "96004092f00100000008000000b9fbe2a7c500b62bb1279c05a57ffff8ffffff1b2326bdec90a7dc75c6118fde37ffff"
+      + "f1fffffe36653ca375cb74e58bfd0d665e3fffff8ffffff7a34bf7474485ff431a77e7d874293fc7fffff9e45fcb2ae8"
+      + "5feb8e0eb150f757e7feeffffe7fffffd393ffe7f9d953908160c4e644845e7ffffff1fffffe9000");
+    assert_eq(Sn, 192, "two pictures of 12 bits");
+    assert_eq(Sd, 142834052, "without loss");
     return 0;
 }
 
@@ -1478,6 +1629,7 @@ fn main() {
     test_chunks();
     test_pictures();
     test_player();
+    test_seeds();
     test_memory();
     test_bound();
     test_oom();

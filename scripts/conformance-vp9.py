@@ -14,9 +14,11 @@ flag of each 8x8, one over the segment map and one over each of the four saved c
 frame, shown or not, and each that shows one again, a sum over the samples of each plane.
 
 SECTIONS:
-  tables   the tables of src/vp9_tab.cyr are what vp9_ref.py takes from the standard's text.
+  tables   the tables of src/vp9_tab.cyr are what vp9_ref.py takes from the standard's text; and the known answers in tests/vp9 are what the ports
+           make of them now (GENERATED).
   bools    every stream, by a driver that says what it reads (VBOOL_TRACE): every line is libvpx's, and the pictures a player gets by
-           vp9_decoder_decode are as many as have an MD5 published, and have it. And once more in memory full of garbage: the same.
+           vp9_decoder_decode are as many as have an MD5 published, and have it. And once more in memory full of garbage, by the decoder as it is
+           shipped, built without the trace: the same, but for the lines of its bools, which it cannot say (0.11.10: until then no section ran it).
   random   2,000 streams, fifty a case, drawn by the port for what the 314 do not have. drishti's lines and libvpx's are the
            port's, pictures too. One case more counts what the port saw happen in all of them: no more and no less than when the figure was written.
   large    the same of 18 streams whose frames are up to 65,536 samples wide or high, two a case, but that their pictures are libvpx's word
@@ -34,7 +36,7 @@ SECTIONS:
   rewrite  the 306 streams of the 314 that have 8 bits a sample, and what of 1,000 drawn ones has, read to what their frames say and written again by
            drishti's writers (src/vp9_write.cyr): libvpx reads as many frames in what comes out, and makes the same picture of each, shown or not. A
            value may be said another way than it was, and then the probabilities adapt another way (8.4): a count that is wrong in the writers would
-           leave the next frame unreadable. One case more: how many frames are the very bytes they were, no fewer than when the figure was written.
+           leave the next frame unreadable. One case more: how many frames are the very bytes they were, as many as when the figure was written.
   enc      drishti's own encoder (src/vp9_enc.cyr, src/vp9_enc_p.cyr) over drawn clips of ffmpeg's sources, of every size and setting, twelve a case, over clips
            whose textures move and whose scenes come back (`moving`), and pictures as wide, as high and of as many tiles as there are: what drishti's
            decoder, libvpx and ffmpeg make of each stream is the encoder's reconstruction, picture for picture, and at index 0 the source itself; the small
@@ -101,9 +103,11 @@ rates = load('vpx_rate_ref', 'scripts', 'refs', 'vpx_rate_ref.py')
 WORK = os.path.join(ROOT, 'build', 'vp9-conformance')
 SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
+PROG_PLAIN = os.path.join(ROOT, 'build', 'drishti-vp9-conformance')   # the same without VBOOL_TRACE
 PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp9-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp9-enc')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'matrix': 113, 'bd': 33}
+CASES = {'tables': 4, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'matrix': 113, 'bd': 33}
+GENERATED = {'pics.cyr': ('vp9_pic_ref.py', 'suite'), 'leaves.cyr': ('vp9_ref.py', 'leaves'), 'drawn.cyr': ('vp9_ref.py', 'suite')}   # of tests/vp9, and by which port
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
@@ -115,7 +119,7 @@ KEPT = (33, 1 << 20)   # bytes the encoder may keep: for each luma sample of who
 OWN = 12         # clips a case of drishti's encoder
 MOVING = 6       # and of those that move
 JUDGED = 5200    # luma samples of all pictures of a clip, those of inter frames five times, for it to be judged choice by choice
-SAME = 907       # frames that come out of drishti's writers as the bytes they were: no fewer
+SAME = 907       # frames that come out of drishti's writers as the bytes they were: no fewer, and no more, or nobody wrote them
 MOST = 1 << 20   # luma samples of an invalid stream's frames, for the port to read it
 THINGS = 2179    # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 TIMEOUT = 300    # seconds a program may take over one stream
@@ -140,8 +144,8 @@ def manifest():
         return [gate8.Vector(x) for x in f if not x.startswith('#')]
 
 
-def driven(wd, stream, poison=False):
-    """drishti's driver over the IVF file: (its lines, the SUMMARY, [ a chunk's number, the MD5 of the picture a player gets of it ]), or
+def driven(wd, stream, poison=False, plain=False):
+    """drishti's driver over the IVF file, plain: the one built without the trace: (its lines, the SUMMARY, [ a chunk's number, the MD5 of the picture a player gets of it ]), or
     (None, what went wrong)"""
     build = os.path.join(wd, 'build')
     shutil.rmtree(build, ignore_errors=True)
@@ -150,7 +154,7 @@ def driven(wd, stream, poison=False):
         f.write(stream)
     if poison:
         open(os.path.join(build, 'vp9-poison'), 'w').close()
-    r = subprocess.run([PROG], cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    r = subprocess.run([PROG_PLAIN if plain else PROG], cwd=wd, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
     last = r.stdout.decode('latin-1').strip().splitlines()[-1:]
     if r.returncode or not last or not last[0].startswith('SUMMARY used=%d ' % poison):   # (it says which memory it had)
         return None, 'the driver ended with exit %d: %s' % (r.returncode, last)
@@ -204,6 +208,8 @@ def showing(data, lines):
 
 
 def tables_case(v, wd):
+    if v.name in GENERATED:
+        return gate8.generated('vp9', v.name, GENERATED[v.name])
     want = ref.tables()
     with open(os.path.join(ROOT, 'src', 'vp9_tab.cyr')) as f:
         have = f.read()
@@ -223,7 +229,7 @@ def bools_case(v, wd):
     # (the few long ones, which the others would wait for, are decoded in both kinds of memory at the same time)
     with ThreadPoolExecutor(3 if v.pictures > LONG else 1) as ex:
         libvpx = ex.submit(traced, wd, files[0])
-        runs = [ex.submit(driven, os.path.join(wd, 'used' if poison else 'clean'), stream, poison) for poison in (False, True)]
+        runs = [ex.submit(driven, os.path.join(wd, 'used' if poison else 'clean'), stream, poison, poison) for poison in (False, True)]
     theirs, code = libvpx.result()
     if code or not theirs:
         return 'libvpx does not decode it'
@@ -235,7 +241,7 @@ def bools_case(v, wd):
         got, why = runs[poison].result()
         if got is None:
             return why
-        bad = gate8.first_difference(got[0], theirs)
+        bad = gate8.first_difference(*([x for x in lines if not poison or x[0] not in 'bt'] for lines in (got[0], theirs)))
         if bad or ' passed 0 error 0 ' not in got[1]:
             return (bad or got[1]) + (', in used memory' if poison else '')
         if got[2] != want:
@@ -593,7 +599,12 @@ def rewritten(wd, stream):
     m = re.fullmatch(r'SUMMARY frames=(\d+) same=(\d+) alike=\d+ error=0', r.stdout.strip())
     if r.returncode or not m:
         return None, 'the rewrite driver ended with exit %d: %s' % (r.returncode, r.stdout.strip()[-200:])
-    return (os.path.join(build, 'vp9-again.ivf'), int(m[1]), int(m[2])), None
+    again = os.path.join(build, 'vp9-again.ivf')
+    with open(again, 'rb') as f:
+        same = sum(a == b for a, b in zip(*([x for c in ref.chunks(data) for x in ref.superframe(c) or [c]] for data in (stream, f.read()))))
+    if same != int(m[2]):                            # (what a driver says of itself is held to what it wrote)
+        return None, 'the rewrite driver says that %s frames are the same bytes, and %d are' % (m[2], same)
+    return (again, int(m[1]), same), None
 
 
 def eight(stream):
@@ -640,7 +651,7 @@ def the_same(results):
     if not all(m for _, m in got):
         return 'rewrite', 'rewrite-all', 'REGRESSED', 'not all of them were judged'
     n, drawn = sum(int(m[2]) for d, m in got if not d), sum(int(m[1]) for d, m in got if d)
-    right = n >= SAME and drawn == EIGHT
+    right = (n, drawn) == (SAME, EIGHT)
     return 'rewrite', 'rewrite-all', 'MATCHED' if right else 'REGRESSED', '%d frames of the 306 are the same bytes, %d drawn streams%s' % (
         n, drawn, '' if right else ', not %d and %d' % (SAME, EIGHT))
 
@@ -947,9 +958,13 @@ def followed(c, made, wd):
         there = os.path.join(wd, 'enc')
         with open(os.path.join(there, 'build', 'vp9-enc.q'), 'wb') as f:
             f.write(bytes(x for k, (q, early) in enumerate(qs) for x in (q, max(early, 0), k in begins, behind.get(k, 0))))
+        again = os.path.join(there, 'build', 'vp9-enc.ivf')
+        os.remove(again)                             # (the first run's stream is nobody's answer)
         r, last, _ = driver(there, c, dict(gate8.without(sets, gate8.RATED + ('ahead', 'look', 'aheadq')), listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
-        with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'rb') as f:
-            if r.returncode or f.read() != stream:
+        if r.returncode or not os.path.exists(again):
+            return 'coded at the same indices the encoder ended with exit %d: %s' % (r.returncode, last)
+        with open(again, 'rb') as f:
+            if f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     once = [k for k in range(c.frames) if not any(x[:2] == (k, 0) for x in listed('GAVE')) and (k not in pending or trial[0][1] == qs[k][0])]
     try:
@@ -1150,7 +1165,7 @@ def weight(v, sec):
     if sec == 'vpxenc':
         w, h = map(int, v.size.split('x'))
         return w * h * v.frames
-    return 90000000 if sec == 'bd' else 20000000 if sec == 'rate' else 300000
+    return 90000000 if sec == 'bd' or sec == 'tables' else 20000000 if sec == 'rate' else 300000
 
 
 def main():
@@ -1160,7 +1175,7 @@ def main():
         print('vp9 conformance: no section %s (there are %s)' % (', '.join(unknown), ', '.join(CASES)))
         return 1
     only = os.environ.get('VP9_CONF_ONLY', '')
-    for prog, source, how in ((PROG, 'vp9-conformance', ['-D', 'VBOOL_TRACE']), (PROG_AGAIN, 'vp9-rewrite', ['-D', 'VP9_AGAIN']), (PROG_ENC, 'vp9-enc', [])):
+    for prog, source, how in ((PROG, 'vp9-conformance', ['-D', 'VBOOL_TRACE']), (PROG_PLAIN, 'vp9-conformance', []), (PROG_AGAIN, 'vp9-rewrite', ['-D', 'VP9_AGAIN']), (PROG_ENC, 'vp9-enc', [])):
         if os.path.exists(prog):   # (a build that says it is done and writes nothing must not leave the last one's)
             os.remove(prog)
         b = subprocess.run(['cyrius', 'build'] + how + ['programs/%s.cyr' % source, prog], cwd=ROOT, capture_output=True, text=True)
@@ -1171,7 +1186,7 @@ def main():
         print('vp9 conformance: ref/libvpx-trace is not what scripts/refs/vpx_ref.py makes now: run `scripts/refs/vpx_ref.py build`')
         return 1
     draws = [gate8.Seeds('random', k, SEEDS) for k in range(CASES['random'] - 1)]
-    of = {'tables': [gate8.Whole('spec')], 'bools': manifest(), 'random': draws,
+    of = {'tables': [gate8.Whole('spec')] + [gate8.Whole(x) for x in GENERATED], 'bools': manifest(), 'random': draws,
           'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [gate8.Seeds('large', k, LARGE) for k in range(CASES['large'] - 1)],
           'invalid': gate8.invalid('vp9'), 'joined': [gate8.Joined(k) for k in range(JOINED)], 'vpxenc': clips(),

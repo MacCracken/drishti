@@ -6,7 +6,8 @@ The streams are the 62 that libvpx's own suite decodes, every one in drishti's s
 beside it, an MD5 for each picture that is shown (scripts/vpx-manifest.py made it).
 
 SECTIONS:
-  tables   the tables of src/vp8_prob.cyr are what scripts/refs/vp8_ref.py takes from the RFC's text.
+  tables   the tables of src/vp8_prob.cyr are what scripts/refs/vp8_ref.py takes from the RFC's text; and the known answers in tests/vp8 are what the
+           ports make of them now (GENERATED).
   decode   every stream through the streaming decoder: each picture has its published MD5, and nothing stops it; and once more in
            memory full of garbage, what the decoder frees poisoned.
   bools    every stream, by a driver that says what it reads (VBOOL_TRACE): every bool of every partition with its probability is the
@@ -28,7 +29,7 @@ SECTIONS:
            and makes them, and all is judged as in `random`. A clip whose stream has not what it is there for is none.
   rewrite  every stream of the 62, and 500 drawn ones, read to what its frames say and written again by drishti's writers (src/vp8_write.cyr):
            libvpx makes the same pictures of it, shown or not, and refers to the same ones. How many frames have the very bytes that the other
-           encoder wrote is said, and in the 62 it is no fewer than when the figure was written down.
+           encoder wrote is counted, and in the 62 it is as many as when the figure was written down.
   enc      drishti's own encoder (src/vp8_enc.cyr, 0.11.5) over drawn clips of ffmpeg's sources, of every size and setting, twelve a case,
            key frames and pictures predicted from one, two or three others, and over a few large ones: libvpx (every bool, and every picture with those not shown), ffmpeg and drishti's decoder have the
            encoder's reconstruction, picture for picture; the small ones are judged choice by choice too (scripts/refs/vp8_enc_ref.py: whether it
@@ -97,13 +98,14 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'matrix': 126, 'bd': 33}
+CASES = {'tables': 3, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'matrix': 126, 'bd': 33}
+GENERATED = {'leaves.cyr': ('vp8_pic_ref.py', 'suite'), 'drawn.cyr': ('vp8_ref.py', 'suite')}   # of tests/vp8, and by which port. (encoded.cyr is drishti's own, once it has been judged)
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
 OWN = 12         # clips a case of drishti's encoder
 JUDGED = 90      # up to so many macroblocks, each as often as pictures it may be predicted from, each choice of a clip is judged
-SAME = 1600      # frames of the 62 that drishti's writers make byte for byte again
+SAME = 1600      # frames of the 62 that drishti's writers make byte for byte again: no fewer, and no more, or nobody wrote them
 HURT = 60        # damaged streams a case
 THINGS = 637     # what the 2,000 have between them, as the port counts it (Stream.saw), no more and no less
 PORT = 1         # and how many of them rest on it alone: libvpx and ffmpeg are both known to read them otherwise
@@ -418,7 +420,12 @@ def rewritten(wd, stream):
     m = re.fullmatch(r'SUMMARY frames=(\d+) same=(\d+) error=0', r.stdout.strip())
     if r.returncode or not m:
         return None, 'the rewrite driver ended with exit %d: %s' % (r.returncode, r.stdout.strip()[-200:])
-    return (os.path.join(build, 'vp8-again.ivf'), int(m[1]), int(m[2])), None
+    again = os.path.join(build, 'vp8-again.ivf')
+    with open(stream, 'rb') as f, open(again, 'rb') as g:
+        same = sum(a == b for a, b in zip(ref.ivf_frames(f.read()), ref.ivf_frames(g.read())))
+    if same != int(m[2]):                            # (what a driver says of itself is held to what it wrote)
+        return None, 'the rewrite driver says that %s frames are the same bytes, and %d are' % (m[2], same)
+    return (again, int(m[1]), same), None
 
 
 def rewrite_case(v, wd):
@@ -777,9 +784,13 @@ def followed(c, made, wd):
         there = os.path.join(wd, 'enc')
         with open(os.path.join(there, 'build', 'vp8-enc.q'), 'wb') as f:
             f.write(bytes(x[0] + 128 * (k in scenes) for k, x in enumerate(shown)))
+        again = os.path.join(there, 'build', 'vp8-enc.ivf')
+        os.remove(again)                             # (the first run's stream is nobody's answer)
         r, last, _ = driver(there, c, dict(without(sets, RATED), listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
-        with open(os.path.join(there, 'build', 'vp8-enc.ivf'), 'rb') as f:
-            if r.returncode or f.read() != stream:
+        if r.returncode or not os.path.exists(again):
+            return 'coded at the same indices the encoder ended with exit %d: %s' % (r.returncode, last)
+        with open(again, 'rb') as f:
+            if f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     try:
         small = weighed(c, more, ref.Tables(), stream, recon, yuv, said)
@@ -1051,7 +1062,7 @@ def the_same(results):
     if not all(got):
         return 'rewrite', 'rewrite-all', 'REGRESSED', 'not all of them were judged'
     n = sum(int(m[1]) for m in got)
-    return 'rewrite', 'rewrite-all', 'MATCHED' if n >= SAME else 'REGRESSED', '%d frames of the 62 are the same bytes%s' % (n, '' if n >= SAME else ', not %d' % SAME)
+    return 'rewrite', 'rewrite-all', 'MATCHED' if n == SAME else 'REGRESSED', '%d frames of the 62 are the same bytes%s' % (n, '' if n == SAME else ', not %d' % SAME)
 
 
 def damaged_case(v, wd):
@@ -1194,7 +1205,19 @@ def variety(cases):
     return 'random', 'random-all', 'MATCHED' if right else 'REGRESSED', got if right else got + ', not %d, %d and %d' % (len(cases) * SEEDS, THINGS, PORT)
 
 
+def generated(codec, name, how):
+    """whether a file of known answers is what its port makes: one that was changed by hand, or whose port has changed since, rests on nobody"""
+    port, what = how
+    r = subprocess.run([sys.executable, '-P', os.path.join(ROOT, 'scripts', 'refs', port), what], capture_output=True, stdin=subprocess.DEVNULL)
+    with open(os.path.join(ROOT, 'tests', codec, name), 'rb') as f:
+        if r.returncode or r.stdout != f.read():
+            return 'tests/%s/%s is not what `%s %s` makes (exit %d)' % (codec, name, port, what, r.returncode)
+    return True, '%d lines of scripts/refs/%s' % (r.stdout.count(b'\n'), port)
+
+
 def tables_case(v, wd):
+    if v.name in GENERATED:
+        return generated('vp8', v.name, GENERATED[v.name])
     want = ref.tables()
     with open(os.path.join(ROOT, 'src', 'vp8_prob.cyr')) as f:
         have = f.read()
@@ -1248,7 +1271,7 @@ def main():
         print('vp8 conformance: ref/libvpx-trace is not what scripts/refs/vpx_ref.py makes now: run `scripts/refs/vpx_ref.py build`')
         return 1
     draws = [Seeds('random', k, SEEDS) for k in range(CASES['random'] - 1)]
-    of = {'tables': [Whole('rfc6386')], 'decode': manifest(), 'bools': manifest(),
+    of = {'tables': [Whole('rfc6386')] + [Whole(x) for x in GENERATED], 'decode': manifest(), 'bools': manifest(),
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
           'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),

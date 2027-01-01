@@ -299,8 +299,8 @@ class Stream:
         t = self.t
         if key:
             self.key()
-            b.bool(128, 'color')
-            b.bool(128, 'clamp')
+            self.color = b.bool(128, 'color')
+            self.clamping = b.bool(128, 'clamp')
         self.seg_map = 0
         self.seg = b.bool(128, 'seg')
         if self.seg:
