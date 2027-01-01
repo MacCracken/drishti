@@ -1063,7 +1063,7 @@ def padded(yuv, w, h, n):
     return out
 
 
-DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, made=-1, refs=3, keyint=0, force=0, ahead=0, aheadq=-1)
+DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, made=-1, refs=3, keyint=0, force=0, ahead=0, aheadq=-1, look=0, light=lambda a, b: False)
 
 
 class Coded:
@@ -1073,18 +1073,44 @@ class Coded:
         self.picture, self.show, self.key, self.q, self.index, self.refresh, self.again = picture, show, key, q, index, refresh, again
 
 
+def early(k, pictures):
+    """with which pictures a frame is coded ahead of its turn, or would be had it not been left out, and how many pictures later that one is"""
+    order = plan(dict(k, drops=()), pictures)
+    return {b.picture: a.picture - b.picture for a, b in zip(order, order[1:]) if not a.show}
+
+
+def light(yuv, w, h, a, b):
+    """whether the light changes from picture a to picture b (src/vp9_look.cyr): the mean of luma by four levels or more, and of sixteen blocks of 16x16 or more, whole
+    ones, seven in eight the same way by more than two"""
+    size, far = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2), []
+    for y in range(0, h - 15, 16):
+        for x in range(0, w - 15, 16):
+            one, two = (sum(sum(yuv[n * size + (y + r) * w + x:n * size + (y + r) * w + x + 16]) for r in range(16)) for n in (a, b))
+            far.append(two - one)
+    up = 1 if sum(far) > 0 else -1
+    return len(far) >= 16 and up * sum(far) >= 4 * 256 * len(far) and 8 * sum(up * d > 2 * 256 for d in far) >= 7 * len(far)
+
+
 def plan(k, pictures):
     """the frames that the settings ask for, in the order they are coded. Of a stream with a target k has, too: qs, of each picture its frame's index and that of the
-    one ahead of its turn; bares, the pictures that are the one before shown again; drops, those with which a frame ahead of its turn was left out"""
+    one ahead of its turn; bares, the pictures that are the one before shown again; drops, those with which a frame ahead of its turn was left out; once, those whose first attempt is the one that stayed. Where it looks ahead by
+    itself (look) k has light, which says of two pictures whether the light changes from the one to the other"""
+    group = 0                                                  # how many pictures of the group are still to come
     out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
     for n in range(pictures):
         q, early = k['qs'][n] if 'qs' in k else ((k['q'] + n * k['qstep']) % 256, k['aheadq'])
         if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint'] or n in k.get('scenes', ()):
             out.append(Coded(n, 1, True, q, [0, 0, 0], 255))
-            since, age, gold, slot, left = 1, 1, 1, False, -1
+            since, age, gold, slot, left, group = 1, 1, 1, False, -1, 0
             continue
-        if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 and min(k['ahead'] - 1, pictures - 1 - n) > 0 and n not in k.get('drops', ()):
-            slot, left = True, min(k['ahead'] - 1, pictures - 1 - n)
+        behind = min(k['ahead'] - 1, pictures - 1 - n) if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 else 0
+        if k['look']:
+            if not group:
+                group = min([k['look'], pictures - n] + [k['force'] - n] * (k['force'] > n) + [k['keyint'] - since] * (k['keyint'] > 0))
+                behind = group - 1 if group > 2 and k['refs'] == 3 and not k['light'](n, n + group - 1) else 0
+            group -= 1
+        if behind > 0 and n not in k.get('drops', ()):
+            slot, left = True, behind
             out.append(Coded(n + left, 0, False, early if early >= 0 else q, [0, gold, 3 - gold], 8))
         if n in k.get('bares', ()):
             out.append(Coded(n, 1, False, q, None, 0, True))
@@ -1148,14 +1174,14 @@ def headers(stream, w, h, sets, tables=None):
 
 
 def tried(said, sets, stream, recon, yuv, w, h):
-    """the driver's lines SCENE: ( the pictures whose frames became key frames, those that were tried ), each held to what it says: the one that costs less, which at a
-    fixed index costs what it is said to, by its bytes and, where the picture is whole squares of 8x8, its squared error; or Wrong"""
+    """the driver's lines SCENE: ( the pictures whose frames became key frames, those that were tried ), each held to what it says: the one that costs less, unless it fitted
+    nowhere (bares), which at a fixed index costs what it is said to, by its bytes and, where the picture is whole squares of 8x8, its squared error; or Wrong"""
     lines, k = [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith('SCENE ')], dict(DEFAULTS, **sets)
     if lines and not (k['decide'] & SCENE and k['decide'] & INTER):
         raise Wrong('a scene that nobody asked for')
     chunks, size = list(ref.chunks(stream)), w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
     for n, is_key, inter, key, q, bits in lines:
-        if is_key and key >= inter or 'qs' not in k and is_key != (key < inter):
+        if is_key != (key < inter) and not ('qs' in k and not is_key and n in k.get('bares', ())):
             raise Wrong('picture %d is %s key frame for a scene, which costs %d as an inter frame and %d as one' % (n, 'a' if is_key else 'no', inter, key))
         if len(ref.superframe(chunks[n])) > 1:
             raise Wrong('picture %d was tried for a scene, and comes with a hidden one' % n)
@@ -1181,7 +1207,7 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None):
         w, h = s.w, s.h
         if not n:
             headers(stream, w, h, sets, s.t)
-        if c.show and not c.key and not c.again and 'qs' not in k and k['decide'] & SCENE:
+        if c.show and not c.key and not c.again and ('qs' not in k or c.picture in k.get('once', ())) and k['decide'] & SCENE:
             own = sum(m.ref[0] == ref.INTRA for row in s.grid for m in row)
             alone = n == 0 or order[n - 1].show      # (behind a hidden one in the same chunk no scene is looked for)
             if (alone and 16 * own >= 15 * s.cols * s.rows) != (c.picture in k.get('tried', ())):

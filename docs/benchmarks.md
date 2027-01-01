@@ -261,7 +261,7 @@ prediction is the largest part still: what is left to gain there is SIMD's, whic
 
 Measured by [`scripts/vpx-bench.py`](../scripts/vpx-bench.py) (`make bench-vpx`), which anyone can re-run: some two minutes, with ffmpeg, libvpx as
 `scripts/refs/vpx_ref.py build` makes it, and the streams that `make conformance-vp8` and `-vp9` fetch. The program it times is
-[`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). Both have an encoder by now (0.11.5; 0.11.6 and 0.11.7), which are measured with 0.11.8, when they have rate control.
+[`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). Their encoders are measured [below](#the-encoders-of-vp8-and-vp9-against-vpxenc-0118).
 
 **The short version:** over all of libvpx's own test streams drishti takes 1.43 times the CPU time of libvpx without its SIMD for VP8, and 1.22 times
 for VP9, one thread each. Beside ffmpeg's decoders, which have SIMD, it takes 0.45 and 1.42 times theirs; VP8's streams are so small that much of ffmpeg's
@@ -295,3 +295,28 @@ about twice what 0.11.4 does. By instructions, which no load changes, it is 1.47
 **Where it is slowest:** at very high rates, where nearly all of the time goes into reading coefficients bool by bool, and no two at once: VP9's
 `vp90-2-09-subpixel-00.ivf` takes 2.35 times libvpx's. The filters and predictions take four samples to a word already; what is left to gain there is SIMD's, which is planned
 for after v1.0.
+
+## The encoders of VP8 and VP9 against vpxenc (0.11.8)
+
+Measured by [`scripts/vpx-bd.py`](../scripts/vpx-bd.py), which anyone can re-run; `make conformance-vp8` and `make conformance-vp9` measure the same again
+(section `bd`) and hold both encoders to it. Eight clips of 60 pictures, real footage, each coded at four targets by drishti (`VPxENC_RC_VBR`, told how many
+pictures come, every decision, VP9 with `vp9_encoder_set_lookahead(enc, 8)`) and by `vpxenc --good --cpu-used=0` in two passes with a lag of 25 and altref pictures.
+The Bjontegaard difference in bits at equal luma PSNR, on ffmpeg's decode of both; below 0 drishti needs fewer.
+
+| clip | VP8's targets, kb/s | VP8 | VP9's targets, kb/s | VP9 |
+|---|---|---:|---|---:|
+| foreman (352x288): a man who talks, a camera held in the hand | 532, 402, 251, 121 | -24.3% | 493, 311, 129, 53 | -13.2% |
+| calendar (352x288): a toy train before a calendar | 1730, 1173, 658, 283 | +21.7% | 1464, 780, 323, 121 | -11.8% |
+| horses (416x240): riders, a camera that follows | 1347, 947, 543, 261 | -8.1% | 1126, 652, 293, 126 | -11.8% |
+| bubbles (416x240): children and soap bubbles | 1109, 798, 471, 219 | -3.6% | 818, 524, 249, 94 | -7.2% |
+| basket (416x240): a basketball game | 593, 411, 234, 109 | -9.2% | 498, 285, 123, 51 | -12.8% |
+| square (416x240): tables on a square, from above | 1358, 905, 464, 172 | +14.7% | 921, 472, 171, 70 | +1.6% |
+| fade (416x240): a hillside that goes dark | 190, 139, 93, 53 | -8.7% | 117, 71, 36, 18 | -13.4% |
+| cuts (416x240): five pieces of these, one after another | 1064, 762, 446, 209 | +9.3% | 849, 510, 238, 101 | +3.8% |
+| **on average** | | **-1.0%** | | **-8.1%** |
+
+**The bar** (0.11.8): on average no more bits than vpxenc, and for no clip a quarter more. vpxenc sees all of a clip before it codes any of it; drishti goes through it once.
+Where VP8 loses, `calendar` and `square`, little moves and there is much detail: altref pictures out of what is to come, which drishti's VP8 encoder does not have, pay there. VP9 without its
+lookahead takes 4.6% more bits than vpxenc on average, and 38% more on `square`.
+
+SPEED

@@ -250,7 +250,7 @@ def fit(curves, ac, least):
 VP8_MODEL = ((-4309, -4402), (-19745, -43007), 81502, -59727, 1 << 16)
 VP9_MODEL = ((-4500, -4648), (-15288, -35761), 111107, -61366, 1 << 16)
 KEY_FINE = 43691                                    # two thirds of a doubling: how much finer a key frame is, with a target
-AHEAD_FINE = 32768                                  # and VP9's frames ahead of their turn: half a doubling
+AHEAD_FINE = 49152                                  # and VP9's frames ahead of their turn: three quarters of one
 
 
 class Vp8Controller(rc.Controller):
@@ -276,6 +276,7 @@ class Vp8Controller(rc.Controller):
 class Vp9Controller(Vp8Controller):
     qtop, qleast = 255, 1                           # (index 0 loses nothing: no target leads there)
     ac_q, its, least = VP9_AC, VP9_MODEL, VP9_AC[1]
+    spare = 88                                      # (the byte that shows a picture again, and a superframe's index, 10 bytes at most)
 
 
 CODECS = {'vp8': (Vp8Controller, VP8_CURVES), 'vp9': (Vp9Controller, VP9_CURVES)}
@@ -327,7 +328,10 @@ SCENARIOS = [
     ('O two more scenes, and a key frame at the first picture of each', 352, 288, 900000, 30, 1, None, 24, 6,
      [KEY] + [INTER if k not in (8, 14) else SCENE for k in range(1, 24)], dict(fine={KEY: 43691})),
     ('P the same through 30 ms, a range: the first one fits at no index, and there is no key frame', 352, 288, 300000, 30, 1, (0, 60), 0, 6,
-     [KEY] + [INTER if k not in (8, 14) else SCENE for k in range(1, 20)], dict(mode=CBR, buf_ms=30, init_ms=30, keyint=11, fine={KEY: 43691})),
+     [KEY] + [INTER if k != 8 else SCENE for k in range(1, 20)], dict(mode=CBR, buf_ms=30, init_ms=30, keyint=11, fine={KEY: 43691})),
+    ('Q a target in the middle of a stream, at the first picture of a scene', 352, 288, 500000, 30, 1, None, 9, 1, [SCENE] + [INTER] * 8, dict(fine={KEY: 43691})),
+    ('R another scene between pictures ahead of their turn', 352, 288, 600000, 30, 1, None, 0, 6,
+     [KEY, AHEAD, INTER, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, INTER], dict(fine={KEY: 43691, AHEAD: 32768}, every=3)),
     ('N more bits than there is use for', 352, 288, 90000000, 30, 1, None, 0, 4, [KEY] + [INTER] * 5, {}),
     ('H hardly fewer bits at a coarser index, 200 kb/s through 300 ms', 352, 288, 200000, 30, 1, None, 0, 5, [KEY] + [INTER] * 11,
      dict(mode=CBR, buf_ms=300, init_ms=100)),
@@ -377,14 +381,17 @@ def replay(ctl, frames, trial):
     """The controller over what a stream and its driver show. frames: of each in the order of coding ( its name, its type as the controller is told it,
     its index, its bits, whether there is nothing in it, the attempts at it that were given up [ ( index, bits ) ], of one ahead of its turn how many pictures
     it is to the next such, and, of an inter frame that turned out the first of another scene and better as a key frame, the index at which it was tried and that
-    one's bits, else None ); trial: ( the first frame's index as it was coded to measure the clip, its bits ), or None. Returns what is wrong, None for nothing."""
+    one's bits, else None ); trial: ( the index of the first frame that is shown, as it was coded to measure the clip, its bits ), or None. Returns what is wrong, None for nothing."""
     for name, t, q, bits, bare, lost, every, scene in frames:
         todo = [(a, b, False) for a, b in lost] + [(q, bits, bare)]
+        once = t != AHEAD and trial                 # (the first that is shown)
         if scene:                                   # (tried as an inter frame, of bits that nobody says; where the key frame's index is not another it stays)
             todo = [(scene[0], 1, False)] + todo[todo[0] == scene + (False,):]
-        elif trial:
+            if once and trial != scene:
+                return '%s: the trial is %s, and the key frame %s' % (name, trial, scene)
+        elif once:
             todo = [trial + (False,)] + todo[todo[0] == trial + (False,):]
-        trial, asked = None, []
+        trial, asked = None if once else trial, []
         if t == AHEAD:
             ctl.every = every
 
@@ -460,17 +467,16 @@ def cyrius(codec):
             lines.append(text[:cut])
             text = text[cut:]
         print('    is(%s,' % ('\n      + '.join('"%s"' % x for x in lines + [text])))
-        print('      %s, %s, %s, %s, %s, %s, %d, %d,\n      "%s");' % (
-            *map(n, (*ctl.trial, *ctl.S, ctl.off)), len(gave), digest([v for g in gave for v in g]), name.replace("'s", '')))
+        print('      %s, %s, %s, %s, %s, %s, %d, %d, %d,\n      "%s");' % (
+            *map(n, (*(ctl.trial or (-1, 0)), *ctl.S, ctl.off)), ctl.since, len(gave), digest([v for g in gave for v in g]), name.replace("'s", '')))
 
     cls = CODECS[codec][0]
     ctl, ln = cls(352, 288, 500000, 30, 1), rc.log2_q16(352 * 288)
     at = [i * (cls.qtop + 1) // 8 for i in range(8)] + [cls.qtop]
     print('# steps %d, key frames %d, inter frames %d' % (digest(steps(cls)), *[digest([ctl.bits(t, q, ln) for q in at]) for t in (KEY, INTER)]))
     for (name, w, h, bps, num, den, _, left, kind, types, _), (_, _, (qs, gave), ctl) in zip(SCENARIOS, scenarios(cls)):
-        for t in (KEY, AHEAD):
-            if ctl.fine[t]:
-                print('    finer(%d, %d, %d);' % (t, ctl.fine[t], ctl.foreseen))
+        if any(ctl.fine):
+            print('    finer(%d, %d, %d);' % (ctl.fine[KEY], ctl.fine[AHEAD], ctl.foreseen))
         print('    scenario(%d, %d, %d, %d, %d, %d, %d, %d, %d, "%s", %d, %d, %d, %d, %d);' % (
             kind, w, h, bps, num, den, ctl.qmin, ctl.qmax, left, ''.join(map(str, types)), ctl.mode, ctl.buf_ms, ctl.init_ms, ctl.floor, ctl.keyint))
         told(name, qs, gave, ctl)

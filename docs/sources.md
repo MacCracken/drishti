@@ -418,6 +418,10 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   weight between them the theory's for a high rate, corrected by measurement (`src/vp8_enc.cyr`). libvpx's encoder was run, to compare with, and not read.
   An encoder keeps clear of what decoders read in different ways (above): no segments, no filter deltas, no vector longer than 4,095 samples or
   further out than a macroblock's own size, no empty partition, never golden to altref and altref to golden in one frame.
+- **VP8's and VP9's rate control** (0.11.8) — neither standard says how an encoder chooses its indices. The controller is drishti's own design
+  ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md) and its amendment), fitted to curves of these encoders (`scripts/refs/vpx_rate_ref.py`). That a picture is
+  shown again by `show_existing_frame` (VP9, 6.2), and changes nothing of what comes behind it, was held to libvpx and ffmpeg: also right behind a hidden frame in the same chunk, where the
+  standard has LastShowFrame stay 0 (120 drawn clips, 23 with such a chunk). libvpx's controller was run, to compare with, and not read.
 - **"VP9 Bitstream & Decoding Process Specification"** v0.7 of 2017-02-22 (Grange / de Rivaz / Hunt, Google), a draft —
   authoritative for VP9. Its PDF and the words out of it are in the gitignored `build/vpx-spec/`, pinned by
   `scripts/refs/vp9_ref.py`, which reads its tables out of them. Read for 0.11.1: 6 (the syntax), 7 (semantics), 8.2 to 8.4

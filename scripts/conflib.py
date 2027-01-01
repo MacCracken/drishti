@@ -1,11 +1,13 @@
 """scripts/conflib.py: what a conformance gate needs whatever it judges: a pinned file fetched once, cases side by side,
-and a verdict that cannot call nothing a pass. Used by scripts/conformance-h265.py (0.10.0); not run by itself.
+a verdict that cannot call nothing a pass, and what two encoders' points say of each other (bd_rate). Used by the gates of
+H.265 (0.10.0), VP8 and VP9, by scripts/h264-bd.py and scripts/vpx-bd.py; not run by itself.
 
 A CASE is a function and its arguments; it returns (section, name, verdict, detail) with verdict MATCHED, REGRESSED or
 SKIPPED, or None where the section has no such case. What ran but could not be judged is REGRESSED."""
 import contextlib
 import fcntl
 import hashlib
+import math
 import multiprocessing
 import os
 import subprocess
@@ -111,3 +113,24 @@ def verdict(title, results, cases, partial, allow_skip):
             return 0
         return 2
     return 0
+
+
+def area(xs, ys, lo, hi):
+    """The integral from lo to hi of the cubic through the four points ( xs, ys ), by Newton's divided differences."""
+    c = list(ys)
+    for j in range(1, 4):
+        for i in range(3, j - 1, -1):
+            c[i] = (c[i] - c[i - 1]) / (xs[i] - xs[i - j])
+    poly = [0.0] * 4   # its coefficients, the constant first
+    for k in range(3, -1, -1):   # p = p * ( x - xs[ k ] ) + c[ k ]
+        poly = [c[k] - xs[k] * poly[0]] + [poly[i - 1] - xs[k] * poly[i] for i in range(1, 4)]
+    return sum(a * (hi ** (i + 1) - lo ** (i + 1)) / (i + 1) for i, a in enumerate(poly))
+
+
+def bd_rate(a, b, k):
+    """b's bits against a's at equal PSNR ( column k ), percent: the cubic through log bits over PSNR of each ( four points,
+    so it goes through them ), integrated over the PSNRs both reach."""
+    pa, pb = [r[k] for r in a], [r[k] for r in b]
+    lo, hi = max(min(pa), min(pb)), min(max(pa), max(pb))
+    gap = area(pb, [math.log(r[0]) for r in b], lo, hi) - area(pa, [math.log(r[0]) for r in a], lo, hi)
+    return (math.exp(gap / (hi - lo)) - 1) * 100

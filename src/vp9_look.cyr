@@ -1,0 +1,149 @@
+# @public — drishti VP9: THE ENCODER'S LOOKAHEAD (0.11.8): it holds pictures back, and decides which of them is coded
+# ahead of its turn (src/vp9_enc.cyr codes it so: vp9_enc_next).
+#
+# FLAT module (no includes) — wiring in src/main.cyr, behind src/vp9_enc_p.cyr. Every symbol carries the vp9_ prefix:
+# vp9_encoder_* is the interface, vp9_look_* the rest.
+#
+# WHAT IS HELD: copies of the last pictures handed in, as many as a group has, less one. The first picture of a stream
+# is coded at once. Each call that hands in another gives the frame of the earliest that is held, so what comes out is
+# always so many pictures late; one that hands in none gives the next of those left.
+#
+# A GROUP is so many pictures in a row, and the last of them is coded first, hidden. Eight is best of eight, twelve and
+# sixteen over four clips (by 8% and 13%). It ends before a picture that is to be a key frame, which refers to none, and
+# with the last picture there is; of fewer than three there is nothing to gain. A key frame, also one that a scene makes
+# of a picture (VP9ENC_DECIDE_SCENE), begins a new one behind it.
+#
+# WHERE NONE IS CODED AHEAD: where the light changes over the group (vp9_look_light). Of 56 groups of eight pictures, in
+# eight clips of real footage, 40 take fewer bits with one ahead; a fade takes more in every one of its groups, up to
+# 64%: nothing in the hidden picture has the brightness of those before it. Hard cuts are none of these: what comes
+# behind them has a picture of its scene already.
+
+enum Vp9LookConst {
+    VP9LOOK_MOST  = 16;      # the largest group
+    VP9LOOK_LEAST = 3;       # and the smallest in which a picture is coded ahead
+    # the light changes where the mean of luma does by four levels and more, and seven eighths of the blocks of 16x16 go
+    # the same way, each by more than two; of fewer than sixteen blocks nobody can say
+    VP9LOOK_LEVELS = 4;
+    VP9LOOK_BLOCK  = 2;
+    VP9LOOK_BLOCKS = 16;
+}
+
+# How many pictures make a group, 3 to 16; 0, the default: the encoder holds none back, and vp9_encoder_encode_ahead is
+# the caller's to use. Before the first picture only. It holds so many copies of a picture, 3 bytes a luma sample each.
+# DR_OK, or DR_ERR_BOUNDS and it stays as it was
+fn vp9_encoder_set_lookahead(e, n): i64 {
+    if ((e == 0) || (n < 0) || (n > VP9LOOK_MOST) || (n == 1) || (n == 2)) { return DR_ERR_BOUNDS; }
+    if (load64(e + VP9E_W) != 0) { return DR_ERR_BOUNDS; }
+    store64(e + VP9E_LOOK, n);
+    return DR_OK;
+}
+# How many pictures were handed in and are not coded yet
+fn vp9_encoder_held(e): i64 {
+    if (e == 0) { return 0; }
+    return load64(e + VP9E_HELD);
+}
+
+# Where the picture is that is i behind the first one held: its DrFrame, and behind it whether it has to be a key frame
+fn vp9_look_at(e, i): i64 {
+    return load64(e + VP9E_HOLD) + (((load64(e + VP9E_HEAD) + i) % load64(e + VP9E_LOOK)) * 16);
+}
+# The memory for them, once the first picture's size is known: where the encoder's is, in whatever scope the call is
+# made. DR_OK or DR_ERR_OOM
+fn vp9_look_room(e): i64 {
+    if (load64(e + VP9E_HOLD) != 0) { return DR_OK; }
+    var n = load64(e + VP9E_LOOK);
+    var w = load64(e + VP9E_W);
+    var h = load64(e + VP9E_H);
+    var scope = dr_alloc_scope(load64(e + VP9E_ARENA));
+    var hold = dr_alloc_keep(n * 16);
+    var err = DR_ERR_OOM * (hold == 0);
+    dr_persist_begin();
+    while ((n > 0) && (err == DR_OK)) {
+        n = n - 1;
+        store64(hold + (n * 16), dr_frame_new_within(DR_FRAME_WIDE_DIM, w, h, w, h, 3, 1, 1, 8, 0, &err));
+    }
+    dr_persist_end();
+    dr_alloc_scope(scope);
+    if (err == DR_OK) { store64(e + VP9E_HOLD, hold); }
+    return err;
+}
+# Whether the light changes from the picture a to the picture b
+fn vp9_look_light(a, b): i64 {
+    var cols = dr_frame_width(a) >> 4;
+    var rows = dr_frame_height(a) >> 4;
+    var n = cols * rows;
+    if (n < VP9LOOK_BLOCKS) { return 0; }
+    var all = 0;       # by how much the samples differ, all together
+    var up = 0;        # how many blocks are lighter in b, and how many darker
+    var down = 0;
+    var i = 0;
+    while (i < n) {
+        var at = (((i / cols) * dr_frame_plane_stride(a, 0)) + (i % cols)) * 32;   # (16 rows are 16 strides)
+        var x = 0;
+        var d = 0;
+        while (x < 256) {
+            var s = ((x >> 4) * dr_frame_plane_stride(a, 0)) + (x & 15);
+            d = d + load16(dr_frame_plane_ptr(b, 0) + at + (s * 2)) - load16(dr_frame_plane_ptr(a, 0) + at + (s * 2));
+            x = x + 1;
+        }
+        all = all + d;
+        up = up + (d > (VP9LOOK_BLOCK * 256));
+        down = down + (d < (0 - (VP9LOOK_BLOCK * 256)));
+        i = i + 1;
+    }
+    if (all < 0) { all = 0 - all; up = down; }
+    return (all >= (VP9LOOK_LEVELS * 256 * n)) && ((up * 8) >= (n * 7));
+}
+# The group that the first picture held begins: how many it has, at VP9E_GROUP, and how many behind the first is the one
+# to be coded ahead, 0 for none
+fn vp9_look_group(e): i64 {
+    store64(e + VP9E_GROUP, 1);
+    if ((vp9_enc_key_due(e) != 0) || (load64(e + VP9E_REFS) < 3)) { return 0; }
+    var n = load64(e + VP9E_HELD);
+    var every = load64(e + VP9E_KEYINT);
+    if ((every != 0) && (n > (every - load64(e + VP9E_SINCE)))) { n = every - load64(e + VP9E_SINCE); }
+    var i = 1;
+    while (i < n) { if (load64(vp9_look_at(e, i) + 8) != 0) { n = i; } i = i + 1; }
+    store64(e + VP9E_GROUP, n);
+    if (n < VP9LOOK_LEAST) { return 0; }
+    if (vp9_look_light(load64(vp9_look_at(e, 0)), load64(vp9_look_at(e, n - 1))) != 0) { return 0; }
+    return n - 1;
+}
+# vp9_encoder_encode, of an encoder that looks ahead: src is taken, 0 where there are no more, and the earliest picture
+# held is coded, as soon as there are as many as a group has, or where none was handed in
+fn vp9_look_encode(e, src, out_len, out_recon, out_err): i64 {
+    store64(out_len, 0);
+    if (out_recon != 0) { store64(out_recon, 0); }
+    store64(out_err, load64(e + VP9E_ERR));
+    if (load64(e + VP9E_ERR) != DR_OK) { return 0; }
+    var held = load64(e + VP9E_HELD);
+    if (src != 0) {
+        if (load64(e + VP9E_W) == 0) { return vp9_enc_next(e, src, 0, 1, out_len, out_recon, out_err); }
+        store64(out_err, DR_ERR_BOUNDS);
+        if (vp9_enc_fits(e, src) == 0) { return 0; }
+        store64(out_err, vp9_look_room(e));
+        if (load64(out_err) != DR_OK) { store64(e + VP9E_ERR, load64(out_err)); return 0; }
+        var at = vp9_look_at(e, held);
+        dr_frame_copy(load64(at), src);
+        store64(at + 8, load64(e + VP9E_FORCE));
+        store64(e + VP9E_FORCE, 0);
+        held = held + 1;
+        store64(e + VP9E_HELD, held);
+        if (held < load64(e + VP9E_LOOK)) { return 0; }
+    }
+    if (held == 0) { return 0; }
+    var first = vp9_look_at(e, 0);
+    var asked = load64(e + VP9E_FORCE);            # (for a picture that is still to come)
+    store64(e + VP9E_FORCE, load64(first + 8));
+    var n = 0;
+    if (load64(e + VP9E_GROUP) == 0) { n = vp9_look_group(e); }
+    var later = 0;
+    if (n != 0) { later = load64(vp9_look_at(e, n)); }
+    var out = vp9_enc_next(e, load64(first), later, n, out_len, out_recon, out_err);
+    store64(e + VP9E_FORCE, asked);
+    store64(e + VP9E_GROUP, load64(e + VP9E_GROUP) - 1);
+    if (load64(e + VP9E_ISKEY) != 0) { store64(e + VP9E_GROUP, 0); }
+    store64(e + VP9E_HEAD, (load64(e + VP9E_HEAD) + 1) % load64(e + VP9E_LOOK));
+    store64(e + VP9E_HELD, held - 1);
+    return out;
+}

@@ -191,3 +191,41 @@ picture count, so a caller's timestamps stay its own.
 **A picture over the level at a fixed QP is no debt.** The buffer was first carried below empty after one, so a target
 set later froze the picture until the channel had made up whatever the fixed QP had spent, 20 seconds in a review's
 case. The standard was broken by that picture and freezing does not mend it; the count begins anew after it.
+
+## Amendment (0.11.8): VP8 and VP9
+
+Both encoders take the controller as it is, with the log2 steps of their indices and models fitted to 21 curves each of their own (seven clips,
+three decide levels: 0.19 and 0.25 log2 RMS for VP8's key and inter frames, 0.27 and 0.34 for VP9's), and an inter frame's step within a doubling, as
+H.264's. What is new:
+
+- **One picture, attempt by attempt, is the controller's** (`dr_rc_open`, `dr_rc_again`), not written again in each encoder. AV1's and H.264's
+  encoders keep their own loops, which were measured with them. The lesson is the first attempt's, as H.264's.
+- **The trial may be an inter frame.** A target set in the middle of a stream measures the clip by the next picture, whatever it is.
+- **The last resort.** VP8 and VP9 have no levels, so CBR's buffer is all that limits a picture. One that no index makes small enough is the picture
+  before it again: in VP8 a frame of skipped macroblocks without the loop filter, in VP9 the byte of `show_existing_frame`, which changes nothing of a
+  decoder's state.
+- **A key frame is finer than the plan's index**, by two thirds of a doubling of the step, and by less where key frames come close to one another. Bite 2 of
+  0.8.10 and 0.9.4 found a finer key frame not to pay on average in AV1 and H.264; in VP8 it does. Over eight clips of real footage, 33 pictures each, at four
+  indices, five strengths: 4.4% fewer bits at two thirds, 10 to 19% where little moves, 1 to 3% more where all does. What decides it is how much
+  of a picture's error the next one has, which was measured too; but one constant has nearly all of the gain.
+- **Golden pictures are not.** The same grid for a golden picture every eight frames: the best strength for each clip and each index, known beforehand,
+  would save 0.65%. So there is no such type in the controller.
+- **A frame ahead of its turn is a type of its own** (`DRRC_AHEAD`): its scale is learned apart, it is three quarters of a doubling finer than the plan, its bits are
+  counted in the plan beside those of the pictures, and the channel brings nothing for it. (Against half a doubling, which was the first guess, three quarters save 1.7% over eight clips, a whole one 1.6%
+  and nothing at all costs 10% over four.) It leaves eleven bytes of CBR's buffer, for what is shown with it takes that much at least; without them a chunk ran the buffer dry by 16 bits (the release's review).
+- **VP9's encoder looks ahead by itself** (`vp9_encoder_set_lookahead`), so the decision above ("no lookahead") holds for the controller alone: it still learns of a picture when it is coded. The last
+  picture of every group of eight is coded ahead. Of 56 groups of eight pictures in eight clips, coded both ways and compared at equal error, 40 took fewer bits so. Nine took over 10% more: five of them in the
+  one clip that is a fade, which lost in every one of its groups, up to 64%; three the first groups of their clips, 17 to 24%; and one more. In the fade the light changes: 98 to 100% of a picture's 16x16 blocks go the same way, against 76% at the hardest cut and about half elsewhere. That is the whole of the test (`vp9_look_light`).
+
+Two rules changed for every family (the release's review, with long clips):
+
+- **A new target is a new account** in VBR and CQ. The bits off the old one were carried over as they were. Where the old target had been out of reach they were worth many seconds of the new
+  one: after 2 Mb/s, 20 kb/s were overspent twentyfold for as long as anybody looked. CBR's buffer keeps what it holds.
+- **The window is four seconds at most** where the length is told. It was the clip's rest, so a debt was paid back over all of it; with key frames that nobody foresees, at scenes, every one of
+  them added to a debt that was never due. Of a clip of 20,000 pictures the first 480, a scene every 12, 24 and 48 pictures: 137%, 119% and 108% of the target; with four seconds 108%, 103% and 100%, with two 104%,
+  101% and 99%. In clips of 300 pictures the error at the same bits is lower with four seconds than without them where scenes change (by 1% to 18%), the same in steady footage, and 2% higher where a still
+  half comes before a moving one; two seconds cost 7 to 12% there.
+
+What it comes to, eight clips of 60 pictures, each at four targets, the length told: VP8 within 2.1%, VP9 0.4% off on average and 1.3% at most, 1.4% on
+average with one picture of every eight ahead of its turn (12% at most, on a scene that stands still). vpxenc's two passes, same targets: 5.1% on average.
+At equal quality drishti's VP8 takes 1.0% fewer bits than they do and its VP9 8.1% fewer (`scripts/vpx-bd.py`; the gates hold both to it).

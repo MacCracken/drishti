@@ -39,6 +39,8 @@ SECTIONS:
            over the stream's own sizes (scripts/refs/vpx_rate_ref.py); the same pictures at the same indices, with no target, are the
            same bytes; the bits are the target's, or the index is the last there is on the way to it; and no buffer runs dry but for a
            key frame. `rate-model`: the model is the fit of the measured curves, and the steps are the RFC's.
+  bd       its compression (0.11.8): eight clips of footage at four targets each, beside vpxenc's two passes at the same (scripts/vpx-bd.py). `bd-all`: over all
+           of them drishti needs no more bits at equal PSNR, of no clip a quarter more, and of each what it needed when its figure was pinned.
 
 A CASE THAT DID NOT RUN IS NOT A PASS (scripts/conflib.py): each ends MATCHED, REGRESSED or SKIPPED, and one that could not be judged is
 REGRESSED.
@@ -48,7 +50,7 @@ a stream, no ffmpeg, no libvpx, no text of the RFC). VP8_CONF_ALLOW_SKIP=1 accep
 
 ENVIRONMENT:
   VP8_CONF_ONLY      a regex: run only the cases whose name matches
-  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate (default all)
+  VP8_CONF_SECTIONS  comma list of tables,decode,bools,random,damaged,large,invalid,joined,vpxenc,rewrite,enc,rate,bd (default all)
   VP8_CONF_JOBS      parallel cases (default: the CPU count)
   VP8_CONF_KEEP=1    keep the work directories (build/vp8-conformance/)
 """
@@ -77,6 +79,7 @@ def load(name, *path):
 
 
 lib = load('conflib', 'scripts', 'conflib.py')
+bd = load('vpx_bd', 'scripts', 'vpx-bd.py')
 ref = load('vp8_ref', 'scripts', 'refs', 'vp8_ref.py')
 pic = load('vp8_pic_ref', 'scripts', 'refs', 'vp8_pic_ref.py')
 vpx = load('vpx_ref', 'scripts', 'refs', 'vpx_ref.py')
@@ -90,7 +93,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 54, 'rate': 16}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'bd': 33}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -459,20 +462,23 @@ class Own:
         return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, ' '.join('%s=%d' % x for x in self.sets.items()))
 
 
-OWN_SOURCES = ('testsrc2=s={0}x{1}:r=30', 'mandelbrot=s={0}x{1}:r=30', 'life=s={0}x{1}:r=30:mold=10:ratio=0.1:death_color=#C83232:life_color=#00ff00',
-               'cellauto=s={0}x{1}:r=30:rule=110', 'nullsrc=s={0}x{1}:r=30,noise=alls=100:allf=t', 'nullsrc=s={0}x{1}:r=30,noise=alls=12:allf=t',
-               'smptebars=s={0}x{1}:r=30', 'gradients=s={0}x{1}:r=30:speed=0.05:seed=1', 'color=c=white:s={0}x{1}:r=30')
+# (the same every time: `life`, `cellauto` and `gradients` draw what they are not told, and `nullsrc` alone is memory that nobody has written)
+OWN_SOURCES = ('testsrc2=s={0}x{1}:r=30', 'mandelbrot=s={0}x{1}:r=30', 'life=s={0}x{1}:r=30:mold=10:ratio=0.1:seed=1:death_color=#C83232:life_color=#00ff00',
+               'cellauto=s={0}x{1}:r=30:rule=110:seed=1', 'color=c=gray:s={0}x{1}:r=30,noise=alls=100:allf=t', 'color=c=gray:s={0}x{1}:r=30,noise=alls=12:allf=t',
+               'smptebars=s={0}x{1}:r=30', 'gradients=s={0}x{1}:r=30:speed=0.05:seed=1:c0=red:c1=blue', 'color=c=white:s={0}x{1}:r=30')
 
 
 def joined(frames, *names):
     """a source of several, so many pictures of each: another scene every so many"""
     return ''.join('%s=s={0}x{1}:r=30%s,format=yuv420p,trim=end_frame=%d,setpts=PTS-STARTPTS[v%d];' % (
-        name, {'gradients': ':speed=0.05:seed=1', 'zoneplate': ':kx2=200:ky2=150:kt=3'}.get(name, ''), frames, k) for k, name in enumerate(names)) + \
+        name, {'gradients': ':speed=0.05:seed=1:c0=red:c1=blue', 'zoneplate': ':kx2=200:ky2=150:kt=3'}.get(name, ''), frames, k) for k, name in enumerate(names)) + \
         ''.join('[v%d]' % k for k in range(len(names))) + 'concat=n=%d[out0]' % len(names)
 
 
 # some of these scenes begin with a key frame, for that costs less, and some do not
 CUTS = joined(7, 'gradients', 'zoneplate', 'mandelbrot', 'testsrc')
+# scenes that come back after others, which the last picture knows nothing of, but golden or altref does
+RETURN = "nullsrc=s={0}x{1}:r=30,geq=lum='128+100*sin(X/(3+mod(N*N\\,5)))*cos(Y/(5+mod(N*N\\,5)))':cb='128+40*sin(Y/9+mod(N*N\\,5))':cr=128"
 
 
 def own(seed):
@@ -496,12 +502,13 @@ def owns():
     for w, h, sets in ((640, 360, dict(q=20)), (1280, 720, dict(q=50, parts=8)), (1920, 1080, dict(q=90, parts=4)), (3840, 2160, dict(q=30, parts=2)), (16383, 16, dict(q=60)), (16, 16383, dict(q=60, parts=8))):
         out.append(Owns('own-%dx%d' % (w, h), [Own('testsrc2=s=%dx%d:r=30' % (w, h), w, h, 3, **sets)]))
     # so many macroblocks of B_PRED that the first partition is longer than its size can say, until its bits weigh more
-    out.append(Owns('own-too-long', [Own('nullsrc=s=5008x4500:r=30,noise=alls=100:allf=t', 5008, 4500, 1, q=4, decide=15)]))
+    out.append(Owns('own-too-long', [Own('color=c=gray:s=5008x4500:r=30,noise=alls=100:allf=t', 5008, 4500, 1, q=4, decide=15)]))
     out[-1].clips[0].again = True
     # long enough for golden and altref to be other pictures than the last and each other, with a key frame on the way, and judged all the same
     for k, source in enumerate((OWN_SOURCES[0], OWN_SOURCES[2], OWN_SOURCES[5], OWN_SOURCES[7])):
         out.append(Owns('own-long-%d' % k, [Own(source.format(32, 32), 32, 32, 20 + k, q=30 + 20 * k, refs=2 + (k & 1), force=3 * (k > 1))]))
         out[-1].clips[0].all = True
+    out.append(Owns('own-return', [Own(RETURN.format(112, 80), 112, 80, 24, q=60, decide=63)]))
     # scenes that change, one of them judged choice by choice
     out.append(Owns('own-scenes', [Own(CUTS.format(w, h), w, h, n, **sets) for w, h, n, sets in ((96, 64, 28, dict(q=30)), (160, 112, 23, dict(q=60, refs=2)), (80, 75, 23, dict(q=80, parts=2)),
                                                                                                  (64, 64, 16, dict(q=40, keyint=9)), (112, 64, 23, dict(q=30, version=1)))]))
@@ -668,11 +675,13 @@ def rate_case(c, wd):
         if q != sets['q']:
             return 'a frame at %d before there is a target, not at %d' % (q, sets['q'])
         ctl.count(rates.KEY if key else rates.INTER)
+    once = [k for k, x in enumerate(shown) if k not in gave and (k != first or trial[0][1] == x[0])]
     try:
-        more = scened(c, dict(sets, qs=[x[0] for x in shown], bares=bares), stream, recon, yuv, said)
+        more = scened(c, dict(sets, qs=[x[0] for x in shown], bares=bares, once=once), stream, recon, yuv, said)
     except choices.Wrong as x:
         return str(x)
-    scenes = {x[0]: x[1:] for x in (tuple(map(int, x)) for x in re.findall(r'^SCENE (\d+) 1 -?\d+ -?\d+ (\d+) (\d+)$', said, re.M))}
+    # (those that were better key frames, and which of them are: of one that fitted nowhere there is nothing)
+    scenes = {x[0]: x[3:] for x in (tuple(map(int, x)) for x in re.findall(r'^SCENE (\d+) [01] (-?\d+) (-?\d+) (\d+) (\d+)$', said, re.M)) if x[2] < x[1]}
     why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key and k not in scenes else rates.INTER, q, bits, bare, gave.get(k, []), 0, scenes.get(k)) for k, (q, bits, bare, key) in
                              enumerate(shown) if k >= first], trial[0][1:])
     if why:
@@ -698,8 +707,8 @@ def rate_case(c, wd):
     dry = 0
     if mode == CBR:
         full = sets['bps'] * sets.get('init', 4000) // 1000
-        for q, b, bare, key in shown:
-            dry += b > full and not key and not bare
+        for k, (q, b, bare, key) in enumerate(shown):
+            dry += b > full and not bare and (not key or k in scenes)    # (a bare one is as small as any can be)
             full = min(full - b + sets['bps'] * den // num, sets['bps'] * sets.get('buf', 6000) // 1000)
         if dry:
             return '%d frames took more than the buffer held' % dry
@@ -707,6 +716,41 @@ def rate_case(c, wd):
         json.dump(dict(gave=sum(map(len, gave.values())), bare=len(bares), judged=small, scenes=len(scenes), modes=1 << mode), f)
     return True, '%d frames at %d to %d, %+.2f%% off the target, %d attempts given up, %d bare, %d scenes, %d macroblocks judged' % (
         len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, sum(map(len, gave.values())), len(bares), len(scenes), small)
+
+
+class Point:
+    """one of the 32 points by which drishti's encoder is measured against vpxenc (scripts/vpx-bd.py)"""
+    def __init__(self, codec, clip, i):
+        self.codec, self.clip, self.i, self.name = codec, clip, i, 'bd-%s-%d' % (clip, i)
+
+
+def points(codec):
+    return [Point(codec, clip, i) for clip in bd.CLIPS for i in range(4)]
+
+
+def bd_case(v, wd, prog=None, work=None):
+    try:
+        got = bd.point(v.codec, v.clip, v.i, wd, prog or PROG_ENC)
+    except bd.Missing as x:
+        return 'skip: %s' % x
+    except ValueError as x:
+        return str(x)
+    with open(os.path.join(work or WORK, 'had-' + v.name), 'w') as f:   # (for `bar`)
+        json.dump(got, f)
+    rate, size, db = bd.VPXENC[v.codec][v.clip][v.i]
+    return True, '%d kb/s: %d bytes, %.2f dB; vpxenc %d, %.2f' % (rate, *got, size, db)
+
+
+def bar(codec, cases, work=None):
+    """whether drishti's encoder needs no more bits than vpxenc's over all the clips, and of none much more"""
+    had = {}
+    for v in cases:
+        path = os.path.join(work or WORK, 'had-' + v.name)
+        if os.path.exists(path):
+            with open(path) as f:
+                had.setdefault(v.clip, []).append(tuple(json.load(f)))
+    right, what = bd.held(codec, had)
+    return 'bd', 'bd-all', 'MATCHED' if right else 'REGRESSED', what
 
 
 def all_rates(cases):
@@ -901,9 +945,9 @@ def tables_case(v, wd):
 
 
 RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case,
-       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case}
+       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case, 'bd': bd_case}
 NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': (),
-        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc'), 'rate': ('libvpx', 'ffmpeg', 'rfc')}
+        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc'), 'rate': ('libvpx', 'ffmpeg', 'rfc'), 'bd': ('encoder', 'ffmpeg')}
 
 
 def case(v, sec):
@@ -948,9 +992,9 @@ def main():
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
           'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES]}
+          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES], 'bd': points('vp8')}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws + of['large'] + of['enc'] + of['rate']:
+    for v in draws + of['large'] + of['enc'] + of['rate'] + of['bd']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP8_CONF_JOBS', str(os.cpu_count() or 4))))
@@ -968,6 +1012,9 @@ def main():
     if 'rate' in sections and re.search(only, 'rate-all'):
         ran = [r for r in results if r[0] == 'rate']
         results.append(('rate', 'rate-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else all_rates(of['rate']))
+    if 'bd' in sections and re.search(only, 'bd-all'):
+        ran = [r for r in results if r[0] == 'bd']
+        results.append(('bd', 'bd-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else bar('vp8', of['bd']))
     partial = 'sections ' + ','.join(sections) if set(sections) != set(CASES) else None
     if only:
         partial = 'VP8_CONF_ONLY=' + only + (', ' + partial if partial else '')

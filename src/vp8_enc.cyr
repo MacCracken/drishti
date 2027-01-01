@@ -128,7 +128,7 @@ enum Vp8Enc {
     VP8E_SCENEJ = 552;    # frame, and as a key frame,
     VP8E_SCENEQ = 568;    # ...at which index, and how many bits it took as a key frame
     VP8E_SCENEB = 576;
-    VP8E_MARK   = 584;    # what is put aside while it is one: VP8F_OLD's state, and behind it the three references
+    VP8E_MARK   = 584;    # VP8F_OLD's state, put aside while it is one
     VP8E_SIZE   = 592;
 }
 # The scratch of the search
@@ -989,22 +989,16 @@ fn vp8_enc_coded(e, key, q, bare, out, out_len): i64 {
     }
     return err;
 }
-# The frame at work is a key frame from here on (key 1), or an inter frame after all (0)
+# The frame at work is a key frame from here on (key 1), or an inter frame after all (0). (Who refers to what is not
+# touched before it is the one that stays, and a key frame looks at no other picture)
 fn vp8_enc_turn(e, key): i64 {
-    var d = load64(e + VP8E_DEC);
     var w = load64(e + VP8E_WHOLE);
     var s = load64(w + VP8F_STATE);
     var mark = load64(e + VP8E_MARK);
     store64(e + VP8E_ISKEY, key);
-    if (key == 0) {
-        dr_copy(load64(w + VP8F_OLD), mark, VP8S_SIZE);
-        dr_copy(s, mark, VP8S_SIZE);
-        return dr_copy(d + VP8D_REFS + 8, mark + VP8S_SIZE, 24);
-    }
+    if (key == 0) { return dr_copy(load64(w + VP8F_OLD), mark, VP8S_SIZE); }   # (which vp8_enc_header begins from)
     dr_copy(mark, load64(w + VP8F_OLD), VP8S_SIZE);
-    dr_copy(mark + VP8S_SIZE, d + VP8D_REFS + 8, 24);
     vp8_state_key(s);
-    dr_fill(d + VP8D_REFS + 8, 0, 24);
     return dr_copy(load64(w + VP8F_OLD), s, VP8S_SIZE);
 }
 # What the frame costs as it was coded last, in len bytes: the squared error of its picture, and its bits
@@ -1019,6 +1013,12 @@ fn vp8_enc_worth(e, len): i64 {
         p = p + 1;
     }
     return vp8_enc_cost(e, sum, len * 2048);
+}
+# Whether the frame that was coded last came out intra, all but a sixteenth of its macroblocks
+fn vp8_enc_strange(e): i64 {
+    var w = load64(e + VP8E_WHOLE);
+    var own = load64(e + VP8E_STATS) + load64(e + VP8E_STATS + 8);
+    return (16 * own) >= (15 * load64(w + VP8F_COLS) * load64(w + VP8F_ROWS));
 }
 # An inter frame that was coded at the index q and seems to be the first of another scene: coded as a key frame, too,
 # and then as what costs less. VP8E_ISKEY says which
@@ -1045,13 +1045,13 @@ fn vp8_enc_rated(e, out, out_len): i64 {
     if (load64(e + VP8E_ISKEY) != 0) { t = DRRC_KEY; }
     if (fixed == 0) { q = dr_rc_open(r, t, load64(e + VP8E_W) * load64(e + VP8E_H)); }
     var look = (t == DRRC_INTER) && ((load64(e + VP8E_DECIDE) & VP8ENC_DECIDE_SCENE) != 0);
-    var all = load64(load64(e + VP8E_WHOLE) + VP8F_COLS) * load64(load64(e + VP8E_WHOLE) + VP8F_ROWS);
     store64(e + VP8E_SCENE, 0);
     while (q >= 0) {
         var err = vp8_enc_coded(e, load64(e + VP8E_ISKEY), q, 0, out, out_len);
         if (err != DR_OK) { return err; }
         var at = q;
-        if (look && ((16 * (load64(e + VP8E_STATS) + load64(e + VP8E_STATS + 8))) >= (15 * all))) {
+        if (look) { look = vp8_enc_strange(e); }
+        if (look) {
             err = vp8_enc_scene(e, q, out, out_len);
             if (err != DR_OK) { return err; }
             if (load64(e + VP8E_ISKEY) != 0) {
@@ -1155,7 +1155,7 @@ fn vp8_encoder_new(q, decide, out_err): i64 {
     store64(e + VP8E_SCR, dr_alloc_keep(VP8ES_SIZE));
     store64(e + VP8E_MVS, dr_alloc_keep(8192));
     store64(e + VP8E_MVP, dr_alloc_keep(40));
-    store64(e + VP8E_MARK, dr_alloc_keep(VP8S_SIZE + 24));
+    store64(e + VP8E_MARK, dr_alloc_keep(VP8S_SIZE));
     if (load64(e + VP8E_MARK) == 0) { return 0; }
     store64(e + VP8E_REFS, 3);
     store64(e + VP8E_EST, 128);        # (until there is an inter frame to go by)

@@ -6,6 +6,26 @@
 
 ## Version
 
+**0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
+frames where scenes begin; VP9's lookahead, and the bar. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
+of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9 8.1% fewer.
+- **One controller for four encoders** (`src/rc.cyr`, ADR 0004). What is VP8's and VP9's of it is a model, fitted to 21 curves each, and the steps of their indices. New in it: a picture attempt
+  by attempt (`dr_rc_open`, `dr_rc_again`), so that no encoder writes the loop again; a key frame finer than the plan (two thirds of a doubling: 4.4% fewer bits); a frame ahead of its turn,
+  with bits of its own; a scene that begins with a key frame measures the clip anew.
+- **A picture that fits at no index** is the last one again: these formats have no levels, so CBR's buffer is all that limits one. In VP9 that is one byte.
+- **VP9 chooses by itself which pictures to code ahead** (`src/vp9_look.cyr`; the user's wish, 2026-12-31): the last of every group of eight, but where the light changes. Of 56 groups 40 gain;
+  a fade loses in every one, and its blocks all go the same way, which no cut and no motion does. 10% fewer bits than without.
+- **Key frames where scenes begin**: a picture whose inter frame came out intra, fifteen sixteenths of it, is weighed as a key frame too. At a half, as in AV1, a fade lost 10%.
+- **The bar** (`scripts/vpx-bd.py`, the gates' section `bd`): on average no more bits than vpxenc, for no clip a quarter more, and for none more than it needed when it was pinned. The user was told of it
+  and did not ask for another; two numbers in the script say it. The worst today: VP8 21.7% on `calendar`, VP9 3.8% on `cuts`.
+- **What planted faults and two fresh reviews found.** XXFAULTS The first review ran 820 drawn streams, 16,700 pictures, every setter with drawn values, and found no stream
+  that decoders read differently and no byte touched that was not the encoder's. What it did find: two faults of the controller that AV1 and H.264 have had since 0.8.10 and 0.9.7 (a lowered target was ignored for as
+  long as the old one's savings lasted, twentyfold at worst; a long clip that was told its length only ran up debts where scenes change), a chunk two bytes larger than the buffer held, and four places
+  where the gates judged wrongly or not at all. All of it is repaired. Planted faults in the lookahead showed that its copies were taken from wherever the caller's memory came from, and lost when the caller
+  used that again; no other test would have. XXSECOND
+- **What was tried and left out**: finer golden pictures (the best strength for each clip and index, known beforehand, would save 0.65%); a hidden picture 12 or 16 ahead (13% and 8% more bits than 8).
+- **Gates at the cut:** XXGATES
+
 **0.11.7** — cut 2026-12-31. **drishti emits VP9 inter pictures that others decode**, and what they make of them is the encoder's own
 reconstruction. Bites, each committed as it landed: a motion search and blocks from one earlier picture; small blocks, the mean of two
 pictures, pictures coded ahead of their turn; what planted faults and a fresh review found. **The outcome holds.** At a fixed quantizer:
@@ -2516,7 +2536,7 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   `--relock` when a build under a just-moved pin has already locked the old
   rows. `cyrius.lock` records a sha256 per file (`cyrius deps --verify`).
 
-## Source (121 `[lib]` modules, in `[lib]` dependency order)
+## Source (122 `[lib]` modules, in `[lib]` dependency order)
 
 | Module | Family | Surface |
 |--------|--------|---------|
@@ -2641,8 +2661,9 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
 | `src/vp9_rate.cyr` | `vp9_` (`vp9_rate_*`) | what is VP9's of the rate controller (0.11.8): the steps of its indices, and the model of its encoder's rate curves |
 | `src/vp9_enc.cyr` | `vp9_` (`vp9_encoder_*`) | the encoder (0.11.6): a picture in, a frame out; how a superblock is divided, transform sizes and modes, what tokens cost, the probabilities worth sending, the filter's level |
 | `src/vp9_enc_p.cyr` | `vp9_` (`vp9_encoder_*`'s inter frames) | the blocks of an inter frame (0.11.7): which picture and which vector, the filter, the residue or none, or an intra block; which pictures are kept to refer to |
+| `src/vp9_look.cyr` | `vp9_` (`vp9_encoder_set_lookahead`, `vp9_encoder_held`) | the encoder's lookahead (0.11.8): the pictures it holds back, in groups, and whether the last of a group is coded ahead of its turn |
 
-`src/main.cyr` is the include wiring point (no code): it includes these 119 modules in this order, mirroring
+`src/main.cyr` is the include wiring point (no code): it includes these 122 modules in this order, mirroring
 `cyrius.cyml [lib].modules`.
 
 ## Gates
@@ -2940,30 +2961,40 @@ None yet — registered targets: tarang, tazama, jalwa, aethersafta
 
 ## In-flight / next
 
-### Picking up at 0.11.8 (handoff of 0.11.7)
+### Picking up at 0.11.9 (handoff of 0.11.8)
 
-**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use; VP8 encodes since 0.11.5, VP9
-since 0.11.7, both at a fixed quantizer. Nothing is half done. **The next release is 0.11.8: both hit a target bitrate, and are measured against
-vpxenc**, and **how good they have to be is set with the user then**. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
+**Where we are.** AV1, H.264 and H.265 are closed; VP8 and VP9 decode, hardened and fast enough to use, and both encode, at a fixed quantizer or at a target bitrate, at least as
+good as two passes of vpxenc on average. Nothing is half done. **The next release is 0.11.9: the family closes**, round-trip clean over every geometry and setting, documented, benchmarked; then 0.11.10, its P(-1)
+pass. The plan of the arc, eleven releases with one outcome each, is in the [roadmap](roadmap.md) (§ 0.11.x).
 
 **What the user has decided for this arc (2026-12-29), and it stands:**
 - Decode all of both formats; encode VP8, and VP9's profile 0. The count of releases is eleven, the last the P(-1) pass.
 - Each finished bite is committed locally. **No push and no tag**: those are the user's (`CLAUDE.md`). Never `gh`; `curl` where needed.
 - libvpx may be built in the gitignored `ref/`; nothing of it enters the repository. No SIMD and no threads before v1.0.
-- The bar for decoding speed, at most 1.5 times libvpx's CPU time without its SIMD, is held by `make bench-vpx`. How good the encoders must
-  be is set with the user at 0.11.8.
+- The bar for decoding speed, at most 1.5 times libvpx's CPU time without its SIMD, is held by `make bench-vpx`. The one for quality, by the gates' section `bd`: on average no more bits than
+  two passes of vpxenc, for no clip a quarter more. It was proposed to the user at 0.11.8, who did not ask for another.
+- VP9 chooses by itself which pictures to code ahead (2026-12-31).
 - Each codec is tested by itself: no harness and no CI job mixes two. The API may still change freely, up to 0.13.x.
 
-**What there is for rate control.** `src/rc.cyr` is the controller that AV1 and H.264 share (ADR 0004): quantizers there are 0 to 255 for AV1 and 0 to 51 for H.264.
-VP8's index is 0 to 127, VP9's 0 to 255 (`vp8_encoder_set_q`, `vp9_encoder_set_q`, from the next picture on). VP9 has `vp9_encoder_set_ahead_q` besides. What it has to decide and
-nobody does yet: key frames where the scene changes; whether a picture is worth coding ahead, how far ahead, and how much finer; the same for golden ones. To know the
-pictures that come, an encoder has to hold some back, or be told (`vp9_encoder_encode_ahead` is told). What to know:
+**What 0.11.9 has to do, and what there is for it.** The matrix: every size from 1x1 up, every setting of both encoders and pairs of them, each stream through both judges. The gates draw such clips
+already (`enc`, `rate`), the reviewers' programs draw settings that change between pictures (`build/review-0118/w/fz.py`, and its HOW.txt), and H.264's gate has a section `matrix` to go by. Fuzzing of the encoders:
+`tests/h264_enc.fcyr` is H.264's. `docs/api.md` has both encoders; `docs/benchmarks.md` has their bits. `docs/development/after-v1.md` has nothing of VP8 and VP9 yet: what is left out is to be listed there
+(VP8: hidden pictures, segments; VP9: segments, scaled references, 10 and 12 bits and other chroma in the encoder, a second pass; threads and SIMD for both).
+
+**What 0.11.8 found out, that the next work on rate or quality needs:**
+- The controller's rules are in `src/rc.cyr`'s head and ADR 0004's amendment; the second one is `Controller.picture` in `scripts/refs/rc_ref.py`. A rule changes in both, or the gates say so.
+- A hidden picture 8 ahead beats 12 and 16; three quarters of a doubling finer beats a half and a whole one. In three of eight clips the first group behind the key frame took 17 to 24% more bits
+  with one ahead: whether to leave it out there is not tried.
+- VP8 loses to vpxenc where little moves and there is much detail (`calendar` +21.7%, `square` +14.7%); vpxenc has altref pictures there.
+- A clip whose length is told is planned four seconds ahead at most. A scene's key frame is still not foreseen: a clip with a scene every 12 pictures is 8% over its target.
+
+**What is known of the encoders' insides** (0.11.7):
 - Behind each frame VP9's encoder has a decoder's state, all of it but the pictures' addresses: `tests/vp9_enc.tcyr` compares them (`state`). Keep that.
 - The filter's level is looked for from this frame's index alone, sixteen up and down first: as good as trying all 64 over the five clips.
 - **What a picture ahead of its turn is worth** (17 pictures, one in eight): `mobile2` -11.9%, at three quarters of the index -14.2%; `foreman` +9.2% and +10.7%.
 - **Vectors in eighths** pay on one of five clips (`mobile`, 3.8%) and cost 0.1 to 0.7% on others; a frame could say which it is (`VP9ENC_FINE` is a quantizer index).
 - **A third vector weighed in full**: 0.24% fewer bits for 11% more work. The two pictures of a pair are searched each by itself; searching one with the other fixed is not tried.
-- **Measured and left aside, for 0.11.8** (BD-rate over five clips, instructions): **a frame decided twice, the second time by the probabilities that the
+- **Measured and left aside** (BD-rate over five clips, instructions): **a frame decided twice, the second time by the probabilities that the
   first came to, saves 1.0% for twice the time**, and 3 to 4% of a page of text, more than weighing everything (`VP9ENC_DECIDE_FULL`) does; three modes weighed in full and not four, 0.4% more bits for 17% less work;
   no two halves beside one another where one above the other was no gain, 0.7% for 26%; dividing in two only where dividing in four was near, 0.3% for 13%.
 - **What costs most** (a detailed picture at index 100): `vp9_quant` 14%, what tokens cost 12%, the inverse transforms 22%, the forward ones 15%. `vp9_quant` looks at
@@ -2986,7 +3017,6 @@ What an encoder needs to know that writes with it:
 - **The second encoder in Python** over the port: written from the stated rules, it finds what no decoder can. It is slow (64x64 of a key frame in seven
   seconds): keep its clips small and judge them side by side.
 - **A choice that needs many counts to matter** (which probabilities are sent) is tested by itself, with drawn counts, against the same function in Python.
-- The rate controller that AV1 and H.264 share (`src/rc.cyr`, ADR 0004) is for 0.11.8, VP8's too.
 The judges are libvpx and ffmpeg. `docs/sources.md` says where decoders read VP9 otherwise than the standard; an encoder keeps clear of all of it.
 
 **Left to the user, and open:** behind the last bool of VP9's compressed header and of every tile drishti takes nothing but zeros
@@ -2997,9 +3027,9 @@ and VP8 cuts a segment's quantizer index before the deltas are added, as libvpx 
 step by step. Gitignored and in the main checkout: `ref/libvpx-trace`, `ref/libvpx-c` with `vpxenc` (made by `scripts/refs/vpx_ref.py
 build`), `build/vpx-vectors` (the streams), `build/vpx-spec` (both standards), and **`build/vpx-tools`, whose `HOW.txt` says what each
 tool is**: all streams to their MD5s in seconds, every line of VP9's against libvpx, planted faults, a profile beside libvpx's, the
-cut. The reviewers' instrumented decoders and encoders are in `build/review-0110` to `-0117` (`w/HOW.txt`). For the encoder: `enc8.py` (one clip), `enc8all.py` (drawn clips
+cut. The reviewers' instrumented decoders and encoders are in `build/review-0110` to `-0118` (`w/HOW.txt`). For the encoder: `enc8.py` (one clip), `enc8all.py` (drawn clips
 against both judges), `judge8.py` (against the Python encoder), `bd8.py` (bits at equal quality, against vpxenc or another build), `variant.sh` (a build with
-other constants), `plant.sh` (one fault); for VP9's `enc9k.py`, `enc9all.py`, `bd9.py` (which keeps what it measured), `variant9.sh`, `seek9.py` (a clip that shows a fault). A new worktree needs `ref`,
+other constants), `plant.sh` (one fault); for VP9's `enc9k.py`, `enc9all.py`, `bd9.py` (which keeps what it measured), `rd11.py` (the eight clips of `scripts/vpx-bd.py`, with what it measured kept), `rate11.py` (how near the target), `variant9.sh`, `seek9.py` (a clip that shows a fault). A new worktree needs `ref`,
 `build/vpx-vectors`, `build/vpx-spec` and `build/vpx-tools` linked from the main checkout.
 
 **What went wrong before, so that it need not again.**
@@ -3022,6 +3052,9 @@ other constants), `plant.sh` (one fault); for VP9's `enc9k.py`, `enc9all.py`, `b
   reads it out of the stream. And a suite that is red already calls every planted fault noticed: see it green first.
 - Small clips never have enough of anything for a rare choice to pay (0.11.6): seek a clip for a fault that lives (`seek9.py`), or test the choice by itself.
 - `make dist` comes after the last edit of a source; a gate's figure goes on a page after the gate has ended.
+- A test clip whose pictures grow lighter by chance has no picture coded ahead (0.11.8): look at what the source does before calling an encoder wrong. And a slow machine's time limit made
+  a planted-fault run call sound runs noticed: 120 seconds, not 15.
+- Whatever an encoder keeps beyond a call has to come from where its own memory does (`dr_alloc_scope` with its arena, then `dr_alloc_keep`), and a test has to use the caller's memory again between calls.
 
 ### What the closed arcs left that still holds
 

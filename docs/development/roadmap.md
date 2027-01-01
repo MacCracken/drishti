@@ -41,7 +41,7 @@ item. These rules exist so no arc does that again.
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
-| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes), 0.11.4 (both decoders hardened and fast), 0.11.5 (VP8 encodes), 0.11.6 (VP9 encodes key frames) and 0.11.7 (VP9 encodes) done; 0.11.8–0.11.10 planned, the last the P(-1) pass |
+| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes), 0.11.4 (both decoders hardened and fast), 0.11.5 (VP8 encodes), 0.11.6 (VP9 encodes key frames), 0.11.7 (VP9 encodes) and 0.11.8 (both hit a target bitrate) done; 0.11.9 and 0.11.10 planned, the last the P(-1) pass |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
 | **1.0.0** | **Close-out** | clean cut, all criteria green | — | one |
@@ -389,7 +389,8 @@ are cut*. **Planned and agreed with the user 2026-12-29.**
   for every one of its pictures. All of them are in scope: there is no known-gap list at the end. So do vpxenc's streams of
   every setting, wherever libvpx and ffmpeg agree; the 33 invalid streams end in an error or in pictures, never in a crash.
 - ENCODE: libvpx and ffmpeg decode what drishti emits to drishti's reconstruction, at every size, and it hits a target bitrate.
-  How good it has to be against vpxenc is set with the user at 0.11.8, when it can be measured.
+  How good it has to be (set at 0.11.8): at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips of footage, no more bits
+  at equal quality on average and for no clip a quarter more; the gates' sections `bd` hold both encoders to it.
 - Both decoders are fuzzed, fault-injected and memory-bounded; `docs/api.md` covers them, `docs/benchmarks.md` measures them.
 
 **The references.** RFC 6386 is VP8's standard (code as specification); the "VP9 Bitstream & Decoding Process Specification" v0.7
@@ -410,7 +411,7 @@ gitignored `build/`. The judges, probed 2026-12-29, not estimated:
 | **0.11.5** (cut 2026-12-31) | **drishti emits VP8 that others decode**: key frames and inter pictures, to its reconstruction. | The writers, held to libvpx's own streams written again; the forward transforms, derived from the inverse; motion search in up to three pictures; decisions by rate and distortion, judged by a second encoder over the RFC's port. |
 | **0.11.6** (cut 2026-12-31) | **VP9 key frames that others decode**, to drishti's reconstruction. | VP9's writers, held to libvpx's own streams written again; the forward transforms, derived from the inverse, and the 16 bits a decoder has for them; how superblocks are divided, transform sizes and modes by rate and distortion, judged by a second encoder over the port of the standard; tiles; pictures without loss. |
 | **0.11.7** (cut 2026-12-31) | **VP9 inter pictures that others decode**, to drishti's reconstruction. | Motion search over its 13 block sizes, to eighths of a sample; three references, and the mean of two; pictures coded ahead of their turn, hidden, in superframes; all of it judged by the second encoder. |
-| **0.11.8** | **Both hit a target bitrate, and are measured against vpxenc.** | Rate control on `src/rc.cyr`; quality, and the bar for it, with the user. |
+| **0.11.8** (cut 2027-01-01) | **Both hit a target bitrate, and are measured against vpxenc**: VP8 1.0% fewer bits than its two passes, VP9 8.1%. | Rate control on `src/rc.cyr`, whose second user H.264 was; key frames where scenes begin; VP9 chooses by itself which pictures to code ahead of their turn; the bar for quality, in the gates. |
 | **0.11.9** | **The family closes**: round-trip clean over every geometry and setting, documented, benchmarked. | The matrix, encode fuzzing, `docs/api.md`, `docs/benchmarks.md`, what is left out in `after-v1.md`. |
 | **0.11.10** | **The P(-1) pass over both lines.** | As 0.8.12, 0.9.8 and 0.10.7 were. |
 

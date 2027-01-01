@@ -22,6 +22,7 @@ It counts bits, so the machine's load does not change it. Needs ffmpeg, x264 and
 section measures through these functions too, against openh264 alone.
 """
 import argparse
+import importlib.util
 import math
 import os
 import re
@@ -33,6 +34,10 @@ import zipfile
 from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+_spec = importlib.util.spec_from_file_location('conflib', os.path.join(ROOT, 'scripts', 'conflib.py'))
+conflib = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(conflib)
+bd_rate = conflib.bd_rate
 WORK = os.path.join(ROOT, 'build', 'h264-bd')
 PROG = os.path.join(ROOT, 'build', 'drishti-h264-enc')
 QPS = (22, 27, 32, 37)
@@ -137,27 +142,6 @@ def point(work, made, enc, qp, inter, prog, decide, refs):
     def db(e, count):
         return 10 * math.log10(65025 * count / max(e, 1))
     return bits, db(sq[0], n * luma), db(sq[0] + sq[1], n * size)
-
-
-def area(xs, ys, lo, hi):
-    """The integral from lo to hi of the cubic through the four points ( xs, ys ), by Newton's divided differences."""
-    c = list(ys)
-    for j in range(1, 4):
-        for i in range(3, j - 1, -1):
-            c[i] = (c[i] - c[i - 1]) / (xs[i] - xs[i - j])
-    poly = [0.0] * 4   # its coefficients, the constant first
-    for k in range(3, -1, -1):   # p = p * ( x - xs[ k ] ) + c[ k ]
-        poly = [c[k] - xs[k] * poly[0]] + [poly[i - 1] - xs[k] * poly[i] for i in range(1, 4)]
-    return sum(a * (hi ** (i + 1) - lo ** (i + 1)) / (i + 1) for i, a in enumerate(poly))
-
-
-def bd_rate(a, b, k):
-    """b's bits against a's at equal PSNR ( column k ), percent: the cubic through log bits over PSNR of each ( four points,
-    so it goes through them ), integrated over the PSNRs both reach."""
-    pa, pb = [r[k] for r in a], [r[k] for r in b]
-    lo, hi = max(min(pa), min(pb)), min(max(pa), max(pb))
-    gap = area(pb, [math.log(r[0]) for r in b], lo, hi) - area(pa, [math.log(r[0]) for r in a], lo, hi)
-    return (math.exp(gap / (hi - lo)) - 1) * 100
 
 
 def main():

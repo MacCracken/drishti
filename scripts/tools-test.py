@@ -1836,6 +1836,7 @@ def gate_vp8_command(at):
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda ran: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2], '')
     g.all_rates = lambda ran: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2], '')
+    g.bar = lambda codec, ran: ('bd', 'bd-all', g.case(types.SimpleNamespace(name='all'), 'bar')[2] if (codec, len(ran)) == ('vp8', 32) else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP8_CONF_')}
@@ -1850,7 +1851,7 @@ def gate_vp8_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
@@ -2085,6 +2086,90 @@ def gate_vp9(at):
 
 
 @case
+def gate_vpx_clips(at):
+    """the clips that VP8's and VP9's encoders are given are the same at every run (until 0.11.8 seven of 25 sources were not: what a run called wrong, the next one
+    called right)"""
+    a, b = load('conformance-vp8.py'), load('conformance-vp9.py')
+    of = {c.source for g in (a, b) for v in g.owns() for c in v.clips} | {x[1] for g in (a, b) for x in g.RATES} | set(a.SOURCES.values())
+    for text in of:
+        for one in re.split(r'[;,]', re.sub(r'\\,|\([^()]*\)', '', text)):
+            one = re.sub(r'^(\[\w+\])*', '', one)
+            name = one.split('=')[0]
+            expect(name not in ('life', 'cellauto') or 'seed=' in one, '%s draws' % one)
+            expect(name != 'gradients' or all(x in one for x in (':seed=', ':c0=', ':c1=')), '%s draws' % one)
+            expect(name != 'nullsrc' or 'nullsrc' in text and ',geq=' in text, '%s is what was in memory' % one)
+    expect(len(of) > 20, 'of %d sources' % len(of))
+
+
+@case
+def gate_vpx_bar(at):
+    """scripts/vpx-bd.py and the gates' section `bd`: what a point is, what is held to a pin, and when the bar is"""
+    g = load('conformance-vp8.py')
+    b = g.bd
+    g.WORK = at
+    expect(all(len(b.VPXENC[c]) == len(b.PINS[c]) == len(b.CLIPS) == 8 and all(len(x) == 4 for x in b.VPXENC[c].values()) for c in ('vp8', 'vp9')), 'eight clips, four points each')
+    # a clip's points, `more` percent of the bits that vpxenc needs
+    told = lambda more: {name: [(size * (100 + more.get(name, more.get('', 0))) / 100, db) for _, size, db in points] for name, points in b.VPXENC['vp8'].items()}
+    pins, b.PINS = b.PINS, {'vp8': dict.fromkeys(b.CLIPS, -3.0)}
+    right, what = b.held('vp8', told({'': -3}))
+    expect(right and what.startswith('-3.00% bits against vpxenc: foreman -3.0, '), 'three percent fewer of all: %s' % what)
+    for more, why in (({'': -3, 'cuts': -1}, 'cuts was -3.00%'), ({'': -3, 'fade': -5}, 'fade was -3.00%: better, so move the pin'), ({'': 1}, 'on average +1.00%, and +0% are the most'),
+                      ({'': -6, 'square': 26}, 'square needs +26.0%, and +25% are the most')):
+        b.PINS = {'vp8': dict.fromkeys(b.CLIPS, more[''])} if ' was ' not in why else b.PINS
+        right, what = b.held('vp8', told(more))
+        expect(not right and why in what, '%s: %s' % (why, what))
+    b.PINS = {'vp8': dict.fromkeys(b.CLIPS, -3.0)}
+    few = told({'': -3})
+    few['cuts'] = few['cuts'][:3]
+    expect(b.held('vp8', few) == (False, 'not all of them were measured') == b.held('vp8', {k: v for k, v in few.items() if k != 'cuts'}), 'a point that is missing')
+    odd = told({'': -3})
+    odd['cuts'][1] = odd['cuts'][0]
+    expect('do not fall together' in b.held('vp8', odd)[1], 'two points that are one')
+    near = told({'': -3})
+    near['cuts'] = [(n, 36 + (db - 36) / 9) for n, db in near['cuts']]
+    expect('share too little' in b.held('vp8', near)[1], 'curves of other qualities')
+    # a case: one point, and of each clip's second vpxenc's too
+    asked = []
+    b.drishti = lambda *a: asked.append(a[:3] + a[4:]) or (1000, 40.0)
+    b.vpxenc = lambda codec, name, rate, wd: asked.append('vpxenc') or b.VPXENC[codec][name][1][1:]
+    cases = g.points('vp8')
+    expect(len(cases) == 32 == g.CASES['bd'] - 1 and len({v.name for v in cases}) == 32, 'as many as there are to be')
+    got = [g.bd_case(v, at) for v in cases]
+    expect(all(x[0] is True for x in got) and asked.count('vpxenc') == 8, 'eight of vpxenc: %s' % got[:2])
+    expect(asked[0] == ('vp8', 'foreman', b.VPXENC['vp8']['foreman'][0][0], g.PROG_ENC, ''), 'of the target, by the driver, as it is set: %s' % (asked[0],))
+    asked.clear()
+    g.bd_case(g.Point('vp9', 'foreman', 0), at, 'prog', at)
+    expect(asked[0] == ('vp9', 'foreman', b.VPXENC['vp9']['foreman'][0][0], 'prog', 'look=8'), 'of VP9: %s' % (asked[0],))
+    b.held = lambda codec, had: (had == {name: [(1000, 40.0)] * 4 for name in b.CLIPS}, codec)
+    expect(g.bar('vp8', cases) == ('bd', 'bd-all', 'MATCHED', 'vp8'), 'all of them')
+    os.remove(os.path.join(at, 'had-bd-fade-2'))
+    expect(g.bar('vp8', cases)[2] == 'REGRESSED', 'one that was not measured')
+    b.vpxenc = lambda codec, name, rate, wd: (b.VPXENC[codec][name][1][1] + 1, b.VPXENC[codec][name][1][2])
+    expect('cannot judge: vpxenc makes' in g.bd_case(cases[1], at) and not os.path.exists(os.path.join(at, 'had-bd-fade-2')), 'another vpxenc')
+
+    def gone(*a):
+        raise b.Missing('no stream')
+    b.drishti = gone
+    expect(g.bd_case(cases[0], at) == 'skip: no stream', 'a stream that is not there')
+    # the clips: another stream's pictures are none of them, and one that is not there says where it comes from
+    b.H264 = b.H265 = at
+    for name in ('foreman', 'horses', 'cuts'):
+        try:
+            b.footage(name)
+            expect(False, 'a clip out of nothing')
+        except b.Missing as x:
+            expect('fetch them' in str(x), 'who fetches it')
+    with zipfile.ZipFile(os.path.join(at, 'CI1_FT_B.zip'), 'w') as z:
+        z.writestr('a.yuv', bytes(60 * 152064))
+    try:
+        b.footage('foreman')
+        expect(False, 'black pictures for a clip')
+    except ValueError as x:
+        expect('is another clip' in str(x), 'another clip')
+    b.PINS = pins
+
+
+@case
 def gate_vp9_rate(at):
     """conformance-vp9.py's `rate`, as gate_vp8_rate: with pictures ahead of their turn, which have indices and bits of their own, some left out, and
     pictures that are the last one again"""
@@ -2157,7 +2242,7 @@ def gate_vp9_rate(at):
     sound = dict(now)
     got = g.rate_case(vbr, at)
     expect(got is not None and got[0] is True and '6 ahead of their turn' in got[1] and '7 blocks judged' in got[1], 'the sound one: %s' % (got,))
-    expect(now['q'] == [x for q, early in now['qs'] for x in (q, max(early, 0), 0)] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(ahead=5, listed=1, decide=127), 'coded again at its indices, and its choices judged by them')
+    expect(now['q'] == [x for k, (q, early) in enumerate(now['qs']) for x in (q, max(early, 0), 0, min(4, 29 - k) if early >= 0 else 0)] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(listed=1, decide=127), 'coded again at its indices, and its choices judged by them')
 
     def wrong(c, why, **k):
         now.clear()
@@ -2190,7 +2275,7 @@ def gate_vp9_rate(at):
     cases = [g.gate8.Whole('rate-model'), vbr, dry]
     expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
     with open(os.path.join(at, 'had-tight'), 'w') as f:
-        f.write('{"gave": 9, "bare": 3, "drops": 2, "hidden": 9, "scenes": 2, "judged": 100, "modes": 8}')
+        f.write('{"gave": 9, "bare": 3, "drops": 2, "hidden": 9, "scenes": 2, "nowhere": 1, "judged": 100, "modes": 8}')
     tight = g.Rate('tight', 'a', 64, 64, 30, None, {})
     expect(g.all_rates(cases + [tight])[2] == 'MATCHED', 'enough of everything: %s' % (g.all_rates(cases + [tight]),))
     os.remove(os.path.join(at, 'had-dry'))
@@ -2407,7 +2492,8 @@ def gate_vp9_command(at):
     for n in range(16):
         t.write('tests/vp9/seeds/s%d.ivf' % n, '')
     g = load('conformance-vp9.py')
-    g.WORK, g.SEEDS_AT, g.PROG, g.vpx.TRACED = t.path('build/work'), t.path('tests/vp9/seeds'), t.path('build/p'), t.path('build/none')
+    g.WORK, g.SEEDS_AT, g.vpx.TRACED = t.path('build/work'), t.path('tests/vp9/seeds'), t.path('build/none')
+    g.PROG, g.PROG_AGAIN, g.PROG_ENC = (t.path('build/' + x) for x in ('p', 'r', 's'))
     built = {'code': 0, 'writes': True}
 
     def run(how, **k):
@@ -2425,8 +2511,9 @@ def gate_vp9_command(at):
         return cases[0].kind, cases[0].kind + '-all', g.case(types.SimpleNamespace(name='all'), 'variety')[2], ''
     g.variety = variety
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
-    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 64 else 'REGRESSED', '')
-    g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 15 else 'REGRESSED', '')
+    g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 65 else 'REGRESSED', '')
+    g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 20 else 'REGRESSED', '')
+    g.gate8.bar = lambda codec, ran, work: ('bd', 'bd-all', g.case(types.SimpleNamespace(name='all'), 'bar')[2] if (codec, len(ran), work) == ('vp9', 32, g.WORK) else 'REGRESSED', '')
 
     def main(**env):
         old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('VP9_CONF_')}
@@ -2441,7 +2528,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

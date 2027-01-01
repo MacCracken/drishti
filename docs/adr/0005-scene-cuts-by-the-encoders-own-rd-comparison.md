@@ -110,3 +110,17 @@ interval, the AOM_Q ladder's `delta_rate`; and the sequence header goes in front
   montage.
 - **rav1e's window ending at its last key frame**: drishti keeps the whole window; a window cut short before each key
   frame swings the qindex at the end of every group, as it does at the end of a clip.
+
+## Amendment (0.11.8): VP8 and VP9
+
+The same decision in both encoders (`VP8ENC_DECIDE_SCENE`, `VP9ENC_DECIDE_SCENE`), with two differences.
+
+- **Fifteen sixteenths, not a half.** At the four cuts of a montage 94% to 100% of an inter frame's macroblocks come out intra. In a fade towards black,
+  at fine indices, up to 93% do: with a threshold of a half such pictures were tried, some won by their own cost, and the clip lost 10% for the references and
+  the probabilities that a key frame throws away. Nothing else came near.
+- **To the controller it is a new beginning**, not the inter frame it chose an index for. AV1 found that to miss its target by more; here it is the other way: the
+  follower takes ten pictures and more to believe in another scene, the index went from 29 to 88 and back within a montage of 60 pictures, and the clip took
+  9% more bits for the same quality. The key frame, coded at the inter frame's index, is the trial of the new scene (`dr_rc_scene`); the bits off target stay.
+
+At a fixed index the decision itself is worth little in either codec (-0.3% and +0.4% on the montage): it is the controller that gains by it, and a player that can
+begin there.

@@ -615,11 +615,14 @@ and calls it corrupted when it was coefficients that ended.
 ## Encoding VP8 (`src/vp8_enc.cyr`)
 
 Since 0.11.5: a picture in, a frame out, which libvpx, ffmpeg and drishti decode to the encoder's own reconstruction, sample for sample
-(`make conformance-vp8`). At a fixed quantizer so far: rate control comes with 0.11.8.
+(`make conformance-vp8`); at a fixed quantizer, or at a target bitrate.
 
 ```cyrius
 var err = 0;
 var enc = vp8_encoder_new(40, VP8ENC_DECIDE_ALL, &err);  # index 40 of 0 to 127, every decision
+vp8_encoder_set_bitrate(enc, 1500000);                   # a target: leave these lines out for a fixed index
+vp8_encoder_set_rc(enc, VP8ENC_RC_VBR);
+vp8_encoder_set_frames_left(enc, count);                 # where it is known
 vp8_encoder_set_key_interval(enc, 150);
 var k = 0;                                               # pictures: an array of count DrFrames (i64)
 while (k < count) {
@@ -640,8 +643,9 @@ distortion, bits of:
 | `VP8ENC_DECIDE_LOOP` 8 | the loop filter's level, by trying levels from three eighths of the index, or from the last frame's, towards less error |
 | `VP8ENC_DECIDE_P` 16 | inter frames between the key frames: a motion search to quarter samples in up to three pictures. Without it every frame is a key frame |
 | `VP8ENC_DECIDE_SPLIT` 32 | a macroblock in two, four or sixteen pieces, each with a vector of its own (needs 16) |
+| `VP8ENC_DECIDE_SCENE` 64 | a picture that came out intra, nearly all of it, as a key frame too, which it stays where that costs less: the first one of a scene (needs 16) |
 
-0 decides nothing: the plainest stream of key frames. **`VP8ENC_DECIDE_ALL` (63) decides everything.**
+0 decides nothing: the plainest stream of key frames. **`VP8ENC_DECIDE_ALL` (127) decides everything.**
 
 `vp8_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture: 8 bits, 4:2:0, 1 to 16383 samples a side, every one the size of
 the first. It returns the frame's bytes, the payload of an IVF frame or of a WebM or Matroska block (drishti writes IVF:
@@ -651,6 +655,10 @@ not write to it, for later ones are predicted from it.
 | function | |
 |---|---|
 | `vp8_encoder_set_q(enc, q)` | the index from the next picture on |
+| `vp8_encoder_set_bitrate(enc, bps)`, `vp8_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: another one than before begins a new account, but for what CBR's buffer holds. Then the mode: `VP8ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
+| `vp8_encoder_set_frame_rate(enc, num, den)`, `vp8_encoder_set_frames_left(enc, n)` | how many pictures a second the target is counted by (30 until set; the stream does not say it), and how many are still to come, the next one among them: told, the target is met over the clip (the plan looks four seconds ahead, or to the clip's end); not told (0), it looks two seconds ahead, and a short clip comes out over its target |
+| `vp8_encoder_set_q_range(enc, least, most)`, `vp8_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that may be chosen, 0 to 127; and CBR's buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
+| `vp8_encoder_last_q(enc)`, `vp8_encoder_last_bare(enc)`, `vp8_encoder_last_scene(enc, out)` | the last frame's index; whether it did not fit CBR's buffer at any index and is the last picture again; and whether it was weighed as the first of a new scene |
 | `vp8_encoder_set_refs(enc, n)` | how many pictures a macroblock may be predicted from: 1, the last; 2, the golden one too, a new one every eight frames; 3, the default, altref too, the golden one before. Each is searched, and a decoder keeps all three anyway |
 | `vp8_encoder_set_key_interval(enc, n)`, `vp8_encoder_force_key(enc)`, `vp8_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
 | `vp8_encoder_set_partitions(enc, n)` | 1, 2, 4 or 8 token partitions, which a decoder may read side by side |
@@ -658,8 +666,12 @@ not write to it, for later ones are predicted from it.
 | `vp8_encoder_set_version(enc, v)` | 0, the default, to 3: simpler filters, less work for a decoder and less of a picture. Before the first picture only |
 | `vp8_encoder_mbs(enc, k)`, `vp8_encoder_count(enc)`, `vp8_encoder_err(enc)` | the last frame's macroblocks by kind; the frames coded; the sticky error |
 
-**What it does not do** yet: a target bitrate, frames that are not shown (altref pictures out of what is to come), segments, a lookahead, scene cuts of its own
-(a new scene is an inter frame of intra macroblocks until `vp8_encoder_force_key`), threads. The colour space and how a player is to scale
+**A target.** The controller ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)) is the one AV1 and H.264 have, one pass without a lookahead. The first
+picture it is asked for is coded twice, once to measure the clip. Key frames are finer than its plan says, for what they have lasts where the scene stands still. Through CBR's buffer a picture that is too
+large is coded again, coarser, and at the last index still too large it is not coded at all: it is the last picture again, in some twenty bytes of a small one. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
+interval's) is larger than what it holds. `vp8_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
+
+**What it does not do** yet: frames that are not shown (altref pictures out of what is to come), segments, a lookahead, threads. The colour space and how a player is to scale
 the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take; a failure while a picture is coded is sticky. A frame whose first partition would be longer than its size can say (2^19 - 1
 bytes: tens of megapixels at a low index) is coded again with plainer modes until it is not, and one with a token partition too long
@@ -711,11 +723,14 @@ is stricter than libvpx and ffmpeg: nothing but zeros may stand behind the entro
 ## Encoding VP9 (`src/vp9_enc.cyr`)
 
 Since 0.11.6 key frames, since 0.11.7 pictures predicted from others: a picture in, a frame out, which libvpx, ffmpeg and drishti decode to the
-encoder's own reconstruction, sample for sample (`make conformance-vp9`). Profile 0 (8 bits, 4:2:0), at a fixed quantizer: rate control comes with 0.11.8.
+encoder's own reconstruction, sample for sample (`make conformance-vp9`). Profile 0 (8 bits, 4:2:0), at a fixed quantizer or at a target bitrate.
 
 ```cyrius
 var err = 0;
 var enc = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);  # index 80 of 0 to 255, every decision
+vp9_encoder_set_bitrate(enc, 1500000);                   # a target: leave these lines out for a fixed index
+vp9_encoder_set_rc(enc, VP9ENC_RC_VBR);
+vp9_encoder_set_frames_left(enc, count);                 # where it is known
 vp9_encoder_set_tiles(enc, 2, 0);                        # four tiles across, where the picture is wide enough
 var k = 0;                                               # pictures: an array of count DrFrames (i64)
 while (k < count) {
@@ -738,8 +753,9 @@ while (k < count) {
 | `VP9ENC_DECIDE_LOOP` 32 | the loop filter's level, by trying levels from three sixteenths of the index on, towards less error of all three planes |
 | `VP9ENC_DECIDE_P` 64 | blocks predicted from earlier pictures: from which one or two of three, by which vectors, to an eighth of a sample below index 200, through which of three filters, with a residue or without. Without this bit every frame is a key frame |
 | `VP9ENC_DECIDE_FULL` 256 | not in `_ALL`: weigh every mode with every transform size, and look in every picture, not only where it seems worth it. Of a key frame it takes twice the time for some 0.6% of the bits |
+| `VP9ENC_DECIDE_SCENE` 512 | a picture that came out intra, nearly all of it, as a key frame too, which it stays where that costs less: the first one of a scene (needs 64) |
 
-0 decides nothing: blocks as large as they can be, the plainest stream there is. **`VP9ENC_DECIDE_ALL` (127) decides everything.** Any other bit is refused.
+0 decides nothing: blocks as large as they can be, the plainest stream there is. **`VP9ENC_DECIDE_ALL` (639) decides everything.** Any other bit is refused.
 
 `vp9_encoder_encode(enc, src, &len, &recon, &err)` codes the next picture: 8 bits, 4:2:0, 1 to 65536 samples a side and at most 2^28 in all, every one the size of
 the first. It returns the frame's bytes, the payload of an IVF frame or of a WebM or Matroska block (drishti writes IVF:
@@ -753,18 +769,50 @@ superframe. When its turn comes, hand it in as `src` like every other: it is the
 what is filmed: with one of every eight pictures coded so, a scan over a page took 12% fewer bits and a hand-held camera 9% more. It is left out where `src` becomes a key frame and where fewer than
 three pictures may be referred to; `vp9_encoder_last_ahead` says whether it was coded.
 
+**Looking ahead.** An encoder that is told to (since 0.11.8) chooses these pictures itself: `vp9_encoder_set_lookahead(enc, n)`, 3 to 16, before the first picture. Then it keeps copies of
+the last `n - 1` pictures, and what comes out is that many pictures late:
+
+```cyrius
+var err = 0;
+var enc = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);
+vp9_encoder_set_lookahead(enc, 8);                       # before the first picture
+var k = 0;
+while (err == DR_OK) {
+    var src = 0;                                         # 0 where there are no more: it gives what it still holds
+    if (k < count) { src = pictures[k]; }
+    var frame_len = 0; var recon = 0;
+    var frame = vp9_encoder_encode(enc, src, &frame_len, &recon, &err);
+    if (frame != 0) { write_frame(frame, frame_len); }   # recon is the picture of this frame, not src's
+    elif (k >= count) { break; }                         # all are out
+    k = k + 1;
+}
+```
+
+The last picture of every group of `n` is coded first, hidden. Eight is best of eight, twelve and sixteen; against none it saved 9.7% of the bits over eight clips, at the same targets. A group ends sooner before a picture that is to be a
+key frame, and with the last picture there is, and begins anew behind a key frame, also one that a scene makes; of fewer than three pictures, and where the light changes over the group, as in
+a fade, none is coded ahead. `vp9_encoder_force_key` is for the picture handed in next; what else is set, for the one coded next. `vp9_encoder_encode_ahead` is refused (`DR_ERR_BOUNDS`).
+
 | function | |
 |---|---|
 | `vp9_encoder_set_q(enc, q)` | the index from the next picture on |
-| `vp9_encoder_set_ahead_q(enc, q)` | the index of the pictures coded ahead of their turn; -1, the default: that of the others |
+| `vp9_encoder_set_lookahead(enc, n)`, `vp9_encoder_held(enc)` | groups of `n` pictures, 3 to 16 (above); 0, the default: it holds nothing back. And how many pictures it holds now |
+| `vp9_encoder_set_ahead_q(enc, q)` | at a fixed index, that of the pictures coded ahead of their turn; -1, the default: that of the others. With a target they are three quarters of a doubling of the step finer than the plan says |
+| `vp9_encoder_set_bitrate(enc, bps)`, `vp9_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: another one than before begins a new account, but for what CBR's buffer holds. Then the mode: `VP9ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
+| `vp9_encoder_set_frame_rate(enc, num, den)`, `vp9_encoder_set_frames_left(enc, n)` | how many pictures a second the target is counted by (30 until set; the stream does not say it), and how many are still to come, the next one among them: told, the target is met over the clip (the plan looks four seconds ahead, or to the clip's end); not told (0), it looks two seconds ahead, and a short clip comes out over its target |
+| `vp9_encoder_set_q_range(enc, least, most)`, `vp9_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that may be chosen, 1 to 255; and CBR's buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
+| `vp9_encoder_last_q(enc)`, `vp9_encoder_last_ahead_q(enc)`, `vp9_encoder_last_bare(enc)`, `vp9_encoder_last_scene(enc, out)` | the last frame's index, and that of the last one coded ahead of its turn; whether it did not fit CBR's buffer at any index and is the last picture again; and whether it was weighed as the first of a new scene |
 | `vp9_encoder_set_refs(enc, n)` | how many pictures a block may be predicted from: 1, the last; 2, the golden one too: the last key frame, then a new one every four frames, but none while a picture coded ahead of its turn is still to be shown; 3, the default, altref too, which is the golden one before that, or such a picture. With three a block may take the mean of two, altref and one of the others. Each is searched, so fewer are faster |
 | `vp9_encoder_set_key_interval(enc, n)`, `vp9_encoder_force_key(enc)`, `vp9_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
 | `vp9_encoder_set_tiles(enc, cols, rows)` | 2^cols tiles across (0 to 6), which a decoder may read side by side, and 2^rows down (0 to 2). There are as many across as the width has room for, four superblocks each at least (256 samples, but for what the picture's edge cuts off the last), and needs, 4096 samples each at most |
 | `vp9_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7. At index 0 there is no filter |
 | `vp9_encoder_blocks(enc, k)`, `vp9_encoder_count(enc)`, `vp9_encoder_err(enc)` | the last frame's blocks: k 0 to 12 those of a size (4x4, 4x8, 8x4, 8x8 ... 64x64), 13 to 16 those with transforms of 4, 8, 16, 32, 17 those without a coefficient, 18 to 20 those predicted from the last picture, from the golden one, from altref alone, 21 those from two (each counted under the first of them, too); the pictures shown; the sticky error |
 
-**What it does not do** yet: a target bitrate, key frames where the scene changes (such a picture is an inter frame of intra blocks until
-`vp9_encoder_force_key`), segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
+**A target.** The controller ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)) is the one AV1 and H.264 have, one pass without a lookahead. The first
+picture it is asked for is coded twice, once to measure the clip. Key frames are finer than its plan says, for what they have lasts where the scene stands still. Through CBR's buffer a picture that is too
+large is coded again, coarser, and at the last index still too large it is not coded at all: a byte says that the last picture is shown again, and one that was to be coded ahead of its turn is left out. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
+interval's) is larger than what it holds. `vp9_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
+
+**What it does not do** yet: segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
 space is written as unknown. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
 not take: another depth, format or size than it should have, a sample above 255. A first picture of more than 2^28 samples is
 `DR_ERR_OVERSIZE` and stops it, as every failure while a picture is coded does.

@@ -278,6 +278,7 @@ def tdiv(a, b):
 class Controller:
     qtop = 255                  # the last index there is
     trial = None                # the frame coded once to measure the clip: (index, bits)
+    spare = 0                   # what a frame ahead of its turn leaves of CBR's buffer (0.11.8)
 
     def __init__(self, ac, bd, w, h, bps, fps_num, fps_den, qmin=1, qmax=255, left=0, mode=VBR, buf_ms=BUFMS0,
                  init_ms=INITMS0, floor=0, keyint=0):
@@ -320,9 +321,9 @@ class Controller:
         """the family's: C, B (per frame type), S0, KI, the step an inter frame may take; AV1's here"""
         return MODEL_C, MODEL_B, MODEL_S0, MODEL_KI, STEP_MAX
 
-    def room(self):
-        """what the next picture may take: CBR's fullness, the format's limit, the lesser of both; None for neither"""
-        rooms = [r for r in (self.fullness() if self.mode == CBR else None, self.limit) if r is not None]
+    def room(self, t=INTER):
+        """what the next picture, of type t, may take: CBR's fullness, the format's limit, the lesser of both; None for neither"""
+        rooms = [r for r in (self.fullness() - self.spare * (t == AHEAD) if self.mode == CBR else None, self.limit) if r is not None]
         return min(rooms) if rooms else None
 
     def shape(self, t, L):
@@ -342,6 +343,8 @@ class Controller:
             if self.mode == CBR:
                 w = self.buf_bits() // self.bpt
             w = max(w, WIN_MIN)
+        else:                   # (0.11.8: of a clip whose length is told at most four seconds)
+            w = min(w, max(4 * self.fpsn // self.fpsd, WIN_MIN))
         return min(w, WIN_MAX)
 
     def window_keys(self, t, w):
@@ -393,9 +396,9 @@ class Controller:
             under = budget - tot(q)
             if under >= 0 and tot(q - 1) - budget < under:
                 q -= 1
-        if self.room() is not None:
+        if self.room(t) is not None:
             # the hard limit: the frame predicted at most half of what it may take, past the clamp to the range's top
-            cap = tdiv(self.room(), 2)
+            cap = tdiv(self.room(t), 2)
             while q < self.qmax and self.bits(t, self.own(t, q), lnpix) > cap:
                 q += 1
         return q
@@ -404,7 +407,7 @@ class Controller:
         """THE RECODE (CBR, bite 5): q to keep an attempt of bits bits at q (the buffer holds it, or q is the range's
         top), else the smallest qindex above q whose prediction from the attempt — log2( bits ) moved along the model's
         shape — is at most half the fullness, the range's top at most."""
-        full = self.room()
+        full = self.room(t)
         qmax = self.qmax if qmax is None else qmax
         if full is None or bits <= full or q >= qmax:
             return q
@@ -489,6 +492,8 @@ class Controller:
             there = scene(q)
             if there is not None:
                 m = self.measure(KEY, q, there)
+                if not self.n[KEY] + self.n[INTER]:
+                    self.trial = (q, there)
                 self.n, self.S[:2], t = [0, 0, 0], [m, m + self.ki], KEY
                 self.follow()
                 plan = self.pick(t)
@@ -509,7 +514,7 @@ class Controller:
             bits = attempt(q, False)
         self.learn(t, q, bits)
         top, gave, bare = self.qmax, [], False
-        while self.room() is not None and bits > self.room():
+        while self.room(t) is not None and bits > self.room(t):
             if q == top:
                 if sure:
                     break

@@ -757,7 +757,7 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
             pass
         try:
             own = sum(not m.ref for row in s.mbs for m in row)
-            if not key and 'qs' not in k and k['decide'] & SCENE and (16 * own >= 15 * s.cols * s.rows) != (n in k.get('tried', ())):
+            if not key and ('qs' not in k or n in k.get('once', ())) and k['decide'] & SCENE and (16 * own >= 15 * s.cols * s.rows) != (n in k.get('tried', ())):
                 raise Wrong('%d macroblocks of %d are intra, and it was %stried as a key frame' % (own, s.cols * s.rows, '' if n in k.get('tried', ()) else 'not '))
             if n in k.get('bares', ()):
                 g.nothing(s)
@@ -778,8 +778,8 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
 
 
 def tried(said, sets, stream, recon, yuv, w, h):
-    """the driver's lines SCENE: ( the frames that became key frames, those that were tried ), each held to what it says: the one that costs less, which at a
-    fixed index costs what it is said to, by its bytes and, where the picture is whole macroblocks, its squared error; or Wrong"""
+    """the driver's lines SCENE: ( the frames that became key frames, those that were tried ), each held to what it says: the one that costs less, unless it fitted
+    nowhere (bares), which at a fixed index costs what it is said to, by its bytes and, where the picture is whole macroblocks, its squared error; or Wrong"""
     lines, k = [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith('SCENE ')], dict(DEFAULTS, **sets)
     if lines and not (k['decide'] & SCENE and k['decide'] & P):
         raise Wrong('a scene that nobody asked for')
@@ -787,7 +787,7 @@ def tried(said, sets, stream, recon, yuv, w, h):
     for n, is_key, inter, key, q, bits in lines:
         if is_key and key >= inter:
             raise Wrong('frame %d is a key frame for a scene, which costs %d and not %d' % (n, key, inter))
-        if 'qs' not in k and is_key != (key < inter):
+        if is_key != (key < inter) and not ('qs' in k and n in k.get('bares', ())):
             raise Wrong('frame %d is no key frame for a scene, which costs %d and not %d' % (n, key, inter))
         if 'qs' not in k:
             if is_key and bits != 8 * len(frames[n]):

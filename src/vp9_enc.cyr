@@ -80,8 +80,10 @@ enum Vp9EncConst {
     VP9ENC_RC_CBR   = 2;                      # through vp9_encoder_set_buffer's buffer, which never runs dry,
     VP9ENC_RC_CQ    = 3;                      # or never below the encoder's index, whatever is left
     VP9ENC_KEY_FINE   = 43691;                # with a target: how much finer a key frame is, log2 of the step, Q16
-    VP9ENC_AHEAD_FINE = 32768;                # how much finer a frame ahead of its turn is, where the controller says:
+    VP9ENC_AHEAD_FINE = 49152;                # how much finer a frame ahead of its turn is, where the controller says:
     # the log2 of the step, Q16
+    VP9ENC_SPARE    = 88;                     # the bits that it leaves of the buffer: what the picture that is shown
+    # with it takes at least, VP9ENC_AGAIN's byte and the 10 that a superframe's index may have (Annex B)
     VP9ENC_AGAIN    = 0x88;                   # a frame that shows slot 0 again (6.2): frame_marker 2, two zeros of the
     # profile, show_existing_frame 1, and the slot in three bits
 }
@@ -144,7 +146,13 @@ enum Vp9Enc {
     VP9E_SCENEJ = 792;    # frame, and as a key frame,
     VP9E_SCENEQ = 808;    # ...at which index, and how many bits it took as a key frame
     VP9E_SCENEB = 816;
-    VP9E_SIZE   = 824;
+    # the lookahead (src/vp9_look.cyr)
+    VP9E_LOOK   = 824;    # how many pictures make a group, 0: none is held back,
+    VP9E_HOLD   = 832;    # as many of them [ VP9E_LOOK ], a DrFrame and whether it has to be a key frame, i64 each,
+    VP9E_HEAD   = 840;    # which one is the first,
+    VP9E_HELD   = 848;    # how many there are,
+    VP9E_GROUP  = 856;    # and how many pictures of the group are still to be coded
+    VP9E_SIZE   = 864;
 }
 # The scratch of the search
 enum Vp9EncScr {
@@ -1585,6 +1593,7 @@ fn vp9_encoder_new(q, decide, out_err): i64 {
     dr_persist_end();
     if ((load64(e + VP9E_MARK) == 0) || (load64(e + VP9E_RCS) == 0)) { return 0; }
     dr_rc_set_fine(load64(e + VP9E_RCS), DRRC_AHEAD, VP9ENC_AHEAD_FINE);
+    dr_rc_set_spare(load64(e + VP9E_RCS), VP9ENC_SPARE);
     vp9_encoder_set_q(e, q);               # (the controller's floor too: VP9ENC_RC_CQ)
     vp9_encoder_set_key_interval(e, 0);    # (without VP9ENC_DECIDE_P the plan has key frames alone)
     if ((load64(e + VP9E_ARENA) == 0) || (load64(e + VP9E_DEC) == 0) || (load64(e + VP9E_WHOLE) == 0)) { return 0; }
@@ -1698,7 +1707,7 @@ fn vp9_encoder_set_key_interval(e, n): i64 {
     dr_rc_set_key_fine(load64(e + VP9E_RCS), VP9ENC_KEY_FINE, n);
     return dr_rc_set_keyint(load64(e + VP9E_RCS), n);   # (the plan counts the key frames to come)
 }
-# The next frame is a key frame
+# The next frame is a key frame; of an encoder that looks ahead, that of the next picture handed in
 fn vp9_encoder_force_key(e): i64 {
     if (e == 0) { return DR_ERR_BOUNDS; }
     store64(e + VP9E_FORCE, 1);
@@ -1840,20 +1849,34 @@ fn vp9_enc_gave(e): i64 {
     }
     return 0;
 }
+# Whether src is a picture for an encoder that has coded one
+fn vp9_enc_fits(e, src): i64 {
+    if (vp9_enc_takes(src) == 0) { return 0; }
+    if (load64(e + VP9E_W) == 0) { return 1; }
+    return (dr_frame_width(src) == load64(e + VP9E_W)) && (dr_frame_height(src) == load64(e + VP9E_H));
+}
 # The picture src as the next frame: its bytes, *out_len of them, and what a decoder makes of them, a DrFrame of the
 # picture's size, at *out_recon (0 for out_recon: not wanted). Both are valid until the next call. 0 on an error, at
 # *out_err: DR_ERR_BOUNDS for a picture it does not take (three planes of 8 bits, 4:2:0, at most 65536 samples a side,
 # all of the first one's size), and nothing has changed; DR_ERR_OOM, or DR_ERR_OVERSIZE for a picture or a tile that is
 # too large, which stay. The reconstruction is only to be read.
+# An encoder that looks ahead (vp9_encoder_set_lookahead) keeps a copy of src and gives the frame of a picture that was
+# handed in before it: 0 and DR_OK as long as it only holds back. src 0 is then the end of what there is: each such call
+# gives the next of those that are left, and 0 and DR_OK when there is none
 fn vp9_encoder_encode(e, src, out_len, out_recon, out_err): i64 {
-    return vp9_encoder_encode_ahead(e, src, 0, 1, out_len, out_recon, out_err);
+    if (e != 0) { if (load64(e + VP9E_LOOK) != 0) { return vp9_look_encode(e, src, out_len, out_recon, out_err); } }
+    return vp9_enc_next(e, src, 0, 1, out_len, out_recon, out_err);
 }
 # The same, with a picture that is shown later, n pictures behind src: it is coded first and hidden, so that this one
 # and those until then may be predicted from it as from the past ones; the two are one chunk, a superframe (Annex B).
 # When its turn comes it is handed in as src, like every other, and is little more than a reference to it. later 0:
 # none. Nor is it coded where src is a key frame, or where fewer than three pictures may be referred to:
-# vp9_encoder_last_ahead says so
+# vp9_encoder_last_ahead says so. DR_ERR_BOUNDS of an encoder that looks ahead by itself
 fn vp9_encoder_encode_ahead(e, src, later, n, out_len, out_recon, out_err): i64 {
+    if (e != 0) { if (load64(e + VP9E_LOOK) != 0) { src = 0; } }
+    return vp9_enc_next(e, src, later, n, out_len, out_recon, out_err);
+}
+fn vp9_enc_next(e, src, later, n, out_len, out_recon, out_err): i64 {
     store64(out_len, 0);
     if (out_recon != 0) { store64(out_recon, 0); }
     store64(out_err, DR_ERR_BOUNDS);
@@ -1861,10 +1884,9 @@ fn vp9_encoder_encode_ahead(e, src, later, n, out_len, out_recon, out_err): i64 
     store64(out_err, load64(e + VP9E_ERR));
     if (load64(e + VP9E_ERR) != DR_OK) { return 0; }
     store64(out_err, DR_ERR_BOUNDS);
-    if (vp9_enc_takes(src) == 0) { return 0; }
+    if (vp9_enc_fits(e, src) == 0) { return 0; }
     var wide = dr_frame_width(src);
     var high = dr_frame_height(src);
-    if ((load64(e + VP9E_W) != 0) && ((wide != load64(e + VP9E_W)) || (high != load64(e + VP9E_H)))) { return 0; }
     if (later != 0) {
         if ((n < 1) || (vp9_enc_takes(later) == 0)) { return 0; }
         if ((dr_frame_width(later) != wide) || (dr_frame_height(later) != high)) { return 0; }

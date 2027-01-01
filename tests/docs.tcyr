@@ -1,6 +1,6 @@
 # tests/docs.tcyr — what the documents tell a caller to do, done (0.9.8).
 #
-# Two pages hold code a consumer copies: docs/guides/getting-started.md (its walkthroughs) and docs/api.md (the nine
+# Two pages hold code a consumer copies: docs/guides/getting-started.md (its walkthroughs) and docs/api.md (the ten
 # loops that decode and encode AV1, H.264, VP8 and VP9, and decode H.265). Code in a page is compiled by nobody: the
 # guide's H.264 walkthrough left the NAL unit's header byte in the SPS it parsed, and a caller who followed it got a
 # wrong size and no error.
@@ -203,6 +203,9 @@ fn doc_vp8_decode(file, file_len): i64 {
 fn doc_vp8_encode(pictures: *i64, count): i64 {
     var err = 0;
     var enc = vp8_encoder_new(40, VP8ENC_DECIDE_ALL, &err);  # index 40 of 0 to 127, every decision
+    vp8_encoder_set_bitrate(enc, 1500000);                   # a target: leave these lines out for a fixed index
+    vp8_encoder_set_rc(enc, VP8ENC_RC_VBR);
+    vp8_encoder_set_frames_left(enc, count);                 # where it is known
     vp8_encoder_set_key_interval(enc, 150);
     var k = 0;                                               # pictures: an array of count DrFrames (i64)
     while (k < count) {
@@ -229,6 +232,9 @@ fn doc_vp9_decode(file, file_len): i64 {
 fn doc_vp9_encode(pictures: *i64, count): i64 {
     var err = 0;
     var enc = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);  # index 80 of 0 to 255, every decision
+    vp9_encoder_set_bitrate(enc, 1500000);                   # a target: leave these lines out for a fixed index
+    vp9_encoder_set_rc(enc, VP9ENC_RC_VBR);
+    vp9_encoder_set_frames_left(enc, count);                 # where it is known
     vp9_encoder_set_tiles(enc, 2, 0);                        # four tiles across, where the picture is wide enough
     var k = 0;                                               # pictures: an array of count DrFrames (i64)
     while (k < count) {
@@ -236,6 +242,22 @@ fn doc_vp9_encode(pictures: *i64, count): i64 {
         var frame = vp9_encoder_encode(enc, pictures[k], &frame_len, &recon, &err);
         if (frame == 0) { break; }                           # err says why; a failure while coding is sticky
         write_frame(frame, frame_len);                       # frame and recon are valid until the next call
+        k = k + 1;
+    }
+    return err;
+}
+fn doc_vp9_look(pictures: *i64, count): i64 {
+    var err = 0;
+    var enc = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &err);
+    vp9_encoder_set_lookahead(enc, 8);                       # before the first picture
+    var k = 0;
+    while (err == DR_OK) {
+        var src = 0;                                         # 0 where there are no more: it gives what it still holds
+        if (k < count) { src = pictures[k]; }
+        var frame_len = 0; var recon = 0;
+        var frame = vp9_encoder_encode(enc, src, &frame_len, &recon, &err);
+        if (frame != 0) { write_frame(frame, frame_len); }   # recon is the picture of this frame, not src's
+        elif (k >= count) { break; }                         # all are out
         k = k + 1;
     }
     return err;
@@ -318,7 +340,7 @@ fn test_blocks() {
     Doc_SrcN = doc_squeeze(raw, file_read_all("tests/docs.tcyr", raw, DOC_FILE), Doc_Src);
     assert_gt(Doc_SrcN, 10000, "this file read");
     assert_eq(doc_blocks("docs/guides/getting-started.md"), 3, "the guide's walkthroughs");
-    assert_eq(doc_blocks("docs/api.md"), 9, "the api's nine loops");
+    assert_eq(doc_blocks("docs/api.md"), 10, "the api's ten loops");
     assert_eq(Doc_Missing, 0, "every block of the pages is the code this file runs");
     return 0;
 }
@@ -710,6 +732,9 @@ fn test_api_loops() {
     assert_eq(doc_vp8_decode(f, n), DR_OK, "its file decodes");
     d = Doc_D;
     enc = vp8_encoder_new(40, VP8ENC_DECIDE_ALL, &e);
+    vp8_encoder_set_bitrate(enc, 1500000);
+    vp8_encoder_set_rc(enc, VP8ENC_RC_VBR);
+    vp8_encoder_set_frames_left(enc, 3);
     vp8_encoder_set_key_interval(enc, 150);
     doc_start();
     k = 0;
@@ -724,11 +749,22 @@ fn test_api_loops() {
     assert_eq(doc_vp9_decode(f, n), DR_OK, "its file decodes");
     d = Doc_D;
     enc = vp9_encoder_new(80, VP9ENC_DECIDE_ALL, &e);
+    vp9_encoder_set_bitrate(enc, 1500000);
+    vp9_encoder_set_rc(enc, VP9ENC_RC_VBR);
+    vp9_encoder_set_frames_left(enc, 3);
     vp9_encoder_set_tiles(enc, 2, 0);
     doc_start();
     k = 0;
     while (k < 3) { vp9_encoder_encode(enc, load64(pics + (k * 8)), &n, &recon, &e); consume(recon); k = k + 1; }
     assert((Doc_Pics == 3) && (Doc_D == d), "to the encoder's three reconstructions");
+    Doc_Ivf = dr_ivf_writer_init(DR_FOURCC_VP90, 32, 16, 1, 30);
+    Doc_Units = 0;
+    assert_eq(doc_vp9_look(pics, 3), DR_OK, "the loop of an encoder that looks ahead");
+    assert_eq(Doc_Units, 3, "gives all three frames, though a group would have eight");
+    f = dr_ivf_writer_finish(Doc_Ivf, &n);
+    doc_start();
+    assert_eq(doc_vp9_decode(f, n), DR_OK, "and its file decodes,");
+    assert_eq(Doc_Pics, 3, "...to three pictures");
     return 0;
 }
 

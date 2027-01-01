@@ -1,0 +1,438 @@
+# tests/vp9_look.tcyr — VP9: the encoder's lookahead (0.11.8: src/vp9_look.cyr).
+#
+# What it holds back and when it gives it; and that its streams are, byte for byte, those of an encoder that is told
+# which pictures to code ahead of their turn, the groups written out by hand: of full length, at the end, before key
+# frames at an interval and asked for, behind a key frame that a scene made, and none where the light changes. What a
+# change of light is, at each of its limits; what is refused; memory and every failed allocation. Whether other decoders
+# make the same pictures of it, and whether the second encoder in Python comes to the same groups, is for `make
+# conformance-vp9` (enc, rate).
+include "src/main.cyr"
+
+var W = 64;      # (sixteen blocks of 16x16: as few as can say that the light changes)
+var H = 64;
+enum Settings { DECIDE = 104; }   # VP9ENC_DECIDE_P, _LOOP and _Y
+var Pics = 0;     # the pictures of the clip at work, i64
+var Cut = 1000;   # from this picture on another scene
+var Light = 0;    # by how much each picture is lighter than the one before,
+var Jump = 1000;  # and from which one on ten levels more
+var Bright = 0;   # 1: the other scene is lighter all over
+var Dec = 0;
+var Bad = 0;
+
+fn texture(f, k): i64 {
+    var p = 0;
+    while (p < 3) {
+        var s = p > 0;
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var a = x + ((2 * k) >> s);
+                var b = y + (k >> s);
+                var v = 60 + ((((a * 7) + (b * 13)) ^ (a * b)) & 31) + (((a >> 2) & 3) * 12) + (((b >> 3) & 1) * 20);
+                v = v + (((Light * k) + ((k >= Jump) * 10)) * (1 - s));
+                # (lighter than before in some blocks and darker in others)
+                if (k >= Cut) { v = ((((x * 7919) ^ (y * 104729)) >> 3) & 127) + (((x >> 4) & 1) * 100); }
+                if ((k >= Cut) && Bright) { v = 150 + ((x * 3) & 63) + (y & 7); }
+                dr_frame_set(f, p, x, y, v & 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+# a clip of n pictures at Pics
+fn clip(n): i64 {
+    var k = 0;
+    while (k < n) { texture(load64(Pics + (k * 8)), k); k = k + 1; }
+    return 0;
+}
+fn same_picture(a, b): i64 {
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+fn made(decide): i64 {
+    var err = 0;
+    return vp9_encoder_new(90, decide, &err);
+}
+
+# n pictures through the encoder e, which looks ahead by groups of `look`, and through f, which is told: groups says a
+# digit for each picture, how many behind it is the one that is coded ahead with it, 0 for none, or k: a key frame that
+# both are asked for, or s: one that e has to find for itself. How many frames are the same, each coming when it should
+fn twins(e, f, look, n, groups: cstring): i64 {
+    vp9_decoder_reset(Dec);
+    if (vp9_encoder_set_lookahead(e, look) != DR_OK) { return 0 - 1; }
+    var good = 0;
+    var out_k = 0;     # the picture whose frame comes next, and the next to be handed in
+    var in_k = 0;
+    while (out_k < n) {
+        var len = 0;
+        var err = 0;
+        var rec = 0;
+        var out = 0;
+        var more = in_k < n;
+        if (more) {
+            if (load8(groups + in_k) == 107) { vp9_encoder_force_key(e); }
+            out = vp9_encoder_encode(e, load64(Pics + (in_k * 8)), &len, &rec, &err);
+            in_k = in_k + 1;
+        } else { out = vp9_encoder_encode(e, 0, &len, &rec, &err); }
+        if (err != DR_OK) { return 0 - 1000 - err; }
+        # the first picture comes at once, and then none until as many are held as a group has, or there are no more
+        var held = in_k - out_k - (out != 0);
+        if (vp9_encoder_held(e) != held) { Bad = Bad + 1; }
+        if (out == 0) {
+            if ((len != 0) || (rec != 0) || (more == 0) || (in_k == 1) || (held >= look)) { return 0 - 2; }
+            continue;
+        }
+        if (more && (in_k > 1) && (held != (look - 1))) { Bad = Bad + 1; }
+        var flen = 0;
+        var frec = 0;
+        var later = 0;
+        var many = load8(groups + out_k) - 48;
+        if (many > 9) { vp9_encoder_force_key(f); many = 0; }
+        if (many > 0) { later = load64(Pics + ((out_k + many) * 8)); }
+        var told = vp9_encoder_encode_ahead(f, load64(Pics + (out_k * 8)), later, many, &flen, &frec, &err);
+        good = good + ((len == flen) && memeq(out, told, len) && same_picture(rec, frec));
+        if (vp9_encoder_last_ahead(e) != (many > 0)) { Bad = Bad + 1; }
+        var pic = vp9_decoder_decode(Dec, out, len, &err);
+        if (pic == 0) { Bad = Bad + 1; } elif (same_picture(pic, rec) == 0) { Bad = Bad + 1; }
+        out_k = out_k + 1;
+    }
+    var len = 7;
+    var err = 7;
+    if ((vp9_encoder_encode(e, 0, &len, 0, &err) != 0) || (len != 0) || (err != DR_OK)) { Bad = Bad + 1; }
+    return good;
+}
+fn both(look, n, groups: cstring, what: cstring): i64 {
+    return assert_eq(twins(made(DECIDE), made(DECIDE), look, n, groups), n, what);
+}
+
+fn groups(): i64 {
+    test_group("groups");
+    clip(20);
+    both(4, 11, "03000300000", "two of four, and two pictures left over");
+    both(4, 12, "030003000200", "three left over are a group");
+    both(8, 6, "040000", "fewer pictures than a group has");
+    both(3, 2, "00", "one behind the first");
+    both(16, 1, "0", "one alone");
+    # a key frame that is asked for ends a group, and the next begins behind it
+    both(5, 14, "040000200k3000", "one in the middle of a group");
+    both(4, 9, "k3000k200", "the first, which is one; and where a group ends");
+    both(4, 7, "000k200", "before there could be a group; and a short one");
+    both(4, 8, "00k30000", "...right behind the first picture that is held");
+    # those of an interval
+    var e = made(DECIDE);
+    var f = made(DECIDE);
+    vp9_encoder_set_key_interval(e, 7);
+    vp9_encoder_set_key_interval(f, 7);
+    assert_eq(twins(e, f, 4, 18, "030000003000000200"), 18, "one every seven: four pictures and two between them");
+    # fewer than three pictures to refer to, or key frames alone: none ahead
+    e = made(DECIDE);
+    f = made(DECIDE);
+    vp9_encoder_set_refs(e, 2);
+    vp9_encoder_set_refs(f, 2);
+    assert_eq(twins(e, f, 4, 6, "000000"), 6, "two references");
+    assert_eq(twins(made(40), made(40), 4, 6, "000000"), 6, "key frames alone");
+    # three from the fourth picture on: the next group begins there
+    e = made(DECIDE);
+    vp9_encoder_set_refs(e, 2);
+    vp9_encoder_set_lookahead(e, 3);
+    var k = 0;
+    var where = 0;
+    while (k < 11) {
+        var len = 0;
+        var err = 0;
+        if (vp9_encoder_count(e) == 3) { vp9_encoder_set_refs(e, 3); }
+        vp9_encoder_encode(e, load64(Pics + (k * 8)), &len, 0, &err);
+        if (len != 0) { where = (where * 10) + vp9_encoder_last_ahead(e); }
+        k = k + 1;
+    }
+    assert_eq(where, 100100, "two references for three pictures, then three: two groups, of pictures 3 and 6");
+    # with a target, whose plan counts the pictures ahead
+    e = made(DECIDE);
+    f = made(DECIDE);
+    vp9_encoder_set_bitrate(e, 200000);
+    vp9_encoder_set_bitrate(f, 200000);
+    vp9_encoder_set_rc(e, VP9ENC_RC_VBR);
+    vp9_encoder_set_rc(f, VP9ENC_RC_VBR);
+    vp9_encoder_set_frames_left(e, 14);
+    vp9_encoder_set_frames_left(f, 14);
+    assert_eq(twins(e, f, 4, 14, "03000300030000"), 14, "...the same with a target");
+    # the source may be the picture that the last call returned
+    e = made(DECIDE);
+    f = made(DECIDE);
+    vp9_encoder_set_lookahead(e, 3);
+    var src = load64(Pics);
+    k = 0;
+    var odd = 0;
+    while (k < 7) {
+        var len = 0;
+        var rec = 0;
+        var err = 0;
+        var out = vp9_encoder_encode(e, src, &len, &rec, &err);
+        src = load64(Pics + (k * 8));
+        if (out != 0) {
+            odd = odd + (dr_frame_copy(load64(Pics + 152), rec) != DR_OK);
+            src = rec;
+        }
+        k = k + 1;
+    }
+    assert_eq(odd + vp9_encoder_err(e), 0, "a reconstruction is taken before it is gone");
+    return 0;
+}
+
+# A scene that begins within a group: where a picture of it is ahead already there is no key frame; where none is, its
+# first picture is one, the next group begins behind that, and so does the interval
+fn scenes(): i64 {
+    test_group("scenes and light");
+    Light = 3;
+    Cut = 7;
+    clip(13);
+    var scene = DECIDE + VP9ENC_DECIDE_SCENE;
+    assert_eq(twins(made(scene), made(DECIDE), 5, 13, "0000004000000"), 13, "light that changes, and then a scene");
+    Light = 0;
+    Cut = 6;
+    clip(13);
+    var e = made(scene + 1);                       # (VP9ENC_DECIDE_PART, without which the key frame costs more)
+    var f = made(DECIDE + 1);
+    vp9_encoder_set_q(e, 40);
+    vp9_encoder_set_q(f, 40);
+    vp9_encoder_set_key_interval(e, 7);
+    vp9_encoder_set_key_interval(f, 7);
+    assert_eq(twins(e, f, 4, 13, "030000s300000"), 13, "a key frame one picture before its time");
+    # ...and within a group that has none ahead, for the other scene is lighter
+    Cut = 7;
+    Bright = 1;
+    clip(13);
+    e = made(scene + 1);
+    f = made(DECIDE + 1);
+    vp9_encoder_set_q(e, 40);
+    vp9_encoder_set_q(f, 40);
+    assert_eq(twins(e, f, 5, 13, "0400000s40000"), 13, "the next group begins behind the key frame");
+    Bright = 0;
+    Light = 3;
+    Cut = 1000;
+    clip(13);
+    both(4, 13, "0000000000000", "where the light changes none is ahead");
+    Light = 1;
+    clip(7);
+    both(3, 7, "0200200", "...but by two levels over a group it does not");
+    Light = 0;
+    Jump = 2;
+    clip(9);
+    both(4, 9, "000003000", "light that jumps behind a group's first picture");
+    Jump = 4;
+    clip(9);
+    both(4, 9, "000003000", "...and at its last");
+    Jump = 1000;
+    return 0;
+}
+# pictures of w x h: a of 100, b of 100 and `up` more, but for `some` of its blocks of 16x16, the first ones, which are
+# `other` more
+fn light_of(w, h, up, some, other): i64 {
+    var err = 0;
+    var a = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    var b = dr_frame_new(w, h, 3, 1, 1, 8, 0, &err);
+    var y = 0;
+    while (y < h) {
+        var x = 0;
+        while (x < w) {
+            var is = (((y >> 4) * (w >> 4)) + (x >> 4)) < some;
+            dr_frame_set(a, 0, x, y, 100 + ((x ^ y) & 7));
+            dr_frame_set(b, 0, x, y, 100 + ((x ^ y) & 7) + (is * other) + ((1 - is) * up));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return vp9_look_light(a, b) + (10 * vp9_look_light(b, a));
+}
+fn lights(): i64 {
+    test_group("what a change of light is");
+    assert_eq(light_of(64, 64, 4, 0, 0), 11, "four levels, in one direction or the other");
+    assert_eq(light_of(64, 64, 3, 0, 0), 0, "three are none");
+    assert_eq(light_of(64, 64, 5, 2, 0), 11, "fourteen blocks of sixteen");
+    assert_eq(light_of(64, 64, 5, 3, 0), 0, "...and not thirteen, however much the mean changes");
+    assert_eq(light_of(64, 64, 9, 3, 0), 0, "...by seven levels");
+    assert_eq(light_of(64, 64, 6, 4, 2), 0, "a block that changes by two stays");
+    assert_eq(light_of(64, 64, 6, 4, 3), 11, "...and by three does not");
+    assert_eq(light_of(64, 64, 9, 2, 0 - 31), 11, "two go the other way, and the mean by four");
+    assert_eq(light_of(64, 64, 9, 2, 0 - 32), 0, "...by less than that");
+    assert_eq(light_of(64, 64, 60, 8, 0 - 60), 0, "half of them up and half of them down");
+    assert_eq(light_of(63, 64, 50, 0, 0), 0, "twelve whole blocks are too few to say");
+    assert_eq(light_of(79, 79, 5, 2, 0), 11, "what is no whole block is not looked at,");
+    assert_eq(light_of(79, 79, 5, 3, 0), 0, "...and counts for nothing");
+    assert_eq(light_of(160, 80, 4, 0, 0), 11, "a wider picture");
+    assert_eq(light_of(160, 80, 5, 6, 0), 11, "...of fifty blocks forty-four");
+    assert_eq(light_of(160, 80, 5, 7, 0), 0, "...and not forty-three");
+    return 0;
+}
+
+fn refusals(): i64 {
+    test_group("what it refuses");
+    var err = 0;
+    var len = 0;
+    var e = made(DECIDE);
+    var no = vp9_encoder_set_lookahead(0, 8) + vp9_encoder_set_lookahead(e, 0 - 1) + vp9_encoder_set_lookahead(e, 1);
+    no = no + vp9_encoder_set_lookahead(e, 2) + vp9_encoder_set_lookahead(e, 17);
+    assert_eq(no, 5 * DR_ERR_BOUNDS, "no encoder, and groups of fewer than three or more than sixteen");
+    assert_eq(load64(e + VP9E_LOOK), 0, "...leave it as it was");
+    assert_eq(vp9_encoder_set_lookahead(e, 3) + vp9_encoder_set_lookahead(e, 16) + vp9_encoder_set_lookahead(e, 0),
+      DR_OK, "three and sixteen are groups, and none is none");
+    assert_eq(vp9_encoder_encode(e, 0, &len, 0, &err) + err, DR_ERR_BOUNDS, "without one no picture is a mistake");
+    assert_eq(vp9_encoder_held(0) + vp9_encoder_held(e), 0, "none is held");
+    vp9_encoder_set_lookahead(e, 4);
+    assert_eq(vp9_encoder_encode(e, 0, &len, 0, &err) + err, DR_OK, "with one it is the end, here before the first");
+    clip(6);
+    vp9_encoder_encode(e, load64(Pics), &len, 0, &err);
+    assert_gt(len, 0, "the first picture comes at once");
+    assert_eq(vp9_encoder_set_lookahead(e, 8), DR_ERR_BOUNDS, "behind it no other group");
+    vp9_encoder_encode(e, load64(Pics + 8), &len, 0, &err);
+    assert_eq((len * 100) + err + vp9_encoder_held(e), 1, "the second is held");
+    var small = dr_frame_new(W - 1, H, 3, 1, 1, 8, 0, &err);
+    vp9_encoder_encode(e, small, &len, 0, &err);
+    assert_eq(err, DR_ERR_BOUNDS, "a picture of another size");
+    dr_frame_set(load64(Pics + 16), 0, 3, 3, 256);
+    vp9_encoder_encode(e, load64(Pics + 16), &len, 0, &err);
+    assert_eq(err, DR_ERR_BOUNDS, "one with a sample of 256");
+    vp9_encoder_encode_ahead(e, load64(Pics + 24), load64(Pics + 32), 1, &len, 0, &err);
+    assert_eq(err, DR_ERR_BOUNDS, "one ahead of its turn, which is the encoder's to choose");
+    vp9_encoder_encode_ahead(e, load64(Pics + 24), 0, 1, &len, 0, &err);
+    assert_eq(err, DR_ERR_BOUNDS, "...nor any by that way");
+    assert_eq(vp9_encoder_held(e) + vp9_encoder_err(e), 1, "none of them is taken, and nothing has stopped it");
+    vp9_encoder_encode(e, 0, &len, 0, &err);
+    assert_gt(len, 0, "...so the second still comes");
+    return assert_eq(vp9_encoder_count(e), 2, "two pictures");
+}
+
+# A key frame asked for while there is nothing to hand in is that of the next picture handed in, none of those held
+fn asked(): i64 {
+    test_group("a key frame for later");
+    clip(6);
+    var e = made(DECIDE);
+    vp9_encoder_set_lookahead(e, 4);
+    var k = 0;
+    var keys = 0;
+    while (k < 9) {
+        var len = 0;
+        var err = 0;
+        var src = 0;
+        if (k < 4) { src = load64(Pics + (k * 8)); }
+        if (k == 7) { src = load64(Pics + 32); }
+        if (k == 5) { vp9_encoder_force_key(e); }
+        vp9_encoder_encode(e, src, &len, 0, &err);
+        if (len != 0) { keys = (keys * 10) + 1 + vp9_encoder_last_key(e); }
+        k = k + 1;
+    }
+    return assert_eq(keys, 21112, "the fifth picture, which comes behind all that were held");
+}
+
+fn oom_op(how): i64 {
+    var err = 0;
+    var e = vp9_encoder_new(60, VP9ENC_DECIDE_P, &err);
+    if (e == 0) { return err; }
+    vp9_encoder_set_lookahead(e, 3);
+    var k = 0;
+    while (k < 5) {
+        var len = 0;
+        var rec = 0;
+        var src = 0;
+        if (k < 4) { src = load64(Pics + (k * 8)); }
+        if ((vp9_encoder_encode(e, src, &len, &rec, &err) == 0) && (err != DR_OK)) {
+            if ((len != 0) || (rec != 0) || (vp9_encoder_err(e) != err)) { return 0 - 1; }
+            if (vp9_encoder_encode(e, src, &len, &rec, &k) != 0) { return 0 - 2; }
+            return k;
+        }
+        k = k + 1;
+    }
+    return DR_OK;
+}
+fn memory(): i64 {
+    test_group("memory");
+    clip(20);
+    var e = made(DECIDE);
+    vp9_encoder_set_lookahead(e, 4);
+    var before = dr_alloc_global_bytes();
+    var kept = 0;
+    var k = 0;
+    while (k < 30) {
+        var len = 0;
+        var err = 0;
+        if (k == 1) { before = dr_alloc_global_bytes(); }
+        vp9_encoder_encode(e, load64(Pics + ((k % 20) * 8)), &len, 0, &err);
+        if (k == 1) { before = dr_alloc_global_bytes() - before; }
+        if (k == 18) { kept = dr_alloc_global_bytes(); }
+        k = k + 1;
+    }
+    assert_eq(dr_alloc_global_bytes(), kept, "behind the eighteenth picture nothing is taken");
+    assert_lte(before, (4 * ((W * H * 3) + 1024)) + 64, "what it holds is four pictures, of three bytes a sample");
+    assert_gte(before, 4 * W * H * 3, "...as soon as the second comes");
+    # what it holds lives where the encoder does, wherever a call is made, and a call leaves that as it was
+    var e1 = made(DECIDE);
+    var e2 = made(DECIDE);
+    vp9_encoder_set_lookahead(e1, 4);
+    vp9_encoder_set_lookahead(e2, 4);
+    var al = arena_allocator(1 << 20);
+    var same = 0;
+    k = 0;
+    while (k < 9) {
+        var l1 = 0;
+        var l2 = 0;
+        var err = 0;
+        var src = 0;
+        if (k < 6) { src = load64(Pics + (k * 8)); }
+        alloc_push(al);
+        var home = dr_alloc_home();
+        var o1 = vp9_encoder_encode(e1, src, &l1, 0, &err);
+        same = same + (dr_alloc_home() == home);
+        arena_reset(allocator_state(al));
+        dr_fill(alloc(1 << 19), 0xA5, 1 << 19);
+        arena_reset(allocator_state(al));
+        alloc_pop();
+        var o2 = vp9_encoder_encode(e2, src, &l2, 0, &err);
+        same = same + ((l1 == l2) && memeq(o1, o2, l1));
+        k = k + 1;
+    }
+    assert_eq(same + vp9_encoder_count(e1), 9 + 9 + 6, "...also where the caller uses that memory again");
+    var n = 0;
+    assert_eq(dr_alloc_sweep(&oom_op, 0, &n), 0, "every failure of an allocation is DR_ERR_OOM, and stays");
+    return assert_gt(n, 40, "...over four pictures, of which three are held");
+}
+
+fn main() {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    var err = 0;
+    Pics = alloc(20 * 8);
+    var k = 0;
+    while (k < 20) { store64(Pics + (k * 8), dr_frame_new(W, H, 3, 1, 1, 8, 0, &err)); k = k + 1; }
+    Dec = vp9_decoder_new();
+    dr_alloc_set_guard(1);                    # (a red zone behind every block, looked at when all are coded)
+    groups();
+    scenes();
+    var size = 0;
+    assert_eq(dr_alloc_guard_check(&size), 0, "nothing is written past the end of a block of memory");
+    dr_alloc_set_guard(0);
+    lights();
+    refusals();
+    asked();
+    memory();
+    assert_eq(Bad, 0, "every picture comes when it should, and is what drishti's decoder makes");
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

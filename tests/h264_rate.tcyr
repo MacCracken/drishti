@@ -35,7 +35,7 @@ fn test_layout(): i64 {
     assert_eq(DRRC_BASE, DRRC_GAVEB + (DRRC_GAVE_MAX * 8), "...and for their bits;");
     assert_eq(DRRC_S, DRRC_BASE + 16, "then what there is of each type of frame:");
     assert_eq((DRRC_N - DRRC_S) + (DRRC_FINE - DRRC_N) + (DRRC_EVERY - DRRC_FINE), 3 * DRRC_TYPES * 8, "three fields,");
-    assert_eq(DRRC_SIZE, DRRC_BEHIND + 8, "...and two of those ahead of their turn, the record's last");
+    assert_eq(DRRC_SIZE, DRRC_SPARE + 8, "...and three of those ahead of their turn, the record's last");
     assert_lt(load64(av1_rc_new() + DRRC_QTOP), DRRC_Q_MAX, "AV1's last index has its step");
     assert_lt(load64(h264_rate_new() + DRRC_QTOP), DRRC_Q_MAX, "H.264's too");
     return 0;
@@ -356,6 +356,15 @@ fn test_limit(): i64 {
     assert_eq(dr_rc_room(r), 5000, "and now more");
     dr_rc_set_limit(r, 0 - 7);
     assert_eq(dr_rc_room(r), 1, "a limit below 1 is 1, not none");
+    # what one ahead of its turn leaves of the buffer, and of nothing else
+    dr_rc_set_limit(r, 1 << 40);
+    dr_rc_set_spare(r, 88);
+    var full = dr_rc_fullness(r);
+    assert_eq(dr_rc_room_for(r, DRRC_AHEAD), full - 88, "88 bits of the buffer are not for a frame ahead of its turn,");
+    assert_eq(dr_rc_room_for(r, DRRC_INTER) + dr_rc_room_for(r, DRRC_KEY), 2 * full, "...but for others");
+    dr_rc_set_mode(r, DRRC_VBR);
+    assert_eq(dr_rc_room_for(r, DRRC_AHEAD), 1 << 40, "...and a limit is not the buffer");
+    dr_rc_set_spare(r, 0);
     return 0;
 }
 
@@ -724,8 +733,14 @@ fn test_rebuffer(): i64 {
     assert_eq(dr_rc_fullness(r), 100000, "and no picture of it yet: another buffer's start");
     dr_rc_set_mode(r, DRRC_VBR);
     dr_rc_update(r, DRRC_INTER, 26, 25344, 1000);
-    dr_rc_set_target(r, 50000, 25, 1);
-    assert_eq(load64(r + DRRC_OFF), 3000, "VBR's account is no buffer: another target leaves it");
+    dr_rc_set_target(r, 200000, 50, 1);
+    assert_eq(load64(r + DRRC_OFF), 3000, "VBR's account stays where a picture's share does,");
+    dr_rc_set_target(r, 200000, 25, 1);
+    assert_eq(load64(r + DRRC_OFF), 0, "...and with another one is a new one");
+    dr_rc_update(r, DRRC_INTER, 26, 25344, 9000);
+    dr_rc_set_mode(r, DRRC_CQ);
+    dr_rc_set_target(r, 200000, 30, 1);
+    assert_eq(load64(r + DRRC_OFF), 0, "...CQ's and a debt too");
     return 0;
 }
 # The same through the encoder: CBR after pictures that cost nothing, lowered at a cut. No picture is more than the new
@@ -825,8 +840,22 @@ fn test_far_rules(): i64 {
     var r = h264_rate_new();
     dr_rc_set_target(r, 300000, 30, 1);
     dr_rc_set_left(r, 1 << 62);
-    assert_eq(dr_rc_window(r), 1048576, "a plan of 2^20 pictures at most");
+    assert_eq(dr_rc_window(r), 120, "a plan of four seconds at most,");
+    dr_rc_set_left(r, 119);
+    assert_eq(dr_rc_window(r), 119, "...of fewer pictures where there are no more,");
+    dr_rc_set_left(r, 5);
+    assert_eq(dr_rc_window(r), 5, "...however few;");
+    dr_rc_set_target(r, 300000, 2, 1);
+    dr_rc_set_left(r, 100);
+    assert_eq(dr_rc_window(r), 12, "of twelve where four seconds are fewer,");
     dr_rc_set_left(r, 0);
+    assert_eq(dr_rc_window(r), 12, "...and two;");
+    dr_rc_set_target(r, 3000000, 1048576, 2);
+    dr_rc_set_left(r, 1 << 62);
+    assert_eq(dr_rc_window(r), 1048576, "and of 2^20 pictures at most");
+    dr_rc_set_target(r, 300000, 30, 1);
+    dr_rc_set_left(r, 0);
+    assert_eq(dr_rc_window(r), 60, "two seconds where nobody says how many there are");
     dr_rc_learn(r, DRRC_INTER, 30, 25344, 9000);
     var inter = load64(r + DRRC_S + 8);
     dr_rc_learn(r, DRRC_KEY, 30, 25344, 400000);
