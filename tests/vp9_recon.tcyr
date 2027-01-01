@@ -141,6 +141,85 @@ fn lines(): i64 {
     }
     return part(4, "a line of every transform, before anything is cut");
 }
+# A lossless 4x4 is made four lines at a time where its coefficients leave room for it, and a line at a time where not:
+# both give what the lines give (lines() holds those to the standard), up to the last coefficient that has room, with
+# the signs that add all four of a row to one sum and then those of a column
+fn lossless(): i64 {
+    var c = alloc(64);      # 16 coefficients, and the same again for who is asked first
+    var d = alloc(64);
+    var x = alloc(32);
+    var y = alloc(32);
+    var w = alloc(VP9X_WORK);
+    var mid = alloc(128);
+    var p = alloc(32);      # four rows of 8 bytes, and what they are to become
+    var want = alloc(32);
+    var bad = 0;
+    var fast = 0;
+    var i = 0;
+    while (i < 30000) {
+        var depth = 8 + (2 * (i % 3));
+        var how = below(4);
+        var far = 1 << below(3);        # 1, or out of reach: all, or the even or the odd ones
+        var who = 1 + below(3);
+        var signs = 0xA6C0 >> (4 * below(4));
+        var rows = below(16);
+        var even = below(3) == 0;       # every number of the block: then no lane is told by its lowest bit
+        var flat = sample(depth);
+        var j = 0;
+        while (j < 16) {
+            var v = 0;
+            if (how == 0) {
+                v = 16380 + below(4);
+                if (((who >> (j & 1)) & 1) != 0) { v = v * far; }
+                v = v ^ (0 - (((signs >> (j & 3)) ^ (rows >> (j >> 2))) & 1));
+            }
+            if (how == 1) { v = below(9) - 4; if (below(12) == 0) { v = (16381 + below(6)) * (1 - (2 * below(2))); } }
+            if (how == 2) { v = below(2048) - 1024; }
+            if ((how == 3) && (below(4) == 0)) { v = coef(depth); }
+            if (even != 0) { v = v & (0 - 32); }
+            store32(c + (j * 4), v);
+            store32(d + (j * 4), v);
+            v = flat ^ below(4);
+            if (how == 2) { v = sample(depth); }
+            if (even != 0) { v = v & (0 - 2); }
+            store16(p + (j * 2), v);
+            store16(want + (j * 2), v);
+            j = j + 1;
+        }
+        var r = 0;
+        while (r < 4) {
+            j = 0;
+            while (j < 4) { store64(x + (j * 8), (load32(c + (r * 16) + (j * 4)) << 32) >>> 32); j = j + 1; }
+            vp9_itx_line(x, mid + (r * 32), 2, 2);
+            r = r + 1;
+        }
+        j = 0;
+        while (j < 4) {
+            r = 0;
+            while (r < 4) { store64(x + (r * 8), load64(mid + (r * 32) + (j * 8))); r = r + 1; }
+            vp9_itx_line(x, y, 2, 3);
+            r = 0;
+            while (r < 4) {
+                var at = want + (r * 8) + (j * 2);
+                store16(at, dr_clip3(0, (1 << depth) - 1, load16(at) + load64(y + (r * 8))));
+                r = r + 1;
+            }
+            j = j + 1;
+        }
+        vp9_itx_add(p, 8, c, 2, 15, VP9X_WHT, depth, w);
+        var took = vp9_iwht_four(mid, 8, d, (1 << depth) - 1);
+        fast = fast + took;
+        if ((how == 0) && (far == 1) && (took == 0)) { bad = bad + 1; }   # (16383 and -16384 have room)
+        r = 0;
+        while (r < 4) { if (load64(p + (r * 8)) != load64(want + (r * 8))) { bad = bad + 1; } r = r + 1; }
+        j = 0;
+        while (j < 8) { if (load64(c + (j * 8)) != 0) { bad = bad + 1; } j = j + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "a lossless block four lines at a time is what its lines are, one by one");
+    assert((fast > 10000) && (fast < 25000), "...and not every one has room for it");
+    return 0;
+}
 fn intra(): i64 {
     var room = alloc(36 * 200);   # rows of 100 samples; the first above the square, a sample of each on its left
     var p = room + 200 + 8;
@@ -583,6 +662,7 @@ fn main() {
     lanes();
     flats();
     says();
+    lossless();
     return assert_summary();
 }
 

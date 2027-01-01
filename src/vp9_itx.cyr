@@ -1,7 +1,8 @@
 # @public — drishti VP9: the inverse transforms (8.7; 0.11.2): a block's coefficients made residue and added to the
 # prediction (8.6.2).
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on nothing. Every symbol carries the vp9_ prefix.
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr (dr_fill) and src/frame.cyr (dr_clip3).
+# Every symbol carries the vp9_ prefix.
 #
 # THE STANDARD writes a transform as butterflies on an array and rounds behind each turn; what comes out depends on
 # where that is done, so the turns here are the standard's, each with its own two roundings. Unrolled, the cosine
@@ -20,6 +21,7 @@ enum Vp9Transform {
     VP9X_WHT  = 4;         # ...or, in a lossless frame, this
     VP9X_WORK = 10752;     # bytes to work in: 32 x 32 i64, a line of 32 in and one out, and 32 x 32 residues of 16 bits
     VP9X_FOUR = 0x0001000100010001;
+    VP9X_TOPS = 0x8000800080008000;
 }
 
 # Round2( x, 14 )
@@ -492,6 +494,91 @@ fn vp9_add_block(p, stride, n, r, top): i64 {
     }
     return 0;
 }
+# 8.7.1.10 along the rows and then the columns of a lossless 4x4 (0.11.10), four lines at a time: a word has one value
+# of each, in lanes of 16 bits. A lane below 0 takes from the next one, and with 32768 more each is by itself. p,
+# stride, c, top: as vp9_itx_add has them. 0, and nothing done, where a coefficient is outside -16384 .. 16383: then a
+# lane may have no room (a line comes to half the sum of its four, and on the way to all of it). A residue of 10 bits
+# has none that large, for 1023 all over is a first one of 16368.
+fn vp9_iwht_four(p, stride, c, top): i64 {
+    var a = load64(c);
+    var b = load64(c + 8);
+    var x = load64(c + 16);
+    var y = load64(c + 24);
+    var d = load64(c + 32);
+    var e = load64(c + 40);
+    var z = load64(c + 48);
+    var w = load64(c + 56);
+    # (from bit 15 on, each of 32 is as the one below it: a number of 15 bits and its sign)
+    var k = (a ^ (a << 1)) | (b ^ (b << 1)) | (x ^ (x << 1)) | (y ^ (y << 1)) | (d ^ (d << 1)) | (e ^ (e << 1))
+    | (z ^ (z << 1)) | (w ^ (w << 1));
+    if ((k & 0xFFFF8000FFFF8000) != 0) { return 0; }
+    store64(c, 0);
+    store64(c + 8, 0);
+    store64(c + 16, 0);
+    store64(c + 24, 0);
+    store64(c + 32, 0);
+    store64(c + 40, 0);
+    store64(c + 48, 0);
+    store64(c + 56, 0);
+    # the coefficients 0 and 1 of two rows, and 2 and 3
+    k = 0x0000FFFF0000FFFF;
+    a = (a & k) | ((x & k) << 16);
+    b = (b & k) | ((y & k) << 16);
+    d = (d & k) | ((z & k) << 16);
+    e = (e & k) | ((w & k) << 16);
+    # T[ 0 ] to T[ 3 ] of all four rows, >> 2, and 8192 more
+    x = ((((a & 0xFFFFFFFF) | (d << 32)) ^ VP9X_TOPS) >> 2) & (0x3FFF * VP9X_FOUR);
+    y = ((((a >> 32) | (d >> 32 << 32)) ^ VP9X_TOPS) >> 2) & (0x3FFF * VP9X_FOUR);
+    z = ((((b & 0xFFFFFFFF) | (e << 32)) ^ VP9X_TOPS) >> 2) & (0x3FFF * VP9X_FOUR);
+    w = ((((b >> 32) | (e >> 32 << 32)) ^ VP9X_TOPS) >> 2) & (0x3FFF * VP9X_FOUR);
+    a = x + y - (16384 * VP9X_FOUR);
+    d = z - w;
+    e = (((a - d + VP9X_TOPS) >> 1) & (0x7FFF * VP9X_FOUR)) - (16384 * VP9X_FOUR);
+    b = e - w + (8192 * VP9X_FOUR);
+    e = e - y + (8192 * VP9X_FOUR);
+    a = a - b + VP9X_TOPS;
+    d = d + e + VP9X_TOPS;
+    b = b + VP9X_TOPS;
+    e = e + VP9X_TOPS;
+    # laid on their side: a, b, e, d are columns of four rows, and become rows, 32768 more in each lane
+    x = ((a >> 16) ^ b) & k;
+    b = b ^ x;
+    a = a ^ (x << 16);
+    x = ((e >> 16) ^ d) & k;
+    d = d ^ x;
+    e = e ^ (x << 16);
+    x = (a & 0xFFFFFFFF) | (e << 32);
+    y = (b & 0xFFFFFFFF) | (d << 32);
+    z = (a >> 32) | (e >> 32 << 32);
+    w = (b >> 32) | (d >> 32 << 32);
+    a = x + y - VP9X_TOPS - VP9X_TOPS;
+    d = z - w;
+    e = (((a - d + VP9X_TOPS) >> 1) & (0x7FFF * VP9X_FOUR)) - (16384 * VP9X_FOUR);
+    b = e - w + VP9X_TOPS;
+    e = e - y + VP9X_TOPS;
+    a = a - b;
+    d = d + e;
+    # onto the samples
+    k = (65535 - top) * VP9X_FOUR;           # (a residue has 15 bits and its sign at most: with a sample on it, 16)
+    y = p + stride;
+    z = y + stride;
+    w = z + stride;
+    a = a + load64(p);
+    b = b + load64(y);
+    e = e + load64(z);
+    d = d + load64(w);
+    if (((a | b | e | d) & k) != 0) {
+        a = vp9_clip4(a, 0, top);
+        b = vp9_clip4(b, 0, top);
+        e = vp9_clip4(e, 0, top);
+        d = vp9_clip4(d, 0, top);
+    }
+    store64(p, a);
+    store64(y, b);
+    store64(z, e);
+    store64(w, d);
+    return 1;
+}
 # 8.7.2 and the last step of 8.6.2: the coefficients of a transform of 1 << log a side at c, 32 bits each by rows, onto
 # the samples at p, `stride` bytes from a row to the next; they are 0 behind it. most: the bits that the places of
 # those that are not 0 have between them; type: TxType, or VP9X_WHT; w: VP9X_WORK bytes
@@ -506,6 +593,7 @@ fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
         dc = vp9_r14(vp9_r14(dc * 11585) * 11585);
         return vp9_add_flat(p, stride, n, (dc + (1 << (shift - 1))) >>> shift, top);
     }
+    if (type == VP9X_WHT) { if (vp9_iwht_four(p, stride, c, top) != 0) { return 0; } }
     var x = w + 8192;
     var y = w + 8448;
     var wide = (most & (n - 1)) + 1;
