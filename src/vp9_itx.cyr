@@ -22,6 +22,7 @@ enum Vp9Transform {
     VP9X_WORK = 10752;     # bytes to work in: 32 x 32 i64, a line of 32 in and one out, and 32 x 32 residues of 16 bits
     VP9X_FOUR = 0x0001000100010001;
     VP9X_TOPS = 0x8000800080008000;
+    VP9X_FITS = 23124;     # ( 2^15 - 1 - 64 ) / sqrt( 2 ): coefficients that come to no more have room (vp9_fits)
 }
 
 # Round2( x, 14 )
@@ -579,6 +580,63 @@ fn vp9_iwht_four(p, stride, c, top): i64 {
     store64(w, d);
     return 1;
 }
+# A block whose coefficients are all in its first column (one 0), and whose rows are cosines, or in its first row (one
+# 1), and whose columns are (0.11.10). A cosine line of nothing but its first number is that number all along: so one
+# line is transformed, and each row of the residue is one number, or all rows are the same. 0, and nothing done, where
+# the coefficients come to more than VP9X_FITS: then vp9_fits looks at what the lines of the long way have left.
+fn vp9_itx_one(p, stride, c, log, one, how, shift, top, w): i64 {
+    var n = 1 << log;
+    var x = w + 8192;
+    var y = w + 8448;
+    var step = 4 << (log * (1 - one));       # from a coefficient to the next
+    var at = c;
+    var sum = 0;
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        v = (load32(at) << 32) >>> 32;
+        store64(x + (i * 8), v);
+        if (v < 0) { v = 0 - v; }
+        sum = sum + v;
+        at = at + step;
+        i = i + 1;
+    }
+    if (sum > VP9X_FITS) { return 0; }
+    i = 0;
+    while (i < n) {
+        store32(c, 0);
+        c = c + step;
+        if (one == 0) { store64(x + (i * 8), vp9_r14(load64(x + (i * 8)) * 11585)); }
+        i = i + 1;
+    }
+    vp9_itx_line(x, y, log, how);
+    var half = 1 << (shift - 1);
+    i = 0;
+    while (i < n) {                          # (a row's four numbers that are one; or those of all rows)
+        v = load64(y + (i * 8));
+        if (one != 0) { v = vp9_r14(v * 11585); }
+        v = (v + half) >>> shift;            # (below 2^15 before, and so within 2048: none is to be cut)
+        if (one == 0) { store64(x + (i * 8), v * VP9X_FOUR); } else { store16(x + (i * 2), v ^ 32768); }
+        i = i + 1;
+    }
+    var over = (65535 - top) * VP9X_FOUR;
+    i = 0;
+    while (i < n) {
+        var q = p;
+        var end = p + (n * 2);
+        at = x;
+        while (q < end) {
+            if (one == 0) { v = load64(q) + load64(x + (i * 8)); }
+            else { v = load64(q) + load64(at) - VP9X_TOPS; at = at + 8; }
+            if ((v & over) != 0) { v = vp9_clip4(v + (8192 * VP9X_FOUR), 8192, top); }
+            store64(q, v);
+            q = q + 8;
+        }
+        p = p + stride;
+        i = i + 1;
+    }
+    return 1;
+}
 # 8.7.2 and the last step of 8.6.2: the coefficients of a transform of 1 << log a side at c, 32 bits each by rows, onto
 # the samples at p, `stride` bytes from a row to the next; they are 0 behind it. most: the bits that the places of
 # those that are not 0 have between them; type: TxType, or VP9X_WHT; w: VP9X_WORK bytes
@@ -600,22 +658,43 @@ fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
     var high = (most >> log) + 1;
     var across = type >> 1;                  # how rows go through,
     var down = type & 1;                     # and columns
+    if ((wide == 1) && (across == 0)) {
+        if (vp9_itx_one(p, stride, c, log, 0, down, shift, top, w) != 0) { return 0; }
+    }
+    if ((high == 1) && (down == 0) && (type != VP9X_WHT)) {
+        if (vp9_itx_one(p, stride, c, log, 1, across, shift, top, w) != 0) { return 0; }
+    }
     var half = 1 << (shift - 1);
     if (type == VP9X_WHT) { down = 3; shift = 0; half = 0; }
     var i = wide;
     while (i < n) { store64(x + (i * 8), 0); i = i + 1; }
+    var to = 0;
     var r = 0;
     while (r < high) {
-        i = 0;
+        var v = (load32(c) << 32) >>> 32;
+        store64(x, v);
+        store32(c, 0);
+        var any = 0;                         # the others
+        i = 1;
         while (i < wide) {
-            store64(x + (i * 8), (load32(c + (i * 4)) << 32) >>> 32);
+            var one = (load32(c + (i * 4)) << 32) >>> 32;
+            any = any | one;
+            store64(x + (i * 8), one);
             store32(c + (i * 4), 0);
             i = i + 1;
         }
-        if (down == 0) { vp9_itx_line(x, w + (r * n * 8), log, across); }
+        if ((any == 0) && ((across == 0) || (v == 0))) {   # (one number all along)
+            v = vp9_r14(v * 11585);
+            to = w + (r * n * 8);
+            any = 8;
+            if (down != 0) { to = w + (r * 8); any = n * 8; }
+            i = 0;
+            while (i < n) { store64(to, v); to = to + any; i = i + 1; }
+        }
+        elif (down == 0) { vp9_itx_line(x, w + (r * n * 8), log, across); }
         else {                               # (turned over: a column's values one behind the other)
             vp9_itx_line(x, y, log, across);
-            var to = w + (r * 8);
+            to = w + (r * 8);
             i = 0;
             while (i < n) {
                 store64(to, load64(y + (i * 8)));
@@ -646,11 +725,23 @@ fn vp9_itx_add(p, stride, c, log, most, type, depth, w): i64 {
         var q = res + (i * 2);
         var from = y;
         r = n;
+        var far = 0;                         # (from bit 14 on 0 where none is to be cut)
         while (r > 0) {
-            store16(q, dr_clip3(0 - 8192, 8191, (load64(from) + half) >>> shift));
+            var d = (load64(from) + half) >>> shift;
+            far = far | (d + 8192);
+            store16(q, d);
             from = from + 8;
             q = q + row;
             r = r - 1;
+        }
+        if ((far >> 14) != 0) {
+            r = n;
+            while (r > 0) {
+                q = q - row;
+                from = from - 8;
+                store16(q, dr_clip3(0 - 8192, 8191, (load64(from) + half) >>> shift));
+                r = r - 1;
+            }
         }
         i = i + 1;
     }
