@@ -3036,7 +3036,9 @@ do and says which suite and gate notice.
 - **A third vector weighed in full**: 0.24% fewer bits for 11% more work. The two pictures of a pair are searched each by itself; searching one with the other fixed is not tried.
 - **Measured and left aside** (BD-rate over five clips, instructions): **a frame decided twice, the second time by the probabilities that the
   first came to, saves 1.0% for twice the time**, and 3 to 4% of a page of text, more than weighing everything (`VP9ENC_DECIDE_FULL`) does; three modes weighed in full and not four, 0.4% more bits for 17% less work;
-  no two halves beside one another where one above the other was no gain, 0.7% for 26%; dividing in two only where dividing in four was near, 0.3% for 13%.
+  no two halves beside one another where one above the other was no gain, 0.7% for 26%; dividing in two only where dividing in four was near, 0.3% for 13%;
+  no square divided whose one inter block leaves, in each 8x8 of each plane, less than 6 / 8192 of the squared factor a sample: 12.5% less work, and over five clips of twelve pictures 0.09% fewer bits, but over the eight of
+  `scripts/vpx-bd.py` 0.23% more, `calendar` 1.35% (0.11.10: taken, measured and taken back).
 - **What costs most** (a detailed picture at index 100): `vp9_quant` 14%, what tokens cost 12%, the inverse transforms 22%, the forward ones 15%. `vp9_quant` looks at
   every place from the last on; with inverse scans it could skip pairs of zeros. The last transform of a block need not be made to know
   its error. Coefficients are not yet chosen by what they cost (a trellis), which other encoders gain some percent with.
