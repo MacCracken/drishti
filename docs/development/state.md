@@ -14,7 +14,7 @@ repair in VP8's encoder (below): everything new holds it.
   drivers read them behind "@k".
 - **Who judges changes**: the Python encoders take their settings picture by picture, the second controller (`rc_ref.py`) takes another target, buffer and mode, written from the stated rules, and CBR's buffer is counted a third time by the
   gate itself. All three agreed with the encoders from the first run on, but for one thing that the judge had wrong (where a group begins when a third reference is allowed).
-- **The fuzzers** (`tests/vp8_enc.fcyr`, `vp9_enc.fcyr`): 320 and 160 configurations in `make fuzz`, some 120,000 checks; campaigns of XXCAMPAIGN configurations with other seeds found nothing.
+- **The fuzzers** (`tests/vp8_enc.fcyr`, `vp9_enc.fcyr`): 320 and 160 configurations in `make fuzz`, some 120,000 checks; campaigns of 19,400 more configurations with other seeds, 4.6 million checks, found nothing.
 - **Planted faults** in what the settings do: 28 of meaning. What they showed: VP8's references could stay those of the start, and no suite, fuzzer or matrix noticed, for golden is renewed every eight frames and the clips had eight; there are
   long clips now, and a test. A buffer set again right behind the mode was the one order that the drivers never took.
 - **The list of what is left out** ([after-v1.md](after-v1.md#vp8-and-vp9)): 32 items, by going through every control of `vp8cx.h` and `vp8dx.h`, every field of the configuration and every option of vpxenc and vpxdec.
@@ -24,8 +24,9 @@ repair in VP8's encoder (below): everything new holds it.
   (a refused picture that uses up a forced key frame, a hidden index that cannot be taken back) and one only by H.264's suite (the twelve pictures' worth that stay of a debt): each has its test, and the fuzzers hand in refused pictures
   behind a forced key frame and feed a lookahead again that was flushed. VP9's index 0 was never entered in mid-stream by the matrix: 32 clips do, held to their source, among them still ones with a sample in 4,001 that is one off,
   for only those show a block that loses what costs less to lose. And a dozen sentences of `docs/api.md` and after-v1.md were untrue or missing.
-- **Gates at the cut:** make test XXSUITES; fuzz XXFUZZ; `make conformance-vp9` XXVP9 and `make conformance-vp8` XXVP8; `make conformance` XXAV1, `make conformance-h264` XXH264 (`H264_CONF_MEMORY=all`) and `make conformance-h265` XXH265; `make
-  bench-vpx` XXBENCH; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
+- **Gates at the cut:** make test 114 suites, 140,350 assertions; fuzz 7,546 over nineteen harnesses; `make conformance-vp9` 1123 / 0 / 0 and `make conformance-vp8` 598 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0
+  on a frozen copy of bite 2, behind which only VP8's encoder and VP8's and VP9's gates changed; `make
+  bench-vpx` 1.41 and 1.19; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.8** — cut 2027-01-01. **VP8 and VP9 hit a target bitrate, and are measured against vpxenc.** Bites, each committed as it landed: rate control for both; key
 frames where scenes begin; VP9's lookahead, and the bar; what the reviews found. **The outcome holds**, and the gates say so: at the same targets as two passes of `vpxenc --good --cpu-used=0`, over eight clips
@@ -2770,8 +2771,8 @@ freeze/docs (0.13.x), each batched. See [`CHANGELOG.md`](../../CHANGELOG.md)
   per-suite breakdown — the biggest suites are av1_intermode ~4,255, av1_recon ~4,209,
   av1_coeffs ~3,851, av1_coeffcdf ~3,450, av1_mv ~2,157, av1_mc_driver ~703, av1_intertile
   ~660; an exact per-suite list is deliberately not pinned here since it moves every bite)
-- `make fuzz` — **7,524 assertions** over seventeen harnesses (the container/VLC layer, the AV1 decode path, mutated
-  real streams of AV1, H.264, H.265 and VP8, AV1's header writers, both encoders, the H.264 / H.265 / VP8 / VP9 parsers,
+- `make fuzz` — **7,546 assertions** over nineteen harnesses (the container/VLC layer, the AV1 decode path, mutated
+  real streams of AV1, H.264, H.265 and VP8, AV1's header writers, all four encoders, the H.264 / H.265 / VP8 / VP9 parsers,
   H.265's slice data and its streaming decoder), no crash/hang, all exits known codes. (The figures up to 0.10.1's 7,485
   counted a line of each harness's runner as well.)
 - `make bench` — bitreader/VLC numbers in CHANGELOG
