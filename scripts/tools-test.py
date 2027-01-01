@@ -2151,12 +2151,18 @@ def gate_vpx_matrix(at):
         of = dict(levels, w=g.MATRIX_W, h=g.MATRIX_H)
         lacks = [(n, x, m, y) for n in names for m in names if n < m for x in of[n] for y in of[m] if not any(c[n] == x and c[m] == y for c in cells)]
         expect(not lacks and len(cells) == len(g.matrix()), 'never together: %s' % lacks[:4])
-        at_all = [x for v in g.matrix() + (g.ahead() if g is b else g.long()) for c in v.clips for x in c.sets['at'].values()]
+        at_all = [x for v in g.matrix() + (g.ahead() + g.exact() if g is b else g.long()) for c in v.clips for x in c.sets['at'].values()]
         had = {n: sum(n in x for x in at_all) for x in at_all for n in x}
         want = {'q', 'level', 'sharp', 'refs', 'keyint', 'key', 'rc', 'bps', 'fpsn', 'fpsd', 'buf', 'init', 'qmin', 'qmax', 'left'} | ({'parts'} if g is a else {'tiles', 'rows', 'aheadq'})
         expect(set(had) == want and min(had.values()) >= 15, 'how often each changes: %s' % had)
-        cases = g.sizes() + (g.ahead() if g is b else g.long()) + g.matrix()
+        cases = g.sizes() + (g.ahead() + g.exact() if g is b else g.long()) + g.matrix()
         expect(len(cases) + 1 == g.CASES['matrix'] and len({v.name for v in cases}) == len(cases), 'as many as there are to be: %d' % len(cases))
+        # (the values that are to be together are in force when the first picture is coded)
+        expect(all(min(c.sets['at'], default=1) > 0 for v in g.matrix() for c in v.clips), 'nothing takes their place before that')
+    at_0 = [x for v in b.exact() for c in v.clips for x in [b.choices.over(dict(b.choices.DEFAULTS, **c.sets), c.frames)]]
+    expect(len(at_0) == 32 and sum(x[0]['q'] == 0 != x[2]['q'] and x[4]['q'] == 0 for x in at_0) == 16 and all(x[0]['q'] == x[5]['q'] == 0 for x in at_0), 'index 0, left and entered')
+    expect(b.lossy(b'aabbcc', b'aaxbcx', 3, lambda k: k != 1) == 2 and b.lossy(b'aabbcc', b'aaxbcc', 3, lambda k: k != 1) is None, 'the picture that is not its source')
+    expect([a.choices.smallest(*x) for x in ((1, 1), (28, 1), (32, 24))] == [22, 25, 44], 'as many bytes as a picture shown again may have')
     ends = lambda g, of: len({of(c) for v in g.sizes() for c in v.clips})
     expect(ends(a, lambda c: (c.w % 16, c.h % 16)) == 256, 'every end within a macroblock')
     expect(ends(b, lambda c: (c.w % 8, c.h % 8)) == 64 == ends(b, lambda c: ((c.w + 7) // 8 % 8, (c.h + 7) // 8 % 8)), 'every end within a block of 8, and of these within a superblock')
@@ -2217,7 +2223,7 @@ def gate_vpx_clips(at):
     """the clips that VP8's and VP9's encoders are given are the same at every run (until 0.11.8 seven of 25 sources were not: what a run called wrong, the next one
     called right)"""
     a, b = load('conformance-vp8.py'), load('conformance-vp9.py')
-    of = {c.source for g in (a, b) for v in g.owns() + g.sizes() + g.matrix() + (g.ahead() if g is b else g.long()) for c in v.clips if not c.source.startswith('rule=')} | {x[1] for g in (a, b) for x in g.RATES} | set(a.SOURCES.values())
+    of = {c.source for g in (a, b) for v in g.owns() + g.sizes() + g.matrix() + (g.ahead() + g.exact() if g is b else g.long()) for c in v.clips if not c.source.startswith('rule=')} | {x[1] for g in (a, b) for x in g.RATES} | set(a.SOURCES.values())
     for text in of:
         for one in re.split(r'[;,]', re.sub(r'\\,|\([^()]*\)', '', text)):
             one = re.sub(r'^(\[\w+\])*', '', one)
@@ -2640,7 +2646,7 @@ def gate_vp9_command(at):
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 65 else 'REGRESSED', '')
     g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 20 else 'REGRESSED', '')
-    g.gate8.all_sizes = lambda ran, least, work: ('matrix', 'matrix-all', g.case(types.SimpleNamespace(name='all'), 'all sizes')[2] if (len(ran), work) == (108, g.WORK) and least is g.MATRIX_LEAST else 'REGRESSED', '')
+    g.gate8.all_sizes = lambda ran, least, work: ('matrix', 'matrix-all', g.case(types.SimpleNamespace(name='all'), 'all sizes')[2] if (len(ran), work) == (112, g.WORK) and least is g.MATRIX_LEAST else 'REGRESSED', '')
     g.gate8.bar = lambda codec, ran, work: ('bd', 'bd-all', g.case(types.SimpleNamespace(name='all'), 'bar')[2] if (codec, len(ran), work) == ('vp9', 32, g.WORK) else 'REGRESSED', '')
 
     def main(**env):

@@ -91,7 +91,8 @@ fn fz_pic(w, h, top, kind, k): i64 {
             while (x < dr_frame_plane_width(f, p)) {
                 var v = 0;
                 if (kind == 0) { v = fz_rand() & 255; }                                      # noise
-                if (kind == 1) { v = ((k * 37) + (p * 50)) & 255; }                           # flat
+                # flat, and for four pictures the same but for a sample in 2000: not worth its bits, and not to be lost
+                if (kind == 1) { v = (((k >> 2) * 37) + (p * 50) + (fz_below(2000) == 0)) & 255; }
                 if (kind == 2) { v = ((x * 9) + (y * 5) + (k * 3)) & 255; }                    # ramps
                 if (kind == 3) { if (((x + y + k) & 1) == 0) { v = 255; } }                    # the extremes
                 if (kind == 4) { if ((((x >> 2) + (y >> 2) + k) & 1) == 0) { v = 255; } }      # a checker
@@ -182,7 +183,11 @@ fn fz_set(e, what): i64 {
     if (what == 2) { return vp9_encoder_set_tiles(e, fz_below(7), fz_below(3)); }
     if (what == 3) { return vp9_encoder_set_refs(e, 1 + fz_below(3)); }
     if (what == 4) { Fz_Keyint = fz_below(6); return vp9_encoder_set_key_interval(e, Fz_Keyint); }
-    if (what == 5) { Fz_AQ = fz_below(257) - 1; return vp9_encoder_set_ahead_q(e, Fz_AQ); }
+    if (what == 5) {
+        Fz_AQ = fz_below(256);
+        if (fz_below(3) == 0) { Fz_AQ = 0 - 1; }       # (that of the encoder again)
+        return vp9_encoder_set_ahead_q(e, Fz_AQ);
+    }
     if (what == 6) {
         # between a hundredth of a bit and four bits a sample
         Fz_Bps = 200 + (((Fz_Area * Fz_Num) / Fz_Den) * (1 + fz_below(1 << (2 + fz_below(8))))) / 100;
@@ -338,9 +343,15 @@ fn fz_run(cfg, twin): i64 {
             if (twin == 0) { fz_count(80, 1); }
             often = often - 2;
         }
+        fz_seed(draw + step + 50000);
+        var force = (step > 0) && (handed < pics) && (fz_below(9) == 0);
+        if (force) {
+            fz_check(cfg, vp9_encoder_force_key(e) == DR_OK, FZ_W_SET);
+            store64(&Fz_Force + (handed * 8), 1);
+        }
         var bad = fz_below(4);
         if ((twin == 0) && (bad == 0)) {
-            # settings that it must refuse, and pictures
+            # settings that it must refuse, and pictures, which take nothing of a key frame that was asked for
             fz_check(cfg, fz_refused(e, fz_below(10 + (step > 0))), FZ_W_REFUSE);
             var what = fz_below(4);
             var f = 0;
@@ -359,22 +370,19 @@ fn fz_run(cfg, twin): i64 {
             }
             fz_count(88, 1);
         }
-        fz_seed(draw + step + 50000);          # (from here both runs draw alike)
-        var force = (step > 0) && (handed < pics) && (fz_below(9) == 0);
-        if (force) {
-            fz_check(cfg, vp9_encoder_force_key(e) == DR_OK, FZ_W_SET);
-            store64(&Fz_Force + (handed * 8), 1);
-        }
+        fz_seed(draw + step + 90000);          # (from here both runs draw alike)
         var src = 0;
         var own = (rec != 0) && (fz_below(7) == 0);
-        if (handed < pics) {
+        # nothing is handed in, and more is later: one of those held comes, if there is one
+        var idle = (look != 0) && (step > 0) && (handed < pics) && (fz_below(8) == 0);
+        if ((handed < pics) && (idle == 0)) {
             src = load64(&Fz_Src + (handed * 8));
             if (own) { src = rec; }                                                    # what the last call returned
             store64(&Fz_Was + (handed * 8), fz_copy(src));
             handed = handed + 1;
         }
         var held = vp9_encoder_held(e);
-        var comes = (look == 0) || (k == 0) || (src == 0) || ((held + 1) >= look);
+        var comes = (look == 0) || (k == 0) || ((src == 0) && (held > 0)) || ((src != 0) && ((held + 1) >= look));
         var len = 7;
         var now = 7;
         var out = 0;

@@ -7,7 +7,8 @@
 ## Version
 
 **0.11.9** — cut 2027-01-01. **The VP8 and VP9 family is complete**: round-trip clean over every kind of size and setting, documented, benchmarked. Bites, each committed as it landed: the matrix, the fuzzers and the list of what is
-left out; the encoders' benchmark, and what planted faults and a fresh review found. **The outcome holds**, and the gates say so. The library's code is 0.11.8's but for its version: everything new holds it.
+left out; the encoders' benchmark, and what planted faults and a fresh review found. **The outcome holds**, and the gates say so. The library's code is 0.11.8's but for one line, a
+repair in VP8's encoder (below): everything new holds it.
 - **The matrix** (the gates' section `matrix`). Sizes: each of the 256 ways a picture may end within a macroblock for VP8; for VP9 each of the 64 within a block of 8, and of the 64 numbers of such blocks in the last superblock. Settings: 96
   sizes, under values chosen so that any two of any two settings are together somewhere (2,654 and 3,110 pairs, in 97 and 96 clips); `scripts/tools-test.py` counts that by itself. Changes: before any picture, the first too, any of 16 settings: the
   drivers read them behind "@k".
@@ -16,8 +17,13 @@ left out; the encoders' benchmark, and what planted faults and a fresh review fo
 - **The fuzzers** (`tests/vp8_enc.fcyr`, `vp9_enc.fcyr`): 320 and 160 configurations in `make fuzz`, some 120,000 checks; campaigns of XXCAMPAIGN configurations with other seeds found nothing.
 - **Planted faults** in what the settings do: 28 of meaning. What they showed: VP8's references could stay those of the start, and no suite, fuzzer or matrix noticed, for golden is renewed every eight frames and the clips had eight; there are
   long clips now, and a test. A buffer set again right behind the mode was the one order that the drivers never took.
-- **The list of what is left out** ([after-v1.md](after-v1.md#vp8-and-vp9)): 31 items, by going through every control of `vp8cx.h` and `vp8dx.h`, every field of the configuration and every option of vpxenc and vpxdec.
-- XXREVIEW
+- **The list of what is left out** ([after-v1.md](after-v1.md#vp8-and-vp9)): 32 items, by going through every control of `vp8cx.h` and `vp8dx.h`, every field of the configuration and every option of vpxenc and vpxdec.
+- **What a fresh reviewer found** (854 streams of a generator of their own, 16,900 pictures, sizes to 65536 a side, settings drawn to 2^63: no stream that decoders read differently, no crash, 1.8 billion loads and stores and none
+  outside a block). One fault: **VP8's CBR buffer ran dry with more than one token partition**, for the picture shown again was written with all of them (69 bytes with eight, 20 with one). Gate and fuzzer had both excused such a picture
+  whatever its size, by the same wrong sentence; now each has a bound for it, a bit for a macroblock at the picture's edge and an eighth of one for the others. Of the reviewer's 22 planted faults two were seen by nothing at all
+  (a refused picture that uses up a forced key frame, a hidden index that cannot be taken back) and one only by H.264's suite (the twelve pictures' worth that stay of a debt): each has its test, and the fuzzers hand in refused pictures
+  behind a forced key frame and feed a lookahead again that was flushed. VP9's index 0 was never entered in mid-stream by the matrix: 32 clips do, held to their source, among them still ones with a sample in 4,001 that is one off,
+  for only those show a block that loses what costs less to lose. And a dozen sentences of `docs/api.md` and after-v1.md were untrue or missing.
 - **Gates at the cut:** make test XXSUITES; fuzz XXFUZZ; `make conformance-vp9` XXVP9 and `make conformance-vp8` XXVP8; `make conformance` XXAV1, `make conformance-h264` XXH264 (`H264_CONF_MEMORY=all`) and `make conformance-h265` XXH265; `make
   bench-vpx` XXBENCH; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 

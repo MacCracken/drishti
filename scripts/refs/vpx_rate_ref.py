@@ -300,6 +300,8 @@ def size(ac, least, kind, k, q, bare):
         return ((3200000, 9000000, 700000) if k == at else (200000, 700000, 30000))[(k >= 8) + (k >= 14)] // step
     if kind == 8:                                   # the sixth fits nowhere
         return 600000 + 3600000 // step if k == 5 else (3200000 if k == 0 else 300000) // step
+    if kind == 9:                                   # six that take more than their due at any index, and then easy ones
+        return 650000 + 1000000 // step if k < 6 else 900000 // step
     return 30000 - 100 * q                          # hardly fewer at a coarser index
 
 
@@ -336,6 +338,8 @@ SCENARIOS = [
      [KEY, AHEAD, INTER, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, AHEAD, INTER, INTER, INTER, SCENE, INTER, INTER], dict(fine={KEY: 43691, AHEAD: 32768}, every=3)),
     ('S one ahead of its turn that fits nowhere, and no picture behind it is held to its index', 352, 288, 600000, 30, 1, None, 17, 8,
      [KEY] + [INTER] * 4 + [AHEAD] + [INTER] * 12, dict(mode=CBR, buf_ms=300, init_ms=200, fine={AHEAD: 32768}, every=9)),
+    ('T two pictures a second, then a tenth of the target, and more to come than was told', 352, 288, 1000000, 2, 1, None, 9, 9,
+     [KEY] + [INTER] * 19, dict(change=(6, 100000, 14))),
     ('N more bits than there is use for', 352, 288, 90000000, 30, 1, None, 0, 4, [KEY] + [INTER] * 5, {}),
     ('H hardly fewer bits at a coarser index, 200 kb/s through 300 ms', 352, 288, 200000, 30, 1, None, 0, 5, [KEY] + [INTER] * 11,
      dict(mode=CBR, buf_ms=300, init_ms=100)),
@@ -346,20 +350,24 @@ def scenarios(cls):
     for name, w, h, bps, num, den, of, left, kind, types, more in SCENARIOS:
         least, most = of or (0, cls.qtop)
         more = dict(more)
-        fine, every = more.pop('fine', {}), more.pop('every', 0)
+        fine, every, change = more.pop('fine', {}), more.pop('every', 0), more.pop('change', None)
         ctl = cls(w, h, bps, num, den, least * (cls.qtop + 1) // 128, min(cls.qtop, most * (cls.qtop + 1) // 128), left=left, **more)
         if 'floor' in more:
             ctl.floor = more['floor'] * (cls.qtop + 1) // 128
         for t in fine:
             ctl.fine[t] = fine[t]
         ctl.every = ctl.foreseen = every
-        yield name, types, drive(ctl, types, lambda k, q, bare: size(cls.ac_q, cls.least, kind, k, q, bare)), ctl
+        yield name, types, drive(ctl, types, lambda k, q, bare: size(cls.ac_q, cls.least, kind, k, q, bare), change), ctl
 
 
-def drive(ctl, types, size_of):
-    """Each picture's index, 1000 more for a bare one, and every attempt given up: (picture, index, bits)."""
+def drive(ctl, types, size_of, change=None):
+    """Each picture's index, 1000 more for a bare one, and every attempt given up: (picture, index, bits). change: before which picture there is another target, which, and how
+    many pictures are told to be still to come."""
     out, gave = [], []
     for k, t in enumerate(types):
+        if change and change[0] == k:
+            ctl.set_target(change[1], ctl.fpsn, ctl.fpsd)
+            ctl.left = change[2]
         if t == SCENE:                              # (as an inter frame it takes a third more)
             first = [True]
 
@@ -478,7 +486,9 @@ def cyrius(codec):
     ctl, ln = cls(352, 288, 500000, 30, 1), rc.log2_q16(352 * 288)
     at = [i * (cls.qtop + 1) // 8 for i in range(8)] + [cls.qtop]
     print('# steps %d, key frames %d, inter frames %d' % (digest(steps(cls)), *[digest([ctl.bits(t, q, ln) for q in at]) for t in (KEY, INTER)]))
-    for (name, w, h, bps, num, den, _, left, kind, types, _), (_, _, (qs, gave), ctl) in zip(SCENARIOS, scenarios(cls)):
+    for (name, w, h, bps, num, den, _, left, kind, types, more), (_, _, (qs, gave), ctl) in zip(SCENARIOS, scenarios(cls)):
+        if 'change' in more:
+            print('    other(%d, %d, %d);' % more['change'])
         if any(ctl.fine):
             print('    finer(%d, %d, %d);' % (ctl.fine[KEY], ctl.fine[AHEAD], ctl.foreseen))
         print('    scenario(%d, %d, %d, %d, %d, %d, %d, %d, %d, "%s", %d, %d, %d, %d, %d);' % (

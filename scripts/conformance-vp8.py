@@ -763,7 +763,9 @@ def followed(c, made, wd):
         if why:
             return 'the controller comes to something else: %s' % why
         pending = None
-        # (a bare one is as small as any can be)
+        if bare and bits > 8 * choices.smallest((c.w + 15) // 16, (c.h + 15) // 16):
+            return 'picture %d is the last one again, in %d bytes' % (k, bits // 8)
+        # (and so it is as small as any can be)
         dry += left.take(bits) and mode[k] == CBR and not bare and (not key or k in scenes)
     if dry:
         return '%d frames took more than the buffer held' % dry
@@ -849,11 +851,11 @@ class Value:
         return self.it == getattr(other, 'it', other)
 
 
-def changing(rng, frames, draw):
-    """what changes before each picture, of the first what it was set to just before: nothing before two in five, else one or two of the settings that `draw` has by
-    name, each drawn anew"""
+def changing(rng, frames, draw, first=0):
+    """what changes before each picture from the first-th on (of picture 0: what was just set is set again): nothing before two in five, else one or two of the settings
+    that `draw` has by name, each drawn anew"""
     out = {}
-    for k in range(frames):
+    for k in range(first, frames):
         for name in rng.sample(sorted(draw), rng.choice((0, 0, 1, 1, 2))):
             out.setdefault(k, {}).update(draw[name](rng))
     return out
@@ -886,7 +888,7 @@ def rated_clip(x, rng, draw):
     frames = x['frames'] if w * h < 50000 else 3
     sets = dict(q=x['q'], decide=x['decide'], level=x['filter'][0], sharp=x['filter'][1], refs=x['refs'], keyint=x['keyint'], rc=x['rc'][0], told=x['rc'][1], fpsn=num, fpsd=den, buf=x['buf'][0],
                 init=x['buf'][1], qmin=x['range'][0], qmax=x['range'][1], bps=max(4000, int(w * h * num / den * math.exp(rng.uniform(math.log(.02), math.log(2))))))
-    return frames, dict(sets, at=changing(rng, frames, draw))
+    return frames, dict(sets, at=changing(rng, frames, draw, 1))   # (its own settings are in force for the first picture)
 
 
 # what may change between pictures

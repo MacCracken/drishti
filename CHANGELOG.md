@@ -5,20 +5,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.11.9] - 2027-01-01
 
 **The VP8 and VP9 family is complete.** What both encoders write is decoded by libvpx, ffmpeg and drishti to the encoder's own pictures at every kind of size, under every setting, with any two of them together, and
-where settings change in mid-stream; all of it is documented and measured. The code of the library is 0.11.8's: what is new holds it.
+where settings change in mid-stream; all of it is documented and measured. The code of the library is 0.11.8's but for one repair.
+
+### Fixed
+
+- **VP8's CBR buffer ran dry where more than one token partition was asked for**, since 0.11.8: a picture that fits at no index is the last one again, and was written with all the partitions,
+  69 bytes with eight where 20 do. It has one now. Found by the release's review; the gate and the fuzzer had excused every such picture, whatever its size, and do so no longer.
 
 ### Added
 
 - **The section `matrix`** in `make conformance-vp8` and `make conformance-vp9`: each way in which a picture may end within a macroblock, a block of 8x8 or a superblock, across and down; 96 sizes from one sample to 354 and 1030, under settings
   of which any two values of any two are together in some clip (2,654 pairs of VP8's, 3,110 of VP9's); and settings that change before any picture, a target that comes, goes or moves among them. Every stream is judged as the other sections'
-  are: by three decoders, its headers by what was asked for picture by picture, its indices by the second controller, CBR's buffer by a count of its own, and the small ones choice by choice.
+  are: by three decoders, its headers by what was asked for picture by picture, its indices by the second controller, CBR's buffer by a count of its own, and the small ones choice by choice; and where VP9's index
+  is 0, every picture is held to its source.
 - **Both encoders are fuzzed** (`tests/vp8_enc.fcyr`, `tests/vp9_enc.fcyr`, in `make fuzz`; longer with `FUZZ_HARNESS=vp8_enc scripts/fuzz-campaign.sh`): drawn sizes, settings, changes, pictures, calls that must be refused, lookaheads and
   pictures ahead of their turn, a caller that uses its memory again; each run twice, without the refused calls the second time, to the same bytes.
 - **`make bench-vpx-encode`**: what a picture costs both encoders beside vpxenc.
-- **What the family leaves out** ([after-v1.md](docs/development/after-v1.md#vp8-and-vp9)): 31 items, against every control, setting and option of libvpx.
+- **What the family leaves out** ([after-v1.md](docs/development/after-v1.md#vp8-and-vp9)): 32 items, against every control, setting and option of libvpx.
 
 ### Changed
 
+- [`docs/api.md`](docs/api.md) says of both encoders what it had wrong or not at all: that through CBR's buffer a picture is tried past the range when it does not fit at the last index, that at least twelve pictures' worth of what
+  was spent too much outlives a new target, and which accessors give -1 of a null encoder.
 - The drivers of the gates (`programs/vp8-enc.cyr`, `vp9-enc.cyr`) take settings that change before a picture, and the second controller (`scripts/refs/rc_ref.py`) another target, buffer and mode.
 
 ## [0.11.8] - 2027-01-01

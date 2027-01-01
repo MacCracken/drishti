@@ -3,11 +3,11 @@
 This is drishti's public surface: what a consumer (tarang, tazama, jalwa, aethersafta) calls to decode AV1 and H.264 and to
 encode them, to decode H.265, and to decode and encode VP8 and VP9. A release in brackets is the one that brought what it stands behind. Every function
 named here is a plain Cyrius function in `dist/drishti.cyr`. The source
-comment on each one is the full contract, and this page points at it. The nine loops below are compiled and run by
+comment on each one is the full contract, and this page points at it. The ten loops below are compiled and run by
 `tests/docs.tcyr`, which reads them out of this page. The [guide](guides/getting-started.md) starts from a new project.
 
 H.265 [decodes](#decoding-h265-srch265_deccyr), and so do [VP8](#decoding-vp8-srcvp8_deccyr), which [encodes](#encoding-vp8-srcvp8_enccyr)
-too, and [VP9](#decoding-vp9-srcvp9_deccyr), which encodes [key frames](#encoding-vp9-srcvp9_enccyr) so far. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
+too, and [VP9](#decoding-vp9-srcvp9_deccyr), which [encodes](#encoding-vp9-srcvp9_enccyr) too. What follows is shared by all families unless it names one; then come [AV1's decoder](#decoding-av1-srcav1_dpbcyr) and
 [encoder](#encoding-av1-srcav1_enccyr), and [H.264's](#decoding-h264-srch264_deccyr) [two](#encoding-h264-srch264_enccyr).
 
 ## Conventions
@@ -35,11 +35,11 @@ too, and [VP9](#decoding-vp9-srcvp9_deccyr), which encodes [key frames](#encodin
   | `DR_ERR_OOM` | 9 | an allocation failed |
   | `DR_ERR_OTHER` | 99 | anything else |
 
-  A null decoder or encoder, what the seven `_new` functions give when they fail, is refused and never followed (0.9.8):
+  A null decoder or encoder, what the nine `_new` functions give when they fail, is refused and never followed (0.9.8):
   every call on one that returns a code returns `DR_ERR_BOUNDS`, the error accessors (`av1_decoder_error`,
-  `h264_decoder_err`, `h264_encoder_err`, `h265_decoder_err`, `vp8_decoder_err`, `vp9_decoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
-  it has one; every other accessor gives 0, but `h264_encoder_last_qp`, which gives -1 as before a first picture (0 is a
-  QP). Frames, IVF readers and writers are not checked so.
+  `h264_decoder_err`, `h264_encoder_err`, `h265_decoder_err`, `vp8_decoder_err`, `vp8_encoder_err`, `vp9_decoder_err`, `vp9_encoder_err`) included; one that makes something gives 0, with that code at `*out_err` where
+  it has one; every other accessor gives 0, but those of an index, `h264_encoder_last_qp`, `vp8_encoder_last_q`, `vp9_encoder_last_q` and
+  `vp9_encoder_last_ahead_q`, which give -1 as before a first picture (0 is an index). Frames, IVF readers and writers are not checked so.
 
   Each family has its own band of codes for errors that only it reports (`AV1_ERR_*`, `H264_ERR_*`, `H265_ERR_*`, `VP8_ERR_*`, `VP9_ERR_*`); the bands are
   listed in `src/drishti.cyr`. `dr_err_name(code)` is a code's name for a log, never 0: "unsupported feature" for 7,
@@ -655,21 +655,21 @@ not write to it, for later ones are predicted from it.
 | function | |
 |---|---|
 | `vp8_encoder_set_q(enc, q)` | the index from the next picture on |
-| `vp8_encoder_set_bitrate(enc, bps)`, `vp8_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: of what was spent too little or too much before, two seconds' worth of the new one stays at most, and what CBR's buffer holds. Then the mode: `VP8ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
+| `vp8_encoder_set_bitrate(enc, bps)`, `vp8_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: of what was spent too little or too much before, two seconds' worth of the new one stays at most, or twelve pictures' where that is more, and what CBR's buffer holds. Then the mode: `VP8ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
 | `vp8_encoder_set_frame_rate(enc, num, den)`, `vp8_encoder_set_frames_left(enc, n)` | how many pictures a second the target is counted by (30 until set; the stream does not say it), and how many are still to come, the next one among them: told, the target is met over the clip, for the plan, which looks two seconds ahead, knows its end; not told (0), a short clip comes out over its target |
-| `vp8_encoder_set_q_range(enc, least, most)`, `vp8_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that may be chosen, 0 to 127; and CBR's buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
+| `vp8_encoder_set_q_range(enc, least, most)`, `vp8_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that the plan may choose, 0 to 127; through CBR's buffer a picture that does not fit at the last of them is tried past it; and that buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
 | `vp8_encoder_last_q(enc)`, `vp8_encoder_last_bare(enc)`, `vp8_encoder_last_scene(enc, out)` | the last frame's index; whether it did not fit CBR's buffer at any index and is the last picture again; and whether it was weighed as the first of a new scene |
 | `vp8_encoder_set_refs(enc, n)` | how many pictures a macroblock may be predicted from: 1, the last; 2, the golden one too, a new one every eight frames; 3, the default, altref too, the golden one before. Each is searched, and a decoder keeps all three anyway |
 | `vp8_encoder_set_key_interval(enc, n)`, `vp8_encoder_force_key(enc)`, `vp8_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |
-| `vp8_encoder_set_partitions(enc, n)` | 1, 2, 4 or 8 token partitions, which a decoder may read side by side |
+| `vp8_encoder_set_partitions(enc, n)` | 1, 2, 4 or 8 token partitions, which a decoder may read side by side (a picture that is the last one again has one) |
 | `vp8_encoder_set_loop_filter(enc, level, sharpness)` | a level of 0 to 63, or -1, the default, for the encoder's own choice; a sharpness of 0 to 7 |
 | `vp8_encoder_set_version(enc, v)` | 0, the default, to 3: simpler filters, less work for a decoder and less of a picture. Before the first picture only |
 | `vp8_encoder_mbs(enc, k)`, `vp8_encoder_count(enc)`, `vp8_encoder_err(enc)` | the last frame's macroblocks by kind; the frames coded; the sticky error |
 
 **A target.** The controller ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md)) is the one AV1 and H.264 have, one pass without a lookahead. The first
 picture it is asked for is coded twice, once to measure the clip. Key frames are finer than its plan says, for what they have lasts where the scene stands still. Through CBR's buffer a picture that is too
-large is coded again, coarser, and at the last index still too large it is not coded at all: it is the last picture again, in some twenty bytes of a small one. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
-interval's) is larger than what it holds, or where it does not hold even those twenty bytes. `vp8_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
+large is coded again, coarser, and at the last index still too large it is not coded at all: it is the last picture again, in one token partition and as few bytes as that takes: 20 of a small picture, 40 at 512x384. So the buffer never runs dry, but where a key frame that has to be one (the first, a forced one, the
+interval's) is larger than what it holds, or where it does not hold even those bytes. `vp8_encoder_rc_trial`, `_rc_recodes` and `_rc_recode` say what was coded and thrown away.
 
 **Every setting** but the version may change between any two pictures, and is for the next one coded (a mode of rate control asks for its target first); `make conformance-vp8` holds any two of them together, at every kind of size,
 and changed in mid-stream (`matrix`), and `tests/vp8_enc.fcyr` draws them.
@@ -801,9 +801,9 @@ With a target a clip of a second or less may then end an eighth under it: none o
 | `vp9_encoder_set_q(enc, q)` | the index from the next picture on |
 | `vp9_encoder_set_lookahead(enc, n)`, `vp9_encoder_held(enc)` | groups of `n` pictures, 3 to 16 (above); 0, the default: it holds nothing back. And how many pictures it holds now |
 | `vp9_encoder_set_ahead_q(enc, q)` | at a fixed index, that of the pictures coded ahead of their turn; -1, the default: that of the others. With a target they are three quarters of a doubling of the step finer than the plan says |
-| `vp9_encoder_set_bitrate(enc, bps)`, `vp9_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: of what was spent too little or too much before, two seconds' worth of the new one stays at most, and what CBR's buffer holds. Then the mode: `VP9ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
+| `vp9_encoder_set_bitrate(enc, bps)`, `vp9_encoder_set_rc(enc, mode)` | a target of `bps` bits a second (since 0.11.8), from the next picture on: of what was spent too little or too much before, two seconds' worth of the new one stays at most, or twelve pictures' where that is more, and what CBR's buffer holds. Then the mode: `VP9ENC_RC_FIXED` (the default: every frame at the encoder's index), `_VBR` (the target over the clip: what still pictures save, the next ones may spend), `_CBR` (the same through a buffer), `_CQ` (the target, with no plan below the encoder's index). Without a target the last three are refused. All may change between pictures |
 | `vp9_encoder_set_frame_rate(enc, num, den)`, `vp9_encoder_set_frames_left(enc, n)` | how many pictures a second the target is counted by (30 until set; the stream does not say it), and how many are still to come, the next one among them: told, the target is met over the clip, for the plan, which looks two seconds ahead, knows its end; not told (0), a short clip comes out over its target |
-| `vp9_encoder_set_q_range(enc, least, most)`, `vp9_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that may be chosen, 1 to 255; and CBR's buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
+| `vp9_encoder_set_q_range(enc, least, most)`, `vp9_encoder_set_buffer(enc, size_ms, initial_ms)` | the indices that the plan may choose, 1 to 255; through CBR's buffer a picture that does not fit at the last of them is tried past it; and that buffer, in milliseconds of the target: 6000, of which 4000 are there at the start, until set |
 | `vp9_encoder_last_q(enc)`, `vp9_encoder_last_ahead_q(enc)`, `vp9_encoder_last_bare(enc)`, `vp9_encoder_last_scene(enc, out)` | the last frame's index, and that of the last one coded ahead of its turn; whether it did not fit CBR's buffer at any index and is the last picture again; and whether it was weighed as the first of a new scene |
 | `vp9_encoder_set_refs(enc, n)` | how many pictures a block may be predicted from: 1, the last; 2, the golden one too: the last key frame, then a new one every four frames, but none while a picture coded ahead of its turn is still to be shown; 3, the default, altref too, which is the golden one before that, or such a picture. With three a block may take the mean of two, altref and one of the others. Each is searched, so fewer are faster |
 | `vp9_encoder_set_key_interval(enc, n)`, `vp9_encoder_force_key(enc)`, `vp9_encoder_last_key(enc)` | key frames: an interval (0, none after the first), the next one forced, and whether the last was one |

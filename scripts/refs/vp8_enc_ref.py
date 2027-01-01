@@ -186,6 +186,12 @@ class Search:
         return self.j, self.v
 
 
+def smallest(cols, rows):
+    """as many bytes as a frame with nothing in it may have: its headers, a bit for each macroblock with a single neighbour that stands still, and an eighth of one for the
+    others (8.3: a zero vector at 135 or 234 in 256)"""
+    return 21 + (cols + rows + 7) // 8 + cols * rows // 48
+
+
 class Judge(pic.Pictures):
     def __init__(self, tables, decide, refs=3):
         super().__init__(tables)
@@ -739,13 +745,15 @@ def headers(stream, w, h, sets, tables=None):
         since += 1
         q = k['qs'][n - 1] if 'qs' in k else (k['q'] + (n - 1) * k['qstep']) % 128   # (qs: each frame's, of a stream with a target)
         bare = n - 1 in k.get('bares', ())
-        want = dict(key=bool(due), shown=1, version=k['version'], q=q, sharp=k['sharp'], simple=k['version'] & 1, parts=k['parts'], keep=1, new_last=1, seg=0, adjust=0,
+        want = dict(key=bool(due), shown=1, version=k['version'], q=q, sharp=k['sharp'], simple=k['version'] & 1, parts=1 if bare else k['parts'], keep=1, new_last=1, seg=0, adjust=0,
                     new_gf=int(key or golden), new_arf=int(key), copy_gf=0, copy_arf=2 * (golden and k['refs'] > 2), q_delta=[0] * 5, can_skip=1, bias=[0] * 4)
         have = dict({x: getattr(s, x) for x in want if hasattr(s, x) and x != 'key'}, key=key, shown=tag >> 4 & 1)
         if key:
             want['size'], have['size'] = (w, h), tuple(int.from_bytes(f[i:i + 2], 'little') for i in (6, 8))   # (and not to be scaled)
         if bare or k['level'] >= 0 or not k['decide'] & LOOP:
             want['level'], have['level'] = 0 if bare else k['level'] if k['level'] >= 0 else q * 3 >> 3, s.level
+        if bare:
+            want['small'], have['small'] = True, len(f) <= smallest((w + 15) // 16, (h + 15) // 16)
         if k['first']:
             want['fits'], have['fits'] = True, tag >> 5 <= k['first']
         bad = ['%s is %s and not %s' % (x, have[x], want[x]) for x in want if have[x] != want[x]]

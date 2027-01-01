@@ -99,7 +99,7 @@ SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
 PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp9-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp9-enc')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'matrix': 109, 'bd': 33}
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'matrix': 113, 'bd': 33}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
@@ -928,6 +928,9 @@ def followed(c, made, wd):
         dry += left.take(bits[k]) and mode[k] == CBR and not (k in bares and bits[k] == 8) and not (key and k not in scenes)
     if dry:
         return '%d chunks took more than the buffer held' % dry
+    bad = lossy(recon, yuv, c.frames, lambda k: not mode[k] and not qs[k][0])
+    if bad is not None:
+        return 'picture %d is not what it was, at index 0' % bad
     # the same pictures at the same indices: the same bytes, where no picture is shown again and none left out
     if not bares and not drops:
         there = os.path.join(wd, 'enc')
@@ -943,7 +946,7 @@ def followed(c, made, wd):
     except choices.Wrong as x:
         return str(x)
     return dict(qs=qs, bits=bits, first=first, gave=len(listed('GAVE')), bare=len(bares), drops=len(drops), hidden=sum(len(ref.superframe(x)) > 1 for x in chunks), judged=small,
-                scenes=len(begins), nowhere=len(scenes) - len(begins), modes=sum(1 << m for m in set(mode)))
+                exact=sum(not m and not x[0] for m, x in zip(mode, qs)), scenes=len(begins), nowhere=len(scenes) - len(begins), modes=sum(1 << m for m in set(mode)))
 
 
 def rate_case(c, wd):
@@ -971,11 +974,11 @@ MATRIX_W, MATRIX_H = (1, 4, 8, 9, 63, 64, 66, 129, 200, 257, 520, 1030), (1, 8, 
 MATRIX = dict(source=('test', 'life', 'grain', 'pan', 'cuts', 'return'), q=(0, 1, 40, 120, 200, 255), decide=(639, 639, 639, 127, 63, 0, 64, 895), filter=((-1, 0), (-1, 5), (0, 0), (18, 3), (63, 7)),
               tiles=((0, 0), (1, 0), (2, 1), (6, 2)), refs=(1, 2, 3, 3, 3), keyint=(0, 0, 0, 1, 3, 7), order=((), ('ahead', 3), ('ahead', 5), ('look', 3), ('look', 8)), aheadq=(-1, 0, 30, 255),
               rc=gate8.MATRIX_RC, fps=gate8.FPS, buf=gate8.BUFFERS, range=((1, 255), (80, 180)), frames=(3, 5, 9))
-DRAW = dict(gate8.rate_changes(1, 255), q=lambda r: dict(q=r.randint(0, 255)), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)),
+DRAW = dict(gate8.rate_changes(1, 255), q=lambda r: dict(q=r.choice((0, r.randint(0, 255), r.randint(0, 255)))), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)),
             tiles=lambda r: dict(tiles=r.randint(0, 6), rows=r.randint(0, 2)), refs=lambda r: dict(refs=r.randint(1, 3)), keyint=lambda r: dict(keyint=r.randint(0, 5)), key=lambda r: dict(key=1),
-            aheadq=lambda r: dict(aheadq=r.randint(-1, 255)))     # what may change between pictures
+            aheadq=lambda r: dict(aheadq=r.choice((-1, r.randint(0, 255)))))     # what may change between pictures
 MATRIX_OF = {'test': gate8.OWN_SOURCES[0], 'life': gate8.OWN_SOURCES[2], 'grain': gate8.OWN_SOURCES[5], 'pan': SCENES[1], 'cuts': gate8.SOON, 'return': SCENES[0]}
-MATRIX_LEAST = dict(judged=400, scenes=2, hidden=60, gave=30, bare=8, drops=1, changes=500)
+MATRIX_LEAST = dict(judged=400, scenes=2, hidden=60, gave=30, bare=8, drops=1, changes=500, exact=150)
 
 
 def matrix():
@@ -1015,6 +1018,34 @@ def ahead():
     return out
 
 
+# (a still picture, but for a sample in 4001, which is one off: it costs less to lose those than to send them, and at index 0 they are not to be lost)
+SPECKS = "nullsrc=s={0}x{1}:r=30,geq=lum='100+20*mod(floor(X/9)+floor(Y/7)\\,3)+eq(mod(X*31+Y*1057+N*1501\\,4001)\\,0)':cb='128+eq(mod(X*13+Y*929+N*1057\\,4001)\\,0)':cr=128"
+
+
+def exact():
+    """32 clips at index 0, where every picture is the source, under each of the matrix's other settings that act there, drawn anew for each; of half of them some pictures in
+    the middle have another index"""
+    rng, out = random.Random(1199), []
+    for n in range(4):
+        clips = []
+        for i in range(8):
+            w, h, (tiles, rows) = rng.choice((rng.randint(1, 70), rng.randint(1, 70), rng.randint(257, 600))), rng.randint(1, 40), rng.choice(MATRIX['tiles'])
+            sets = dict(q=0, decide=rng.choice(MATRIX['decide']), refs=rng.choice((1, 2, 3, 3)), keyint=rng.choice((0, 0, 1, 3)), tiles=tiles, rows=rows, sharp=rng.randint(0, 7), level=rng.choice((-1, 0, 40)),
+                        aheadq=rng.choice((-1, 0, 90)), at={2: dict(q=rng.randint(1, 255)), 4: dict(q=0)} if i % 2 else {}, **dict([x] if (x := rng.choice(MATRIX['order'])) else []))
+            if i % 4 == 3:
+                w, h = rng.randint(257, 400), rng.randint(40, 90)
+            source = SPECKS if i % 4 == 3 else MATRIX_OF[rng.choice(('test', 'pan', 'grain', 'return'))]
+            clips.append(Own(source.format(max(w, 16), max(h, 16)), w, h, 7, **dict(sets, decide=sets['decide'] | 64 * (source is SPECKS))))
+        out.append(gate8.Owns('exact-%d' % (n + 1), clips))
+    return out
+
+
+def lossy(recon, yuv, frames, at_0):
+    """the first picture, of those coded at index 0, that is not the source; no decoder can say that something was lost"""
+    size = len(yuv) // frames
+    return next((k for k in range(frames) if at_0(k) and recon[k * size:(k + 1) * size] != yuv[k * size:(k + 1) * size]), None)
+
+
 def judge_clip(c, wd):
     made = coded(c, wd)
     if isinstance(made, str):
@@ -1023,9 +1054,13 @@ def judge_clip(c, wd):
         had = followed(c, made, wd)
         return had if isinstance(had, str) else {k: n for k, n in had.items() if k not in ('qs', 'bits', 'first')}
     stream, recon, yuv, said, _ = made
+    own = choices.over(dict(choices.DEFAULTS, **c.sets), c.frames)
+    bad = lossy(recon, yuv, c.frames, lambda k: own[k]['q'] == 0)
+    if bad is not None:
+        return 'picture %d is not what it was, at index 0' % bad
     try:
         sets = scened(c, lit(c, c.sets, yuv), stream, recon, yuv, said)
-        return dict(judged=weighed(c, sets, ref.Tables(), stream, recon, yuv)[0], scenes=len(sets.get('scenes', ())), hidden=sum(len(ref.superframe(x)) > 1 for x in ref.chunks(stream)))
+        return dict(exact=sum(x['q'] == 0 for x in own), judged=weighed(c, sets, ref.Tables(), stream, recon, yuv)[0], scenes=len(sets.get('scenes', ())), hidden=sum(len(ref.superframe(x)) > 1 for x in ref.chunks(stream)))
     except choices.Wrong as x:
         return str(x)
 
@@ -1129,7 +1164,7 @@ def main():
           'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [gate8.Seeds('large', k, LARGE) for k in range(CASES['large'] - 1)],
           'invalid': gate8.invalid('vp9'), 'joined': [gate8.Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': [v for v in manifest() if v.name.startswith(('vp90', 'vp91'))] + [gate8.Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [gate8.Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + ahead() + matrix(), 'bd': gate8.points('vp9')}
+          'rewrite': [v for v in manifest() if v.name.startswith(('vp90', 'vp91'))] + [gate8.Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [gate8.Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + ahead() + exact() + matrix(), 'bd': gate8.points('vp9')}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
     for v in draws + of['large'] + of['enc'] + of['rate'] + of['matrix'] + of['bd']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):

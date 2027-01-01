@@ -9,7 +9,7 @@ promised: it is the list to choose from. An item is small, medium or large by th
 judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one, and
 0.10.7's added H.265's, 0.11.9 VP8's and VP9's.
 
-176 items: 51 AV1, 57 H.264, 15 H.265, 31 VP8 and VP9, 22 of all and the library.
+177 items: 51 AV1, 57 H.264, 15 H.265, 32 VP8 and VP9, 22 of all and the library.
 
 ## AV1
 
@@ -912,7 +912,8 @@ file and line numbers are 0.10.7's. An encoder is out of the family's charter (A
 ## VP8 and VP9
 
 Added by 0.11.9 (2027-01-01), against libvpx 1.17.0, which this family replaces: every control of its `vp8cx.h` and `vp8dx.h`, every
-field of its encoder's configuration and every option of `vpxenc` and `vpxdec` was gone through; file and line numbers are 0.11.9's.
+field of its encoder's configuration and every option of `vpxenc` and `vpxdec` was gone through, what serves its own tests and
+tools left aside; file and line numbers are 0.11.9's.
 All of both formats decodes, so the decoders' list is of conveniences; the encoders' is of quality, speed and uses.
 
 ### Decoder
@@ -960,19 +961,26 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
   Defined by: Encoder's choice; libvpx's ARNR settings, VP9E_SET_KEY_FRAME_FILTERING
 - **VP9: hidden pictures within hidden ones, groups as long as their content allows, how much each block is worth to those
   that refer to it** (medium).
-  Today: One hidden picture a group, groups of one length set by the caller, none in a fade (src/vp9_look.cyr:96).
+  Today: One hidden picture a group, groups of one length set by the caller, none in a fade (src/vp9_look.cyr:99).
   Worth: libvpx gains some percent by each. In three of eight clips the first group behind a key frame would be better without.
   Defined by: Encoder's choice; `vpxenc --auto-alt-ref=2` and above, `--min-gf-interval`, `--enable-tpl`
 - **Two passes, or rate control that looks ahead** (medium).
   Today: One pass that learns of a picture when it is coded (ADR 0004); a scene's key frame is not foreseen, and a long clip with a
   scene every 12 pictures ends 4% over its target.
   Worth: Bits where they are needed before they are needed. The common list has the same of all families.
-  Defined by: Encoder's choice; `vpxenc --passes=2`, `--bias-pct`, `--minsection-pct`, `--maxsection-pct`
+  Defined by: Encoder's choice; `vpxenc --passes=2`, `--bias-pct`, `--minsection-pct`, `--maxsection-pct`, `--corpus-complexity`,
+  the factors behind `--use-vizier-rc-params`
+- **Golden pictures finer than the others, under CBR or at a fixed index** (small).
+  Today: A golden picture is coded as any other is (every eighth in VP8, every fourth in VP9); key frames and hidden ones are finer, and
+  the hidden one's index at a fixed one can be set.
+  Worth: Calls with little motion, which hide nothing and seldom have a key frame: what is fine in one picture stays for the next ones.
+  Defined by: Encoder's choice; libvpx's VP8E_SET_GF_CBR_BOOST_PCT, VP9E_SET_GF_CBR_BOOST_PCT, VP9E_SET_FRAME_PERIODIC_BOOST
 - **A quantizer that changes within a frame: segments by detail, by motion, for a region the caller names, or refreshed in
   turn** (medium).
   Today: Neither encoder writes segments; a frame has one index. Both decoders read them.
   Worth: Better looking pictures at the same bits, faces and flat areas above all; calls without large key frames.
-  Defined by: RFC 6386, 9.3; VP9, 6.2.11; libvpx's aq-mode 1 to 3, VP8E_SET_ROI_MAP, VP9E_SET_ROI_MAP, active maps
+  Defined by: RFC 6386, 9.3; VP9, 6.2.11; libvpx's aq-mode 1 to 4, VP9E_SET_ALT_REF_AQ, VP8E_SET_ROI_MAP, VP9E_SET_ROI_MAP,
+  active maps
 - **Coefficients chosen by what they cost (a trellis)** (medium).
   Today: Each is rounded by itself (vp8_quant, src/vp8_ftx.cyr:109; vp9_quant, src/vp9_ftx.cyr:606). AV1's encoder here has one.
   Worth: Some percent in every encoder that does it.
@@ -997,19 +1005,22 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
   Today: CBR shows the last picture again where none fits; the size of a stream's pictures is the first one's. VP9 predicts from
   references of another size, which the decoder has (src/vp9_inter.cyr) and the encoder does not use; VP8 changes size at key frames.
   Worth: Calls over a line that gets worse.
-  Defined by: VP9, 6.2.5, 8.5.2.3; libvpx's rc_dropframe_thresh, rc_resize_allowed; the common list has a change of size
-- **Bounds on one picture: how far over or under, a key frame's most, an inter frame's most** (small).
-  Today: CBR's buffer alone, and a key frame that has to be one may go past it.
+  Defined by: VP9, 6.2.5, 8.5.2.3; libvpx's rc_dropframe_thresh, VP9E_SET_POSTENCODE_DROP, rc_resize_allowed, VP8E_SET_SCALEMODE; the common
+  list has a change of size
+- **Bounds on one picture: how far over or under, a key frame's most, an inter frame's most; how full CBR's buffer is to be** (small).
+  Today: CBR's buffer alone, and a key frame that has to be one may go past it. Its size and its start can be set; what it is steered to cannot.
   Worth: Lines with little delay.
-  Defined by: libvpx's undershoot and overshoot, VP8E_SET_MAX_INTRA_BITRATE_PCT, VP9E_SET_MAX_INTER_BITRATE_PCT
-- **What a frame refers to and what it replaces, chosen by the caller; temporal and spatial layers** (large).
+  Defined by: libvpx's undershoot and overshoot, rc_buf_optimal_sz, VP8E_SET_MAX_INTRA_BITRATE_PCT, VP9E_SET_MAX_INTER_BITRATE_PCT,
+  VP9E_SET_DISABLE_OVERSHOOT_MAXQ_CBR
+- **What a frame refers to and what it replaces, chosen by the caller, and no loop filter where nothing refers to it; temporal and spatial
+  layers** (large).
   Today: The encoder's own order (src/vp9_enc_p.cyr:40, src/vp8_enc.cyr:64). Layers need it, and references of another size.
   Worth: Video calls of many, recovery from loss without a key frame.
-  Defined by: libvpx's frame flags (VP8_EFLAG_*), temporal layers, VP9E_SET_SVC
+  Defined by: libvpx's frame flags (VP8_EFLAG_*), temporal layers, VP9E_SET_SVC, VP9E_SET_DISABLE_LOOPFILTER's 1
 - **Streams that survive loss: no context from the frame before, no adaptation behind it** (small).
   Today: error_resilient_mode 0, frame_parallel_decoding_mode 0, every frame's contexts kept (vp9_enc_header, src/vp9_enc.cyr:1299).
   Worth: A lost frame costs its picture and not all that follow; decoders may begin a frame before the last is done.
-  Defined by: VP9, 7.2; RFC 6386, 9.11; `vpxenc --error-resilient`, `--frame-parallel`
+  Defined by: VP9, 7.2; RFC 6386, 9.11; `vpxenc --error-resilient`, `--frame-parallel`, VP8_EFLAG_NO_UPD_ENTROPY
 - **VP9's other profiles: 4:2:2, 4:4:0, 4:4:4, 10 and 12 bits** (medium).
   Today: Profile 0 (vp9_enc_takes, src/vp9_enc.cyr:1813). The decoder has all four. The user's decision for this arc (2026-12-29).
   Worth: HDR, and editing.
@@ -1033,10 +1044,10 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
 
 ### What a caller is offered
 
-- **What a decoded frame was: its index, which references it used and replaced** (small).
-  Today: Whether it was a key frame.
+- **What a frame was: its index, its filter's level, which references it used and replaced** (small).
+  Today: A decoder says whether it was a key frame; an encoder its index, its kind and its blocks, and not the level it chose for the filter.
   Worth: Analysis, and calls that repair themselves.
-  Defined by: libvpx's VPXD_GET_LAST_QUANTIZER, VP8D_GET_LAST_REF_USED, VP8D_GET_LAST_REF_UPDATES
+  Defined by: libvpx's VPXD_GET_LAST_QUANTIZER, VP8D_GET_LAST_REF_USED, VP8D_GET_LAST_REF_UPDATES, VP9E_GET_LOOPFILTER_LEVEL
 - **WebM and Matroska, read and written** (medium).
   Today: IVF; the caller takes frames out of a container and puts them in.
   Worth: Nearly every VP8 and VP9 file there is. tarang's work, if it has a container library by then.
@@ -1169,7 +1180,8 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
   copy. A frame can be neither held, released nor backed by memory the caller supplies (src/frame.cyr has no such
   constructor).
   Worth: Players that queue a few pictures ahead of display, and decoding straight into shared or mapped memory.
-  Defined by: dav1d's reference-counted pictures and picture allocator; libaom's external frame buffers
+  Defined by: dav1d's reference-counted pictures and picture allocator; libaom's external frame buffers;
+  libvpx's vpx_codec_set_frame_buffer_functions, VP9_SET_BYTE_ALIGNMENT
 - **What the decoder knows of each block: QP, modes, motion vectors, references** (medium).
   Today: Not offered. The records exist inside (the MI grids of AV1's tile, H.264's macroblock records behind
   h264_decoder_pic, src/h264_dec.cyr:477), but docs/api.md names none of them, and they are dead or overwritten once
