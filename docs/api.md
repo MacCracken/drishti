@@ -696,7 +696,7 @@ interval's) is larger than what it holds, or where it does not hold even those b
 and changed in mid-stream (`matrix`), and `tests/vp8_enc.fcyr` draws them.
 
 **How fast it is:** every decision weighed, some seven pictures of 352x288 a second ([`docs/benchmarks.md`](benchmarks.md)): a camera is faster. An encoder made with `VP8ENC_DECIDE_Y | VP8ENC_DECIDE_P`,
-told one reference (`vp8_encoder_set_refs`) and a loop filter's level, takes two sevenths of the instructions, for a sixth more bytes at the same index (eight pictures of one clip).
+told one reference (`vp8_encoder_set_refs`) and a loop filter's level, takes three eighths of the instructions, for a fifth more bytes at the same index (eight pictures of `foreman` at 30).
 
 **What it does not do** yet: frames that are not shown (altref pictures out of what is to come), segments, a lookahead, threads; [all of it](development/after-v1.md#vp8-and-vp9). The colour space and how a player is to scale
 the pictures up are written as 0. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does
@@ -849,8 +849,8 @@ interval's) is larger than what it holds, or where it does not hold that byte. `
 changed in mid-stream (`matrix`), and `tests/vp9_enc.fcyr` draws them.
 
 **How fast it is:** every decision weighed, about one picture of 352x288 a second ([`docs/benchmarks.md`](benchmarks.md)): this is for files, not for a camera. An encoder made with `VP9ENC_DECIDE_PART | VP9ENC_DECIDE_P` and
-told one reference (`vp9_encoder_set_refs`) takes three tenths of the instructions, for a tenth more bytes at the same index; with `VP9ENC_DECIDE_P` alone and a loop filter's level of the caller's a twenty-fifth, for two fifths more (eight
-pictures of one clip).
+told one reference (`vp9_encoder_set_refs`) takes three tenths of the instructions, for a fifth more bytes at the same index; with `VP9ENC_DECIDE_P` alone and a loop filter's level of the caller's too a twentieth, for two and a half times the bytes
+(eight pictures of `foreman` at 60).
 
 **What it does not do** yet ([all of it](development/after-v1.md#vp8-and-vp9)): segments, pictures of another size than the first, 10 and 12 bits, 4:2:2, 4:4:0 and 4:4:4, threads. The colour
 space is written as unknown. A setting out of its range is `DR_ERR_BOUNDS` and leaves the encoder as it was, and so does a picture it does

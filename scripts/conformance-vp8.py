@@ -553,7 +553,7 @@ def coded(c, wd, tables, asked):
         return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
     # what is kept is bounded by the picture (25 bytes a luma sample of whole macroblocks, ADR 0003), what a call works with by the frame it makes,
     # and by those it made on the way there
-    most = 25 * 256 * ((c.w + 15) // 16) * ((c.h + 15) // 16) + 10 * got['largest'] + (1 << 19)
+    most = 25 * 256 * ((c.w + 15) // 16) * ((c.h + 15) // 16) + 12 * got['largest'] + (1 << 19)
     if got['taken'] > most + sum(int(b) for b in re.findall(r'^(?:TRIAL|GAVE) \d+ \d+ (\d+)$', r.stdout, re.M)):
         return '%s: it took %d bytes of memory, and %d are the most' % (c, got['taken'], most)
     with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:

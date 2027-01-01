@@ -50,6 +50,12 @@ fn sample(seed, p, kind, k, x, y, w): i64 {
         if (v > 255) { return 255; }
         return v;
     }
+    if (kind == 11) {
+        if (p > 0) { return 128; }
+        v = ((x + y) & 3) - 2;
+        if (v < 0) { v = 0 - v; }
+        return 90 + (3 * v) + (21 * k);
+    }
     var dx = (seed % 23) - 11;
     var dy = (seed % 17) - 8;
     if ((kind == 5) && ((((x >> (3 - (p > 0))) + (y >> (3 - (p > 0)))) & 1) != 0)) {
@@ -290,6 +296,123 @@ fn costs() {
     }
     assert_eq(bad, 0, "...and of blocks without tokens");
     assert_gt(tokens, 3000, "(most of them have some)");
+    return 0;
+}
+
+# Nothing that is left before it is made (vp8_enc_dear, and the bounds in vp8_enc_subs) was good enough: whatever bools
+# and tokens cost, a macroblock's luma that was made without a limit comes out the same under the least one that is
+# above its cost: by one mode for all of it or predicted from elsewhere, and as B_PRED beside a chroma; and its chroma
+fn bounds() {
+    test_group("what is left early");
+    var err = 0;
+    var len = 0;
+    var src = dr_frame_new(48, 48, 3, 1, 1, 8, 0, &err);
+    var i = 0;
+    while (i < 2304) { dr_frame_set(src, 0, i % 48, i / 48, mix(i, 1, 91)); i = i + 1; }
+    i = 0;
+    while (i < 576) {
+        dr_frame_set(src, 1, i % 24, i / 24, 100 + (mix(i, 2, 91) >> 3));
+        dr_frame_set(src, 2, i % 24, i / 24, 150 + (mix(i, 3, 91) >> 5));
+        i = i + 1;
+    }
+    var e = vp8_encoder_new(4, VP8ENC_DECIDE_ALL, &err);
+    vp8_encoder_encode(e, src, &len, 0, &err);
+    vp8_enc_place(e, 1, 1);
+    var near = alloc(32);                     # what is above and on the left has tokens, or not
+    store64(e + VP8E_ABOVE, near);
+    store64(e + VP8E_LEFT, near + 16);
+    var one[72];   # bytes: VP8C_SIZE
+    var uv[72];    # bytes: the same
+    dr_fill(&one, 0, 72);
+    dr_fill(&uv, 0, 72);
+    store64(&one + VP8C_LEV, alloc(VP8TK_COEFS * 2));
+    var p = load64(e + VP8E_PLANES);
+    var ps = load64(e + VP8E_PLANES + 8);
+    var from = load64(e + VP8E_PLANES + 16);
+    var fs = load64(e + VP8E_PLANES + 24);
+    var skip = load64(load64(e + VP8E_WHOLE) + VP8F_STATE) + VP8S_P_SKIP;
+    var lost = 0;
+    var gone = 0;
+    var bare = 0;
+    var t = 0;
+    while (t < 3000) {
+        var k = 0;
+        while (k < 32) { store8(near + k, mix(t, k, 92) & 1); k = k + 1; }
+        k = (t % 7) * 8;                      # (that a block ends is cheap and its tokens dear, or the other way round)
+        i = 0;
+        while (i < 2048) {
+            var v = 200 + (mix(t, i, 93) << (4 - (k >> 4)));
+            if ((i & 15) == 0) { v = mix(t, i, 94) << (k >> 4); }
+            elif (k == 48) { v = v >> 7; }    # (or next to nothing)
+            store16(load64(e + VP8E_COSTS) + (i * 2), v);
+            i = i + 1;
+        }
+        store64(skip, 1 + (mix(t, 1, 95) % 255));
+        var dear = 1 << (2 * (mix(t, 2, 95) % 10));
+        store64(e + VP8E_DEAR, dear);
+        store64(e + VP8E_LAM, 64 << (mix(t, 3, 95) % 12));
+        var mode = mix(t, 4, 95) * 8 * dear;
+        var say = ((mix(t, 5, 95) * 8) + vp8_cost0(skip)) * dear;
+        # the source: what one mode for all predicts, and up to 32 more or less
+        vp8_intra(p, ps, 16, t & 3, 1, 1);
+        var wide = 1 << (mix(t, 6, 95) % 7);
+        i = 0;
+        while (i < 256) {
+            var x = (i & 15) * 2;
+            var y = i >> 4;
+            k = load16(p + (y * ps) + x) + (mix(t, i, 96) % wide) - (wide >> 1);
+            store16(from + (y * fs) + x, dr_clip3(0, 255, k));
+            i = i + 1;
+        }
+        var all = 0;
+        var j = 0;
+        if ((t & 4) != 0) {
+            var without = vp8_enc_skipped(e, say);
+            if ((t & 8) != 0) { say = 0; without = 1 << 40; }                # (as vp8_enc_intra asks)
+            vp8_enc_luma(e, (t >> 4) & 1, mode, &one, say, without, VP8ENC_MOST + 1);
+            j = load64(&one + VP8C_J);
+            bare = bare + (load64(&one + VP8C_HAS) == 0);
+            all = vp8_enc_cost(e, load64(&one + VP8C_BARE), without + mode);
+            i = vp8_enc_cost(e, load64(&one + VP8C_SSE), load64(&one + VP8C_RATE) + say);
+            if (i < all) { all = i; }
+            vp8_intra(p, ps, 16, t & 3, 1, 1);
+            vp8_enc_luma(e, (t >> 4) & 1, mode, &one, say, without, all + 2);
+            lost = lost + (load64(&one + VP8C_J) != j);
+            vp8_intra(p, ps, 16, t & 3, 1, 1);
+            vp8_enc_luma(e, (t >> 4) & 1, mode, &one, say, without, all >> 1);
+            gone = gone + (load64(&one + VP8C_J) == VP8ENC_MOST);
+        } else {
+            store64(&uv + VP8C_SSE, mix(t, 7, 95));
+            store64(&uv + VP8C_SAY, mix(t, 8, 95) * 4 * dear);
+            store64(&uv + VP8C_RATE, load64(&uv + VP8C_SAY) + (mix(t, 9, 95) * 16));
+            store64(&uv + VP8C_HAS, mix(t, 10, 95) & 1);
+            vp8_enc_subs(e, mode, VP8ENC_MOST + 1, &one, &uv, say, VP8ENC_MOST + 1);
+            j = load64(&one + VP8C_J);
+            bare = bare + (load64(&one + VP8C_HAS) == 0);
+            all = vp8_enc_sum(e, &one, &uv, say);
+            vp8_enc_subs(e, mode, j + 1, &one, &uv, say, all + 1);
+            lost = lost + (load64(&one + VP8C_J) != j);
+            vp8_enc_subs(e, mode, j + 1, &one, &uv, say, all >> 1);
+            gone = gone + (load64(&one + VP8C_J) == VP8ENC_MOST);
+        }
+        # its chroma, whose source is what was there
+        i = 0;
+        while (i < 3) {
+            vp8_intra(load64(e + VP8E_PLANES + 32), load64(e + VP8E_PLANES + 40), 8, t & 3, 1, 1);
+            vp8_intra(load64(e + VP8E_PLANES + 64), load64(e + VP8E_PLANES + 72), 8, t & 3, 1, 1);
+            all = VP8ENC_MOST + 1;
+            if (i == 1) { all = j + 1; }
+            if (i == 2) { all = j >> 1; }
+            vp8_enc_chroma(e, mode, &one, all);
+            if (i == 0) { j = load64(&one + VP8C_J); }
+            if (i == 1) { lost = lost + (load64(&one + VP8C_J) != j); }
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(lost, 0, "none that was below the limit");
+    assert_gt(gone, 1000, "(and many that are not are left)");
+    assert_gt(bare, 300, "(some are best without a token)");
     return 0;
 }
 
@@ -831,6 +954,7 @@ fn main() {
     assert_gt(Dr_Guard_Num, 500, "...of which there were some");
     dr_alloc_set_guard(0);
     assert_eq(Clips, n, "as many as there are");
+    bounds();
     windows();
     test_group("searches");
     Kept = alloc(VP8ME_PARTS);

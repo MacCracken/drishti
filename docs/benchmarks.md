@@ -317,7 +317,7 @@ The Bjontegaard difference in bits at equal luma PSNR, on ffmpeg's decode of bot
 
 **The bar** (0.11.8): on average no more bits than vpxenc, and for no clip a quarter more. vpxenc sees all of a clip before it codes any of it; drishti goes through it once.
 Where VP8 loses, `calendar` and `square`, little moves and there is much detail: altref pictures out of what is to come, which drishti's VP8 encoder does not have, pay there. VP9 without its
-lookahead takes 4.6% more bits than vpxenc on average, and 38% more on `square`.
+lookahead takes 4.6% more bits than vpxenc on average, and 39% more on `square`.
 
 **What it costs** (`make bench-vpx-encode`, some three minutes), at the second target of `foreman` and of `basket`, beside both passes of the same vpxenc built without its SIMD. Instructions
 do not change with what else the machine does; times do (a load of 12 on 16 threads here):

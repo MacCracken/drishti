@@ -129,4 +129,5 @@ Until 0.11.10 a picture that came out intra, and was tried as a key frame, was c
 encoder where the key frame cost more. What it was as an inter frame is kept now while the key frame is made: its records,
 in the call's arena (0.4 bytes a sample in VP8, 0.9 in VP9), and its picture, one more in the pool from the first such
 trial on. So the bounds that `make conformance-vp8` and `-vp9` hold every clip to are 25 bytes a luma sample for VP8 and 33
-for VP9, beside what does not grow with the picture and ten times the longest frame.
+for VP9, beside what does not grow with the picture and the frames that a call makes: ten times the longest one for VP9,
+twelve for VP8 (noise of 512x512 at index 10 takes ten and two fifths).

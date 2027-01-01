@@ -860,6 +860,8 @@ def sample(seed, p, kind, k, x, y, w):
     if kind == 10:    # ...and the right half of them another one than the left at the end: golden is for this half, altref for that
         scene = (k in (10, 11, 14, 15, 16, 17)) if 2 * x < (w + 1 >> (p > 0)) else {16: 1, 17: 2, 18: 1}.get(k, 0)
         return min(mix(x >> 1, y >> 1, s + 50 * scene) + (mix(x, y, s + 7 * k) & 1), 255)
+    if kind == 11:    # slanting stripes, faint, that grow brighter
+        return 128 if p else 90 + 3 * abs((x + y & 3) - 2) + 21 * k
     # a texture that moves by quarters of a sample: between the values of a lattice of 8 samples; 5: every other piece of 8 samples a side (4 of
     # chroma) the other way, with a little noise; 6: by whole samples, many of them
     dx, dy = seed % 23 - 11, seed % 17 - 8
@@ -962,6 +964,8 @@ CLIPS = [   # seed, w, h, kind, frames, then NAMES. Key frames alone (decide 15 
     (316, 16, 64, 2, 6, 90, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0), (816, 48, 64, 9, 2, 50, 0, 54, -1, 0, 1, 0, 0, 0, 2, -1, 0), (601, 32, 32, 5, 2, 8, 0, 63, -1, 0, 1, 0, 0, 0, 3, -1, 0),
     # ...nor what is left before its residue is made: one that is best without its tokens, which alone are too dear
     (980, 36, 3, 8, 6, 0, 0, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0),
+    # ...nor B_PRED given up where it would win the luma, and lose the macroblock that one mode for all of it would have won
+    (81, 32, 48, 11, 2, 8, 13, 63, -1, 0, 1, 0, 0, 0, 1, -1, 0),
 ]
 
 
