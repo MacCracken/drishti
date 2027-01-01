@@ -561,6 +561,33 @@ shape of the code. Nothing below is promised or ordered beyond the sections; eac
   a judge (s); Random whole-decoder streams, and order count types 1 and 2 with non-reference pictures, in the gate
   (s); The encoder measured on large pictures, long clips and with the others' tools on (s).
 
+### VP8 and VP9
+
+Added by 0.11.9, against libvpx's controls, settings and options.
+
+- **Decoder:** Fewer layers than a stream has: up to a spatial layer, or up to a temporal one (s); Making up what is
+  missing: a lost or damaged frame hidden by what was before it (m); VP8's post-processing: deblocking, blocks of a
+  macroblock, noise added, quality taken from the picture before (m); Decoding less on purpose: no loop filter, key
+  frames alone (s); Pictures at the size the stream asks for (m); A VP8 frame in pieces: its partitions one by one;
+  frames whose partitions are encrypted (s); The pictures a decoder refers to, read and set by the caller (s).
+- **Encoder:** VP8: pictures coded ahead of their turn, hidden, out of what is to come (m); Hidden and key pictures
+  filtered over time before they are coded (m); VP9: hidden pictures within hidden ones, groups as long as their
+  content allows, how much each block is worth to those that refer to it (m); Two passes, or rate control that looks
+  ahead (m); A quantizer that changes within a frame: segments by detail, by motion, for a region the caller names, or
+  refreshed in turn (m); Coefficients chosen by what they cost (a trellis) (m); A frame decided twice, the second time
+  by the probabilities that the first came to (s); Speeds: from the best there is to real time (l); Other goals than
+  squared error: SSIM, screens, film grain; noise taken out first (m); The offsets of the other quantizers: of DC, of
+  chroma, of VP8's Y2 (s); Pictures left out, or coded smaller, to keep a rate (m); Bounds on one picture: how far
+  over or under, a key frame's most, an inter frame's most (s); What a frame refers to and what it replaces, chosen by
+  the caller; temporal and spatial layers (l); Streams that survive loss: no context from the frame before, no
+  adaptation behind it (s); VP9's other profiles: 4:2:2, 4:4:0, 4:4:4, 10 and 12 bits (m); What the stream says of its
+  pictures: colours, range, the size to show them at (s); VP9's levels: held to one, or told which one a stream needs
+  (s); Key frames not too close together; VP9's intra-only frames (s); A rate controller of the caller's (s).
+- **What a caller is offered:** What a decoded frame was: its index, which references it used and replaced (s); WebM
+  and Matroska, read and written (m); A VP8 frame's partitions as they are written (s).
+- **Speed:** SIMD kernels, and threads: VP8's token partitions, VP9's tiles and rows of superblocks (l).
+- **Evidence:** Streams of other makers' encoders: of hardware, of browsers' calls (s).
+
 ### All, and the library around them
 
 - **Encoder:** The decisions changed in mid-stream, and an encoder that keeps to a time budget (s); Two-pass rate

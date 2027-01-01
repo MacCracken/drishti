@@ -1067,10 +1067,24 @@ DEFAULTS = dict(q=60, qstep=0, decide=ALL, level=-1, sharp=0, tiles=0, rows=0, m
 
 
 class Coded:
-    """a frame that is to be: which picture, whether it is shown, a key frame, its quantizer index, its references' slots and those it goes into; again: whether
-    it is no more than the last picture, shown again"""
-    def __init__(self, picture, show, key, q, index, refresh, again=False):
-        self.picture, self.show, self.key, self.q, self.index, self.refresh, self.again = picture, show, key, q, index, refresh, again
+    """a frame that is to be: which picture, whether it is shown, a key frame, its quantizer index, its references' slots and those it goes into; now: the settings
+    it is coded with; again: whether it is no more than the last picture, shown again"""
+    def __init__(self, picture, show, key, q, index, refresh, now, again=False):
+        self.picture, self.show, self.key, self.q, self.index, self.refresh, self.now, self.again = picture, show, key, q, index, refresh, now, again
+
+
+def over(k, pictures):
+    """the settings that each picture is coded with: k, and what changes before it and those before it (k['at']: by picture; its key is the picture's alone)"""
+    out, now = [], {x: v for x, v in k.items() if x != 'at'}
+    for n in range(pictures):
+        now = dict(now, **{x: v for x, v in k.get('at', {}).get(n, {}).items() if x != 'key'})
+        out.append(now)
+    return out
+
+
+def forced(k):
+    """the pictures that are key frames because they are asked for"""
+    return {k['force']} - {0} | {n for n, x in k.get('at', {}).items() if x.get('key')}
 
 
 def early(k, pictures):
@@ -1097,30 +1111,31 @@ def plan(k, pictures):
     itself (look) k has light, which says of two pictures whether the light changes from the one to the other"""
     group = 0                                                  # how many pictures of the group are still to come
     out, since, age, gold, slot, left = [], 0, 0, 1, False, 0   # age: of golden; slot: whether altref is a picture that was coded ahead; left: how many are shown before it
-    for n in range(pictures):
-        q, early = k['qs'][n] if 'qs' in k else ((k['q'] + n * k['qstep']) % 256, k['aheadq'])
-        if not n or n == k['force'] or not k['decide'] & INTER or k['keyint'] and since >= k['keyint'] or n in k.get('scenes', ()):
-            out.append(Coded(n, 1, True, q, [0, 0, 0], 255))
+    keys = forced(k)
+    for n, now in enumerate(over(k, pictures)):
+        q, early = k['qs'][n] if 'qs' in k else ((now['q'] + n * k['qstep']) % 256, now['aheadq'])
+        if not n or n in keys or not k['decide'] & INTER or now['keyint'] and since >= now['keyint'] or n in k.get('scenes', ()):
+            out.append(Coded(n, 1, True, q, [0, 0, 0], 255, now))
             since, age, gold, slot, left, group = 1, 1, 1, False, -1, 0
             continue
-        behind = min(k['ahead'] - 1, pictures - 1 - n) if k['ahead'] and k['refs'] == 3 and (n - 1) % k['ahead'] == 0 else 0
+        behind = min(k['ahead'] - 1, pictures - 1 - n) if k['ahead'] and now['refs'] == 3 and (n - 1) % k['ahead'] == 0 else 0
         if k['look']:
-            if not group:
-                group = min([k['look'], pictures - n] + [k['force'] - n] * (k['force'] > n) + [k['keyint'] - since] * (k['keyint'] > 0))
-                behind = group - 1 if group > 2 and k['refs'] == 3 and not k['light'](n, n + group - 1) else 0
+            if not group:                                      # (without a third picture to refer to there are none)
+                group = 1 if now['refs'] < 3 else min([k['look'], pictures - n] + [x - n for x in keys if x > n] + [now['keyint'] - since] * (now['keyint'] > 0))
+                behind = group - 1 if group > 2 and not k['light'](n, n + group - 1) else 0
             group -= 1
         if behind > 0 and n not in k.get('drops', ()):
             slot, left = True, behind
-            out.append(Coded(n + left, 0, False, early if early >= 0 else q, [0, gold, 3 - gold], 8))
+            out.append(Coded(n + left, 0, False, early if early >= 0 else q, [0, gold, 3 - gold], 8, now))
         if n in k.get('bares', ()):
-            out.append(Coded(n, 1, False, q, None, 0, True))
+            out.append(Coded(n, 1, False, q, None, 0, now, True))
             since, age, left = since + 1, age + 1, left - 1
             continue
         index, refresh = [0, gold, 3 if slot else 3 - gold], 1
         if age >= GOLDEN and left <= 0:
             age, gold, slot = 0, 3 - gold, False
             refresh |= 1 << gold
-        out.append(Coded(n, 1, False, q, index, refresh))
+        out.append(Coded(n, 1, False, q, index, refresh, now))
         since, age, left = since + 1, age + 1, left - 1
     return out
 
@@ -1153,7 +1168,7 @@ def headers(stream, w, h, sets, tables=None):
                 raise Wrong('frame %d, which is the last picture again: %s' % (n - 1, f[:4].hex()))
             continue
         s.uncompressed_header(ref.Bits(f))
-        key, index, refresh, q = c.key, c.index, c.refresh, c.q
+        key, index, refresh, q, k = c.key, c.index, c.refresh, c.q, c.now
         for i in range(8):
             if refresh >> i & 1:
                 s.slots[i] = ref.Slot(s.w, s.h, 1, 1, 8)
@@ -1218,7 +1233,7 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None):
             n, seen = n + 1, seen + 1
             continue
         try:
-            q, key = c.q, c.key
+            q, key, k = c.q, c.key, c.now
             hints = [(0, 0)] * 4 if key else hints
             e = Encoder(s.t, padded(yuv, w, h, c.picture), w, h, q, k['decide'], k['tiles'], k['rows'], None if key else Before(s, k['refs'], hints))
             blocks += same(e, s)

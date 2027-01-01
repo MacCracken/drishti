@@ -1,0 +1,531 @@
+# tests/vp8_enc.fcyr — VP8 ENCODE-PATH fuzz harness (0.11.9), as tests/h264_enc.fcyr is H.264's. The suites and the gate
+# choose their configurations; this harness draws them, and what is done to the encoder between pictures.
+#
+# THE CONTRACT UNDER FUZZ. For any size from 1x1, any quantizer, any set of decisions and any settings that the encoder
+# takes, changed between pictures or not, and for any content (noise, flat, ramps, the extremes, a checker, a texture
+# that moves, scenes that change, the reconstruction just returned):
+#   - every call comes back: no crash, no hang, and no stray access that crashes a child or changes a compared sample
+#     (memory poisoned: a stale pointer reads 0xA5);
+#   - drishti's own decoder makes of each frame exactly the reconstruction the encoder returned;
+#   - a frame has the index that was set, or one in the controller's range, past it only where the range's last did not
+#     fit; CBR's buffer, counted here from the frames alone, never runs dry but by a key frame that has to be one or by
+#     a frame with nothing in it; such a picture is the one before it;
+#   - a key frame stands where one is due, and nowhere else but where a scene costs less as one;
+#   - what must be refused is, with DR_ERR_BOUNDS, and changes nothing: a second encoder that is asked the same but for
+#     the refused calls gives the same bytes;
+#   - no block drishti takes is written past its end (dr_alloc_set_guard), and the encoder keeps nothing in memory that
+#     the caller uses again between calls.
+# That libvpx and ffmpeg decode drishti's streams to its reconstruction is `make conformance-vp8`'s (enc, rate, matrix).
+#
+# Configurations run in forked children, FZ_BATCH to a child, and a crash in a child is reported with its batch instead
+# of ending the harness. Deterministic: the configurations come from a fixed seed, so any failure reproduces (FZ_ONLY =
+# its number runs it alone). `make fuzz` runs FZ_CONFIGS of them; scripts/fuzz-campaign.sh with FUZZ_HARNESS=vp8_enc as
+# many as it is told, from a seed of its own (a fuzz.cfg of "seed configurations").
+include "src/main.cyr"
+
+enum FzConst {
+    FZ_CONFIGS = 320;   # random configurations
+    FZ_BATCH = 10;      # configurations a child runs
+    FZ_ALARM = 120;     # seconds a child may take
+    FZ_PICS = 24;       # the most pictures of one
+}
+var FZ_ONLY = 0 - 1;    # >= 0 (set here): only that configuration, to reproduce a failure
+var Fz_Base = 0;        # a campaign's seed
+
+var Fz_X = 1;
+fn fz_seed(s): i64 { Fz_X = ((s + (Fz_Base * 7919)) * 2654435761) & 0x7FFFFFFF; if (Fz_X == 0) { Fz_X = 1; } return 0; }
+fn fz_rand(): i64 {
+    Fz_X = ((Fz_X * 1103515245) + 12345) & 0x7FFFFFFF;
+    return Fz_X >> 8;
+}
+fn fz_below(n): i64 { return fz_rand() % n; }
+
+# the shared page a child reports through: [0] configurations run, [8] checks made, [16] checks failed, [24] the first
+# failing configuration (-1 none), [32] what failed there (FZ_W_*), [40] 1 once the child finished; and what the
+# configurations met: [48] frames with nothing in them, [56] attempts given up, [72] key frames of scenes, [80] settings
+# changed, [88] calls refused
+var Fz_Page = 0;
+enum FzWhat {
+    FZ_W_NEW = 1;        # vp8_encoder_new refused a valid configuration
+    FZ_W_SET = 2;        # a valid setting refused
+    FZ_W_ENCODE = 3;     # a valid picture refused or failed
+    FZ_W_DECODE = 4;     # drishti's decoder refused a frame, or showed no picture for it
+    FZ_W_RECON = 5;      # the decoded picture is not the reconstruction
+    FZ_W_REFUSE = 7;     # an invalid argument or picture taken, or refused with another code
+    FZ_W_BARE = 8;       # a frame with nothing in it that is not the picture before it
+    FZ_W_INDEX = 9;      # an index that was not set, or outside the range
+    FZ_W_DRY = 10;       # a frame larger than what the buffer held
+    FZ_W_KEY = 11;       # a key frame where none was due, or none where one was
+    FZ_W_TWIN = 12;      # another stream without the refused calls
+    FZ_W_COUNT = 13;     # another number of pictures than were coded
+    FZ_W_PAST = 14;      # a block written past its end
+    FZ_W_SOURCE = 15;    # a source written to
+}
+fn fz_check(cfg, ok, what): i64 {
+    store64(Fz_Page + 8, load64(Fz_Page + 8) + 1);
+    if (ok == 0) {
+        store64(Fz_Page + 16, load64(Fz_Page + 16) + 1);
+        if (load64(Fz_Page + 24) < 0) {
+            store64(Fz_Page + 24, cfg);
+            store64(Fz_Page + 32, what);
+        }
+    }
+    return ok;
+}
+fn fz_count(at, n): i64 { return store64(Fz_Page + at, load64(Fz_Page + at) + n); }
+fn fz_least(a, b): i64 { if (a < b) { return a; } return b; }
+
+# picture number k of w x h samples up to `top` (255 for a valid one), its content one of seven kinds
+fn fz_pic(w, h, top, kind, k): i64 {
+    var e = 0;
+    var f = dr_frame_new(w, h, 3, 1, 1, 8, 0, &e);
+    if (f == 0) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        var y = 0;
+        while (y < dr_frame_plane_height(f, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(f, p)) {
+                var v = 0;
+                if (kind == 0) { v = fz_rand() & 255; }                                      # noise
+                if (kind == 1) { v = ((k * 37) + (p * 50)) & 255; }                           # flat
+                if (kind == 2) { v = ((x * 9) + (y * 5) + (k * 3)) & 255; }                    # ramps
+                if (kind == 3) { if (((x + y + k) & 1) == 0) { v = 255; } }                    # the extremes
+                if (kind == 4) { if ((((x >> 2) + (y >> 2) + k) & 1) == 0) { v = 255; } }      # a checker
+                # a texture that moves
+                if (kind == 5) { v = 40 + (((((x + k) * (x + k) * 3) + (y * y * 5)) >> 4) % 160); }
+                # scenes of four pictures each: a texture that moves, and something else
+                if (kind == 6) {
+                    v = 60 + ((((x + k) * 7) + (y * 13)) & 31) + ((((x + k) >> 3) & 3) * 12);
+                    if ((k & 4) != 0) { v = ((((x * 7919) ^ (y * 104729)) >> 3) & 127) + (((x >> 4) & 1) * 100); }
+                }
+                dr_frame_set(f, p, x, y, v);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    if (top > 255) { dr_frame_set(f, fz_below(3), 0, 0, top); }
+    return f;
+}
+fn fz_same(a, b): i64 {
+    if ((a == 0) || (b == 0)) { return 0; }
+    var p = 0;
+    while (p < 3) {
+        if ((dr_frame_plane_width(a, p) != dr_frame_plane_width(b, p))
+          || (dr_frame_plane_height(a, p) != dr_frame_plane_height(b, p))) {
+            return 0;
+        }
+        var y = 0;
+        while (y < dr_frame_plane_height(a, p)) {
+            var x = 0;
+            while (x < dr_frame_plane_width(a, p)) {
+                if (dr_frame_get(a, p, x, y) != dr_frame_get(b, p, x, y)) { return 0; }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        p = p + 1;
+    }
+    return 1;
+}
+fn fz_copy(f): i64 {
+    var e = 0;
+    var g = dr_frame_new(dr_frame_width(f), dr_frame_height(f), 3, 1, 1, 8, 0, &e);
+    if (g != 0) { dr_frame_copy(g, f); }
+    return g;
+}
+
+# THE SETTINGS AS THE CALLER KNOWS THEM, and CBR's buffer as who plays the stream counts it
+var Fz_Q = 0;
+var Fz_Mode = 0;
+var Fz_Bps = 0;
+var Fz_Num = 0;
+var Fz_Den = 0;
+var Fz_Least = 0;
+var Fz_Most = 0;
+var Fz_Size = 0;
+var Fz_Init = 0;
+var Fz_Full = 0;
+var Fz_Given = 0;
+var Fz_Keyint = 0;
+var Fz_Area = 0;
+fn fz_refill(): i64 {
+    var init = (Fz_Bps * Fz_Init) / 1000;
+    if (Fz_Given == 0) { Fz_Full = init; return 0; }
+    Fz_Full = fz_least(Fz_Full, (Fz_Bps * Fz_Size) / 1000);
+    return 0;
+}
+fn fz_start(): i64 {
+    Fz_Mode = VP8ENC_RC_FIXED;
+    Fz_Bps = 0;
+    Fz_Num = 30;
+    Fz_Den = 1;
+    Fz_Least = 0;
+    Fz_Most = 127;
+    Fz_Size = 6000;
+    Fz_Init = 4000;
+    Fz_Given = 0;
+    Fz_Keyint = 0;
+    return 0;
+}
+# one setting drawn anew, number `what`, each a valid one: whether the encoder took it
+fn fz_set(e, what): i64 {
+    if (what == 0) { Fz_Q = fz_below(128); return vp8_encoder_set_q(e, Fz_Q); }
+    if (what == 1) { return vp8_encoder_set_loop_filter(e, fz_below(65) - 1, fz_below(8)); }
+    if (what == 2) { return vp8_encoder_set_partitions(e, 1 << fz_below(4)); }
+    if (what == 3) { return vp8_encoder_set_refs(e, 1 + fz_below(3)); }
+    if (what == 4) { Fz_Keyint = fz_below(6); return vp8_encoder_set_key_interval(e, Fz_Keyint); }
+    if (what == 5) { return vp8_encoder_set_refs(e, 3); }
+    if (what == 6) {
+        # between a hundredth of a bit and four bits a sample
+        Fz_Bps = 200 + (((Fz_Area * Fz_Num) / Fz_Den) * (1 + fz_below(1 << (2 + fz_below(8))))) / 100;
+        var err = vp8_encoder_set_bitrate(e, Fz_Bps);
+        fz_refill();
+        return err;
+    }
+    if (what == 7) {
+        Fz_Num = 1 + fz_below(200);
+        Fz_Den = 1;
+        if (fz_below(3) == 0) { Fz_Num = 30000; Fz_Den = 1001; }
+        if (fz_below(6) == 0) { Fz_Num = 1; Fz_Den = 1 + fz_below(4); }
+        var err = vp8_encoder_set_frame_rate(e, Fz_Num, Fz_Den);
+        fz_refill();
+        return err;
+    }
+    if (what == 8) {
+        Fz_Least = fz_below(128);
+        Fz_Most = Fz_Least + fz_below(128 - Fz_Least);
+        if (fz_below(2) == 0) { Fz_Most = 127; }
+        return vp8_encoder_set_q_range(e, Fz_Least, Fz_Most);
+    }
+    if (what == 9) { return vp8_encoder_set_frames_left(e, fz_below(2) * fz_below(40)); }
+    if (what == 10) {
+        Fz_Size = 1 + fz_below(1 << (4 + fz_below(9)));
+        Fz_Init = fz_below(Fz_Size + 1);
+        var err = vp8_encoder_set_buffer(e, Fz_Size, Fz_Init);
+        fz_refill();
+        return err;
+    }
+    if (Fz_Bps == 0) { return DR_OK; }
+    var mode = fz_below(4);
+    if ((mode == VP8ENC_RC_CBR) && (Fz_Mode != VP8ENC_RC_CBR)) { Fz_Given = 0; fz_refill(); }
+    Fz_Mode = mode;
+    return vp8_encoder_set_rc(e, mode);
+}
+# what must be refused, whatever the encoder is at, number `what`: whether it was
+fn fz_refused(e, what): i64 {
+    var a = DR_ERR_BOUNDS;
+    var b = DR_ERR_BOUNDS;
+    if (what == 0) { a = vp8_encoder_set_q(e, 0 - 1); b = vp8_encoder_set_q(e, 128); }
+    if (what == 1) { a = vp8_encoder_set_loop_filter(e, 64, 0); b = vp8_encoder_set_loop_filter(e, 5, 8); }
+    if (what == 2) { a = vp8_encoder_set_partitions(e, 3); b = vp8_encoder_set_partitions(e, 16); }
+    if (what == 3) { a = vp8_encoder_set_refs(e, 0); b = vp8_encoder_set_refs(e, 4); }
+    if (what == 4) { a = vp8_encoder_set_key_interval(e, 0 - 1); b = vp8_encoder_set_partitions(e, 0); }
+    if (what == 5) { a = vp8_encoder_set_bitrate(e, 0); b = vp8_encoder_set_bitrate(e, (1 << 40) + 1); }
+    if (what == 6) { a = vp8_encoder_set_frame_rate(e, 0, 1); b = vp8_encoder_set_frame_rate(e, 30, 1 << 21); }
+    if (what == 7) { a = vp8_encoder_set_q_range(e, 0, 128); b = vp8_encoder_set_q_range(e, 9, 8); }
+    if (what == 8) { a = vp8_encoder_set_buffer(e, 0, 0); b = vp8_encoder_set_buffer(e, 50, 51); }
+    if (what == 9) { a = vp8_encoder_set_rc(e, 4); b = vp8_encoder_set_rc(e, 0 - 1); }
+    if (what == 10) { a = vp8_encoder_set_frames_left(e, 0 - 1); b = vp8_encoder_set_version(e, 4); }
+    return (a == DR_ERR_BOUNDS) && (b == DR_ERR_BOUNDS);
+}
+
+# what the twin needs of the first run: the sources, and each picture's frame with its length
+var Fz_Src[24];    # (FZ_PICS u64 each: module globals)
+var Fz_Au[24];
+var Fz_Len[24];
+var Fz_Force[24];  # of a run: which are key frames because they were asked for
+
+# the index that the last frame has: whether it may
+fn fz_index(e): i64 {
+    var q = vp8_encoder_last_q(e);
+    if (Fz_Mode == VP8ENC_RC_FIXED) { return q == Fz_Q; }
+    if (q < Fz_Least) { return 0; }
+    if (q <= Fz_Most) { return 1; }
+    # (past the range only where its last one did not fit)
+    var i = 0;
+    while (i < vp8_encoder_rc_recodes(e)) {
+        var gq = 0;
+        var gb = 0;
+        vp8_encoder_rc_recode(e, i, &gq, &gb);
+        if (gq == Fz_Most) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# one configuration once, all of it drawn from its number: twin 0 with the calls that are refused, 1 without, and then
+# every frame has to be the first run's
+fn fz_run(cfg, twin): i64 {
+    fz_seed(6000 + cfg);
+    fz_start();
+    var w = 1 + fz_below(1 << (2 + fz_below(5)));
+    var h = 1 + fz_below(1 << (2 + fz_below(5)));
+    if (fz_below(12) == 0) { w = 1 + fz_below(600); h = 1 + fz_below(9); }
+    if (fz_below(12) == 0) { h = 1 + fz_below(600); w = 1 + fz_below(9); }
+    Fz_Area = w * h;
+    var decide = VP8ENC_DECIDE_ALL;
+    if (fz_below(3) == 0) { decide = fz_rand() & VP8ENC_DECIDE_ALL; }
+    if (fz_below(3) == 0) { decide = decide | VP8ENC_DECIDE_P; }
+    var pics = 2 + fz_below(6);
+    if ((Fz_Area < 600) && (fz_below(2) == 0)) { pics = FZ_PICS; }
+    var kinds = fz_below(9);         # 7, 8: each picture's content drawn anew
+    var version = fz_below(2) * fz_below(4);
+    var changes = fz_below(3);       # how often settings change between pictures: never, now and then, often
+    var scope = fz_below(4) == 0;    # the caller's memory is another one at each call, and used again
+    Fz_Q = fz_below(128);
+    if (kinds == 6) {                # where a scene may cost less as a key frame
+        w = 24 + fz_below(40);
+        h = 24 + fz_below(40);
+        Fz_Area = w * h;
+        pics = 9 + fz_below(4);
+        decide = VP8ENC_DECIDE_ALL;
+        Fz_Q = 10 + fz_below(60);
+        changes = 0;
+    }
+    var err = 0;
+    var e = vp8_encoder_new(Fz_Q, decide, &err);
+    var dec = vp8_decoder_new();
+    if (fz_check(cfg, (e != 0) && (err == DR_OK) && (dec != 0), FZ_W_NEW) == 0) { return 0; }
+    fz_check(cfg, vp8_encoder_set_version(e, version) == DR_OK, FZ_W_SET);
+    var i = 0;
+    var start = fz_below(12) * (kinds != 6);
+    while (i < start) { fz_check(cfg, fz_set(e, fz_below(11)) == DR_OK, FZ_W_SET); i = i + 1; }
+    if (fz_below(2)) {
+        fz_check(cfg, fz_set(e, 6) == DR_OK, FZ_W_SET);
+        fz_check(cfg, fz_set(e, 11) == DR_OK, FZ_W_SET);
+    }
+    if (twin == 0) {
+        i = 0;
+        while (i < pics) {
+            var kind = kinds;
+            if (kinds > 6) { kind = fz_below(7); }
+            store64(&Fz_Src + (i * 8), fz_pic(w, h, 255, kind, i));
+            i = i + 1;
+        }
+    }
+    dr_fill(&Fz_Force, 0, FZ_PICS * 8);
+    var al = arena_allocator(1 << 16);
+    var draw = 700000 + (cfg * 128);
+    var k = 0;
+    var since = 0;                   # since the last key frame
+    var rec = 0;
+    var last = 0;                    # the last reconstruction, a copy
+    while (k < pics) {
+        fz_seed(draw + k);
+        var often = fz_below(1 + (changes * 3)) * (k > 0);
+        while (often > 1) {
+            fz_check(cfg, fz_set(e, fz_below(12)) == DR_OK, FZ_W_SET);
+            if (twin == 0) { fz_count(80, 1); }
+            often = often - 2;
+        }
+        var bad = fz_below(4);
+        if ((twin == 0) && (bad == 0)) {
+            # settings that it must refuse, and pictures
+            fz_check(cfg, fz_refused(e, fz_below(10 + (k > 0))), FZ_W_REFUSE);
+            var what = fz_below(4);
+            var f = 0;
+            if (what == 0) { f = fz_pic(w, h, 256 + fz_below(60000), 2, k); }       # a sample past 255
+            if ((what == 1) && (k > 0)) { f = fz_pic(w + 1, h, 255, 1, k); }     # another size than the first's
+            if (what == 2) { f = dr_frame_new(w, h, 1, 1, 1, 8, 0, &err); }            # no chroma
+            if (f != 0) {
+                var bl = 7;
+                var br = 7;
+                var bo = vp8_encoder_encode(e, f, &bl, &br, &err);
+                fz_check(cfg, (bo == 0) && (err == DR_ERR_BOUNDS) && (bl == 0) && (br == 0), FZ_W_REFUSE);
+            }
+            if (k > 0) { fz_check(cfg, vp8_encoder_set_version(e, version) == DR_ERR_BOUNDS, FZ_W_REFUSE); }
+            fz_count(88, 1);
+        }
+        fz_seed(draw + k + 50000);          # (from here both runs draw alike)
+        var force = (k > 0) && (fz_below(9) == 0);
+        if (force) {
+            fz_check(cfg, vp8_encoder_force_key(e) == DR_OK, FZ_W_SET);
+            store64(&Fz_Force + (k * 8), 1);
+        }
+        var own = (rec != 0) && (fz_below(7) == 0);
+        var src = load64(&Fz_Src + (k * 8));
+        if (own) { src = rec; }                                                        # what the last call returned
+        var was = fz_copy(src);
+        var len = 7;
+        var now = 7;
+        var out = 0;
+        if (scope) { alloc_push(al); }
+        out = vp8_encoder_encode(e, src, &len, &now, &err);
+        if (scope) {
+            arena_reset(allocator_state(al));
+            dr_fill(alloc(1 << 15), 0xA5, 1 << 15);
+            arena_reset(allocator_state(al));
+            alloc_pop();
+        }
+        if (fz_check(cfg, (out != 0) && (err == DR_OK) && (now != 0), FZ_W_ENCODE) == 0) { return 0; }
+        rec = now;
+        if (own == 0) { fz_check(cfg, fz_same(src, was), FZ_W_SOURCE); }
+        var pic = vp8_decoder_decode(dec, out, len, &err);
+        if (fz_check(cfg, (pic != 0) && (err == DR_OK), FZ_W_DECODE) == 0) { return 0; }
+        fz_check(cfg, fz_same(pic, rec), FZ_W_RECON);
+        # which frame it is
+        var z[32];   # bytes: 4 i64
+        var scene = vp8_encoder_last_scene(e, &z);
+        var bare = vp8_encoder_last_bare(e);
+        var due = (k == 0) || (load64(&Fz_Force + (k * 8)) != 0) || ((decide & VP8ENC_DECIDE_P) == 0)
+        || ((Fz_Keyint > 0) && (since >= Fz_Keyint));
+        var better = (scene != 0) && (load64(&z + 8) < load64(&z)) && (bare == 0);
+        fz_check(cfg, vp8_encoder_last_key(e) == (due || better), FZ_W_KEY);
+        fz_check(cfg, (due == 0) || (scene == 0), FZ_W_KEY);
+        if (vp8_encoder_last_key(e) != 0) { since = 0; }
+        since = since + 1;
+        if (bare) {
+            fz_check(cfg, fz_same(rec, last) && (due == 0), FZ_W_BARE);
+        } else { fz_check(cfg, fz_index(e), FZ_W_INDEX); }
+        if (Fz_Mode == VP8ENC_RC_CBR) {
+            fz_check(cfg, ((len * 8) <= Fz_Full) || due || bare, FZ_W_DRY);
+            Fz_Full = (Fz_Full - (len * 8)) + ((Fz_Bps * Fz_Den) / Fz_Num);
+            Fz_Full = fz_least(Fz_Full, (Fz_Bps * Fz_Size) / 1000);
+            Fz_Given = 1;
+        }
+        last = fz_copy(rec);
+        if (twin == 0) {
+            fz_count(48, bare);
+            fz_count(56, vp8_encoder_rc_recodes(e));
+            fz_count(72, better);
+            var keep = alloc(len);
+            dr_copy(keep, out, len);
+            store64(&Fz_Au + (k * 8), keep);
+            store64(&Fz_Len + (k * 8), len);
+        } else {
+            fz_check(cfg, (len == load64(&Fz_Len + (k * 8))) && memeq(out, load64(&Fz_Au + (k * 8)), len), FZ_W_TWIN);
+        }
+        k = k + 1;
+    }
+    fz_check(cfg, vp8_encoder_count(e) == pics, FZ_W_COUNT);
+    return 1;
+}
+fn fz_config(cfg): i64 {
+    if (fz_run(cfg, 0) != 0) { fz_run(cfg, 1); }
+    var past = 0;
+    fz_check(cfg, dr_alloc_guard_check(&past) == 0, FZ_W_PAST);
+    return store64(Fz_Page, load64(Fz_Page) + 1);
+}
+
+# arguments every encoder must refuse with DR_ERR_BOUNDS, and calls without one
+fn fz_refusals(): i64 {
+    var err = 0;
+    fz_check(9000, (vp8_encoder_new(0 - 1, 0, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9001, (vp8_encoder_new(128, 0, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9002, (vp8_encoder_new(9, 0 - 1, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9003, (vp8_encoder_new(9, 128, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    var len = 0;
+    var rec = 0;
+    var e = vp8_encoder_new(9, VP8ENC_DECIDE_ALL, &err);
+    if (e == 0) { return 0; }
+    fz_check(9004, (vp8_encoder_encode(e, 0, &len, &rec, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    fz_check(9005, (vp8_encoder_encode(0, 0, &len, &rec, &err) == 0) && (err == DR_ERR_BOUNDS), FZ_W_REFUSE);
+    var mode = VP8ENC_RC_VBR;                      # (no target yet)
+    while (mode <= VP8ENC_RC_CQ) {
+        fz_check(9006, vp8_encoder_set_rc(e, mode) == DR_ERR_BOUNDS, FZ_W_REFUSE);
+        mode = mode + 1;
+    }
+    var what = 0;
+    while (what < 11) { fz_check(9010 + what, fz_refused(e, what), FZ_W_REFUSE); what = what + 1; }
+    what = 0;
+    while (what < 11) { fz_check(9030 + what, fz_set(0, what) == DR_ERR_BOUNDS, FZ_W_REFUSE); what = what + 1; }
+    return 0;
+}
+
+fn fz_child(c0, c1): i64 {
+    var page = Fz_Page;
+    store64(page + 40, 0);
+    var pid = sys_fork();
+    if (pid < 0) { return 0 - 1; }
+    if (pid == 0) {
+        syscall(37, FZ_ALARM);   # alarm( ): SIGALRM ends a stuck child, and the parent reports it
+        var c = c0;
+        while (c < c1) {
+            if ((FZ_ONLY < 0) || (FZ_ONLY == c)) { fz_config(c); }
+            c = c + 1;
+        }
+        if (c0 == 0) { fz_refusals(); }
+        store64(page + 40, 1);
+        syscall(SYS_EXIT, 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return 0 - 1; }
+    if ((WIFEXITED(st) == 0) || (WEXITSTATUS(st) != 0) || (load64(page + 40) != 1)) { return 0 - 1; }
+    return 0;
+}
+fn fz_told(at, what: cstring): i64 {
+    print_num(load64(Fz_Page + at));
+    return print(what, strlen(what));
+}
+# how many configurations: those of `make fuzz`, or what fuzz.cfg says behind its seed
+fn fz_many(): i64 {
+    var b[256];   # bytes
+    var n = file_read_all("fuzz.cfg", &b, 255);
+    if (n <= 0) { return FZ_CONFIGS; }
+    var i = 0;
+    while ((i < n) && (load8(&b + i) > 32)) { Fz_Base = (Fz_Base * 10) + load8(&b + i) - 48; i = i + 1; }
+    i = i + 1;
+    var many = 0;
+    while ((i < n) && (load8(&b + i) > 32)) { many = (many * 10) + load8(&b + i) - 48; i = i + 1; }
+    return many;
+}
+
+fn main(): i64 {
+    alloc_init();
+    dr_alloc_set_poison(1);
+    dr_alloc_set_guard(1);
+    var pg = syscall(9, 0, 4096, 3, 0x21, 0 - 1, 0);   # mmap(PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS)
+    assert(pg > 0, "a shared page");
+    if (pg <= 0) { return assert_summary(); }
+    Fz_Page = pg;
+    store64(Fz_Page + 24, 0 - 1);
+    test_group("random configurations: every frame decodes to its reconstruction, refusals change nothing");
+    vp8_enc_tables();                                  # (once, and not in every child)
+    var many = fz_many();
+    var died = 0 - 1;
+    var c = 0;
+    while (c < many) {
+        if (fz_child(c, fz_least(c + FZ_BATCH, many)) != 0) {
+            if (died < 0) { died = c; }
+        }
+        c = c + FZ_BATCH;
+    }
+    if (died >= 0) {
+        print("  FZBAD: a child died or hung in the batch from configuration ", 62);
+        print_num(died);
+        println(" (FZ_ONLY reproduces one)");
+    }
+    assert_eq(died, 0 - 1, "every batch of configurations came back (no crash, no hang)");
+    var first = load64(Fz_Page + 24);
+    if (first >= 0) {
+        print("  FZBAD: configuration ", 23);
+        print_num(first);
+        print(", check kind ", 13);
+        print_num(load64(Fz_Page + 32));
+        println("");
+    }
+    print("  encoder fuzz: ", 16);
+    fz_told(0, " configurations, ");
+    fz_told(8, " checks; ");
+    fz_told(80, " settings changed, ");
+    fz_told(88, " times calls refused, ");
+    fz_told(48, " frames with nothing in them, ");
+    fz_told(56, " attempts given up, ");
+    fz_told(72, " key frames of scenes\n");
+    assert_eq(load64(Fz_Page + 16), 0, "every check held");
+    var want = many;   # configurations to run: all, or the one FZ_ONLY names
+    if (FZ_ONLY >= 0) { want = 1; }
+    assert(load64(Fz_Page) == want, "every configuration ran to its end");
+    assert(load64(Fz_Page + 8) > (want * 20), "the configurations made their checks");
+    if ((FZ_ONLY < 0) && (many >= FZ_CONFIGS)) {
+        assert(load64(Fz_Page + 80) > 300, "settings changed between pictures,");
+        assert(load64(Fz_Page + 88) > 200, "calls were refused,");
+        assert(load64(Fz_Page + 48) > 20, "frames had nothing in them,");
+        assert(load64(Fz_Page + 56) > 100, "attempts given up,");
+        assert(load64(Fz_Page + 72) > 2, "and scenes begun with a key frame");
+    }
+    return assert_summary();
+}

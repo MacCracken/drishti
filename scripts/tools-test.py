@@ -501,6 +501,16 @@ def fuzz_campaign(at):
         t.red('0 of 2 workers ended cleanly', *run)
     t.write('harness.sh', '#!/bin/sh\necho "FZBAD x"; echo "corpus fuzz: 30 mutants"\n')
     t.red('FOUND', *run)
+    # an encoder's: configurations, and its log is what is kept
+    enc = dict(FUZZ_HARNESS='vp9_enc')
+    t.write('harness.sh', '#!/bin/sh\nread seed n save < fuzz.cfg; echo "  encoder fuzz: $n configurations, 9 checks"\n')
+    t.green(*run, env=enc)
+    t.red('0 of 2 workers ended cleanly', *run)
+    t.write('harness.sh', '#!/bin/sh\necho "  FZBAD: configuration 7"; echo "encoder fuzz: 30 configurations"\n')
+    t.red('found-1.log', *run, env=enc)
+    with open(t.path('build/fuzz/found-1.log')) as f:
+        expect('configuration 7' in f.read(), 'the log that names it')
+    t.red('no harness h264_enc', *run, env=dict(FUZZ_HARNESS='h264_enc'))
 
 
 # ---------------------------------------------------------------- a decoder that fails
@@ -1445,7 +1455,22 @@ def gate_vp8_rate(at):
                               buf_ms=s.get('buf', 6000), init_ms=s.get('init', 4000), floor=30).as_encoder(0)
         now.clear()
         now.update(qs=[], frames=[], bares=[])
+        mode, own = s.get('rc', 1), s.get('q', 30)
         for k in range(c.frames):
+            x = s.get('at', {}).get(k, {})           # (each as the page says it, and not by the gate's own `change`)
+            if 'bps' in x:
+                ctl.set_target(x['bps'], 30, 1)
+            if 'buf' in x:
+                ctl.set_buffer(x['buf'], x['init'])
+            if 'rc' in x:
+                mode = x['rc']
+                ctl.set_mode({0: R.VBR, 1: R.VBR, 2: R.CBR}[mode])
+            own = x.get('q', own)
+            if not mode:
+                now['qs'].append(own)
+                now['frames'].append(bytes([1, 0, 0]) + bytes(size(k, own, False) - 3))
+                ctl.count(R.INTER)
+                continue
             q, bare, gave = ctl.picture(R.KEY if not k else R.INTER, lambda at, empty: 8 * size(k, at, empty))
             lines += ['TRIAL 0 %d %d' % ctl.trial] * (not k) + ['GAVE %d %d %d' % (k, *x) for x in gave] + ['BARE %d' % k] * bare
             now['qs'].append(q)
@@ -1476,7 +1501,7 @@ def gate_vp8_rate(at):
     sound = dict(now)
     got = g.rate_case(vbr, at)
     expect(got is not None and got[0] is True and '7 macroblocks judged' in got[1], 'the sound one: %s' % (got,))
-    expect(now['q'] == now['qs'] == now['weighed']['qs'] and now['listed'] == dict(listed=1, decide=63) and now['weighed']['bares'] == [], 'coded again at its indices, and its choices judged by them')
+    expect(now['q'] == now['qs'] == now['weighed']['qs'] and now['listed'] == dict(listed=1, decide=63, at={}) and now['weighed']['bares'] == [], 'coded again at its indices, and its choices judged by them')
 
     def wrong(c, why, **k):
         now.clear()
@@ -1506,6 +1531,17 @@ def gate_vp8_rate(at):
     sound = dict(now, said=re.sub('BARE.*\n', '', now['said']), frames=[x + bytes(400) for x in now['frames']])
     wrong(dry, 'more than the buffer held')
     g.rates.replay = was
+    # settings that change: the target, then CBR through a buffer, an index, and the target again; each at its picture and no other
+    told = {5: dict(bps=40000), 11: dict(buf=60, init=45, rc=2), 17: dict(rc=0, q=77), 22: dict(rc=1, bps=90000)}
+    moved = lambda at: g.Rate('moved', 'a', 64, 64, 30, None, dict(bps=80000, told=1, at=at))
+    settle(moved(told), size)
+    sound = dict(now)
+    got = g.rate_case(moved(told), at)
+    expect(got[0] is True and now['qs'][17:22] == [77] * 5 and now['listed'] == dict(listed=1, decide=63, at={5: {}, 11: {}, 17: {}, 22: {}}), 'the sound one that changes: %s, %s' % (got, now.get('listed')))
+    for k, x, why in ((5, 6, 'the controller'), (11, 12, 'the controller'), (17, 16, 'without a target, and not at 77'), (22, 21, 'the controller')):
+        wrong(moved({x if n == k else n: y for n, y in told.items()}), why)
+    wrong(moved(told | {11: dict(rc=2)}), 'the controller')
+    wrong(moved(told), 'attempts at [18]', said=sound['said'] + 'GAVE 18 9 999\n')
     cases = [g.Whole('rate-model'), vbr, dry]
     expect(g.all_rates(cases)[2] == 'REGRESSED', 'no stream in the third mode')
     with open(os.path.join(at, 'had-tight'), 'w') as f:
@@ -1836,6 +1872,7 @@ def gate_vp8_command(at):
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda ran: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2], '')
     g.all_rates = lambda ran: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2], '')
+    g.all_sizes = lambda ran, least: ('matrix', 'matrix-all', g.case(types.SimpleNamespace(name='all'), 'all sizes')[2] if len(ran) == 113 and least is g.MATRIX_LEAST else 'REGRESSED', '')
     g.bar = lambda codec, ran: ('bd', 'bd-all', g.case(types.SimpleNamespace(name='all'), 'bar')[2] if (codec, len(ran)) == ('vp8', 32) else 'REGRESSED', '')
 
     def main(**env):
@@ -1851,7 +1888,7 @@ def gate_vp8_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'bar']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'all sizes', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound
@@ -2086,11 +2123,82 @@ def gate_vp9(at):
 
 
 @case
+def gate_vpx_matrix(at):
+    """the sections `matrix`: no two values of two settings that are never together, no way in which a picture ends that none has, no setting that does not change; what a
+    case says of its clips, and what of too few"""
+    a, b = load('conformance-vp8.py'), load('conformance-vp9.py')
+    for g, cells, levels in ((a, a.spread([dict(w=w, h=h) for w in a.MATRIX_W for h in a.MATRIX_H], a.MATRIX, 1194), a.MATRIX), (b, a.spread([dict(w=w, h=h) for w in b.MATRIX_W for h in b.MATRIX_H], b.MATRIX, 1219), b.MATRIX)):
+        names = ['w', 'h'] + list(levels)
+        of = dict(levels, w=g.MATRIX_W, h=g.MATRIX_H)
+        lacks = [(n, x, m, y) for n in names for m in names if n < m for x in of[n] for y in of[m] if not any(c[n] == x and c[m] == y for c in cells)]
+        expect(not lacks and len(cells) == len(g.matrix()), 'never together: %s' % lacks[:4])
+        at_all = [x for v in g.matrix() + (g.ahead() if g is b else []) for c in v.clips for x in c.sets['at'].values()]
+        had = {n: sum(n in x for x in at_all) for x in at_all for n in x}
+        want = {'q', 'level', 'sharp', 'refs', 'keyint', 'key', 'rc', 'bps', 'fpsn', 'fpsd', 'buf', 'init', 'qmin', 'qmax', 'left'} | ({'parts'} if g is a else {'tiles', 'rows', 'aheadq'})
+        expect(set(had) == want and min(had.values()) >= 15, 'how often each changes: %s' % had)
+        cases = g.sizes() + (g.ahead() if g is b else []) + g.matrix()
+        expect(len(cases) + 1 == g.CASES['matrix'] and len({v.name for v in cases}) == len(cases), 'as many as there are to be: %d' % len(cases))
+    ends = lambda g, of: len({of(c) for v in g.sizes() for c in v.clips})
+    expect(ends(a, lambda c: (c.w % 16, c.h % 16)) == 256, 'every end within a macroblock')
+    expect(ends(b, lambda c: (c.w % 8, c.h % 8)) == 64 == ends(b, lambda c: ((c.w + 7) // 8 % 8, (c.h + 7) // 8 % 8)), 'every end within a block of 8, and of these within a superblock')
+    # what the drivers read, what each picture is coded with, and CBR's buffer, counted by hand
+    sets = dict(q=9, bps=30000, rc=2, buf=1000, init=500, at={2: dict(q=5, rc=0), 1: dict(bps=60000), 4: dict(rc=2, key=1)})
+    expect(a.settings(sets) == 'q=9 bps=30000 rc=2 buf=1000 init=500 @1 bps=60000 @2 q=5 rc=0 @4 rc=2 key=1', 'the text: %s' % a.settings(sets))
+    expect(a.modes(sets, 6) == [2, 2, 0, 0, 2, 2] and a.modes(dict(bps=9, at={3: dict(rc=3)}, **{'from': 2}), 5) == [0, 0, 1, 3, 3], 'the modes')
+    for refs in (a.choices, b.choices):
+        by = refs.over(dict(refs.DEFAULTS, **sets), 5)
+        expect([x['q'] for x in by] == [9, 9, 5, 5, 5] and by[1]['bps'] == 60000 and 'at' not in by[0] and refs.forced(dict(refs.DEFAULTS, **dict(sets, force=3))) == {3, 4}, 'the settings of each picture')
+    expect(a.without(sets, ('bps', 'rc')) == dict(q=9, buf=1000, init=500, at={1: {}, 2: dict(q=5), 4: dict(key=1)}), 'the settings but some')
+    left = a.Buffer(sets, 2)                         # 15000 of 30000 bits, 1000 a picture
+    expect(left.full == 15000 and not left.take(15000) and left.full == 1000 and left.take(1001) and left.full == 999, 'what a picture takes, and the channel brings')
+    left.change(dict(bps=60000), 2)
+    expect(left.full == 999 and not left.take(0) and left.full == 2999, 'another target: it holds what it held, and 2000 come')
+    left.full = 59000
+    expect(not left.take(0) and left.full == 60000, 'no more than its size')
+    left.change(dict(buf=100, init=50), 2)
+    expect(left.full == 6000, 'a smaller one')
+    left.change({}, 0)
+    left.change({}, 2)
+    expect(left.full == 3000, 'entered again: as it starts')
+    # the second controller, told of changes
+    R = a.rates
+    ctl = R.Vp8Controller(160, 96, 200000, 25, 1)
+    ctl.off = 900000
+    ctl.set_target(200000, 25, 1)
+    expect(ctl.off == 900000, 'the same target')
+    ctl.set_target(100000, 50, 1)
+    expect(ctl.off == 200000 and ctl.bpt == 2000, 'two seconds of another: %d' % ctl.off)
+    ctl.off = -10**9
+    ctl.set_target(100000, 2, 1)
+    expect(ctl.off == -600000, 'a debt, of twelve pictures: %d' % ctl.off)
+    ctl.set_mode(R.CBR)
+    ctl.set_buffer(1000, 250)
+    expect((ctl.off, ctl.fullness()) == (0, 25000), 'as it starts, and another start')
+    ctl.spend(R.INTER, 9, 20000)
+    expect(ctl.fullness() == 55000, 'a picture of 20000, 50000 came')
+    ctl.set_buffer(500, 500)
+    expect(ctl.fullness() == 50000, 'a smaller one is full')
+    ctl.set_target(20000, 2, 1)
+    expect(ctl.fullness() == 10000, '...and with a lower target')
+    # a case, and all of them
+    a.WORK = at
+    clips = [a.Own('a', 16, 16, 3, at={1: dict(q=3, refs=1)}), a.Own('b', 16, 16, 2)]
+    v, said = a.Owns('m-1', clips), {clips[0]: dict(judged=5, gave=2, modes=2), clips[1]: dict(judged=1, scenes=1)}
+    got = a.matrix_case(v, at, lambda c, wd: said[c])
+    expect(got == (True, '5 pictures of 2 clips, 6 judged, 2 gave, 2 changes, 1 scenes'), 'what two clips had: %s' % (got,))
+    expect(a.all_sizes([v], dict(judged=6, changes=2)) == ('matrix', 'matrix-all', 'MATCHED', '6 judged, 2 gave, 5 frames, 2 changes, 1 scenes'), 'enough: %s' % (a.all_sizes([v], {}),))
+    expect(a.all_sizes([v], dict(judged=7, bare=1))[2:] == ('REGRESSED', '6 judged, and 7 are to be; 0 bare, and 1 are to be'), 'too few')
+    said[clips[1]] = 'block 3'
+    expect(a.matrix_case(v, at, lambda c, wd: said[c]) == '%s: block 3' % clips[1], 'a clip that is wrong')
+    expect(a.all_sizes([v, a.Owns('m-2', clips)], {})[2] == 'REGRESSED', 'one that was not judged')
+
+
+@case
 def gate_vpx_clips(at):
     """the clips that VP8's and VP9's encoders are given are the same at every run (until 0.11.8 seven of 25 sources were not: what a run called wrong, the next one
     called right)"""
     a, b = load('conformance-vp8.py'), load('conformance-vp9.py')
-    of = {c.source for g in (a, b) for v in g.owns() for c in v.clips} | {x[1] for g in (a, b) for x in g.RATES} | set(a.SOURCES.values())
+    of = {c.source for g in (a, b) for v in g.owns() + g.sizes() + g.matrix() + (g.ahead() if g is b else []) for c in v.clips if not c.source.startswith('rule=')} | {x[1] for g in (a, b) for x in g.RATES} | set(a.SOURCES.values())
     for text in of:
         for one in re.split(r'[;,]', re.sub(r'\\,|\([^()]*\)', '', text)):
             one = re.sub(r'^(\[\w+\])*', '', one)
@@ -2242,7 +2350,7 @@ def gate_vp9_rate(at):
     sound = dict(now)
     got = g.rate_case(vbr, at)
     expect(got is not None and got[0] is True and '6 ahead of their turn' in got[1] and '7 blocks judged' in got[1], 'the sound one: %s' % (got,))
-    expect(now['q'] == [x for k, (q, early) in enumerate(now['qs']) for x in (q, max(early, 0), 0, min(4, 29 - k) if early >= 0 else 0)] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(listed=1, decide=127), 'coded again at its indices, and its choices judged by them')
+    expect(now['q'] == [x for k, (q, early) in enumerate(now['qs']) for x in (q, max(early, 0), 0, min(4, 29 - k) if early >= 0 else 0)] and now['weighed']['qs'] == now['qs'] and now['listed'] == dict(listed=1, decide=127, at={}), 'coded again at its indices, and its choices judged by them')
 
     def wrong(c, why, **k):
         now.clear()
@@ -2513,6 +2621,7 @@ def gate_vp9_command(at):
     g.the_same = lambda ran: ('rewrite', 'rewrite-all', g.case(types.SimpleNamespace(name='all'), 'the same')[2], '')
     g.everything = lambda cases: ('enc', 'enc-all', g.case(types.SimpleNamespace(name='all'), 'everything')[2] if len(cases) == 65 else 'REGRESSED', '')
     g.all_rates = lambda cases: ('rate', 'rate-all', g.case(types.SimpleNamespace(name='all'), 'all rates')[2] if len(cases) == 20 else 'REGRESSED', '')
+    g.gate8.all_sizes = lambda ran, least, work: ('matrix', 'matrix-all', g.case(types.SimpleNamespace(name='all'), 'all sizes')[2] if (len(ran), work) == (108, g.WORK) and least is g.MATRIX_LEAST else 'REGRESSED', '')
     g.gate8.bar = lambda codec, ran, work: ('bd', 'bd-all', g.case(types.SimpleNamespace(name='all'), 'bar')[2] if (codec, len(ran), work) == ('vp9', 32, g.WORK) else 'REGRESSED', '')
 
     def main(**env):
@@ -2528,7 +2637,7 @@ def gate_vp9_command(at):
     os.makedirs(g.WORK)
     expect(main() == 0 and had == [40, 9], 'every case there is: %s, %s' % (main(), had))
     sound = g.case
-    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'bar']:
+    for sec in list(g.CASES) + ['variety', 'the same', 'everything', 'all rates', 'all sizes', 'bar']:
         g.case = lambda v, s, sec=sec: (s, v.name, 'REGRESSED' if s == sec else 'MATCHED', '')
         expect(main() == 1, 'a red one among %s' % sec)
         g.case = sound

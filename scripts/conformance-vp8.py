@@ -57,6 +57,7 @@ ENVIRONMENT:
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -93,7 +94,7 @@ PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp8-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp8-enc')
 PROG_BOOLS = os.path.join(ROOT, 'build', 'drishti-vp8-bools')   # the same with VBOOL_TRACE
 URL = 'https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/'
-CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'bd': 33}
+CASES = {'tables': 1, 'decode': 62, 'bools': 62, 'random': 41, 'damaged': 14, 'large': 6, 'invalid': 5, 'joined': 12, 'vpxenc': 92, 'rewrite': 73, 'enc': 55, 'rate': 16, 'matrix': 114, 'bd': 33}
 SEEDS = 50       # random streams a case, of all but the last
 LARGE = 2
 REDRAWN = 10
@@ -447,6 +448,12 @@ def rewrite_case(v, wd):
     return True, '%d frames, %d of them the same bytes' % (frames, same)
 
 
+def settings(sets):
+    """as the drivers read them: name=number each, then "@k" and what changes before picture k"""
+    words = lambda x: ' '.join('%s=%d' % y for y in x.items() if y[0] != 'at')
+    return words(sets) + ''.join(' @%d %s' % (k, words(x)) for k, x in sorted(sets.get('at', {}).items()) if x)
+
+
 class Own:
     """a clip for drishti's encoder: what ffmpeg makes it of, and the driver's settings (programs/vp8-enc.cyr)"""
     def __init__(self, source, w, h, frames, **sets):
@@ -459,7 +466,7 @@ class Own:
         return self.all or ((self.w + 15) // 16) * ((self.h + 15) // 16) * (1 + (self.frames - 1) * (self.sets.get('refs', 3) if d & 16 else 1)) <= JUDGED
 
     def __str__(self):
-        return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, ' '.join('%s=%d' % x for x in self.sets.items()))
+        return '%s %dx%d, %d frames, %s' % (self.source.split('=')[0], self.w, self.h, self.frames, settings(self.sets))
 
 
 # (the same every time: `life`, `cellauto` and `gradients` draw what they are not told, and `nullsrc` alone is memory that nobody has written)
@@ -554,7 +561,7 @@ def coded(c, wd, tables, asked):
 def driver(at, c, sets):
     """the encoder's driver over the clip that is there, set so: how it ended, its last line, and that line's numbers"""
     with open(os.path.join(at, 'build', 'vp8-enc.cfg'), 'w') as f:
-        f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, ' '.join('%s=%d' % x for x in sets.items())))
+        f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, settings(sets)))
     r = subprocess.run([PROG_ENC], cwd=at, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
     last = (r.stdout.strip().splitlines() or [''])[-1]
     return r, last, {k: int(n) for k, n in re.findall(r'(\w+)=(-?\d+)', last)}
@@ -643,38 +650,93 @@ def rate_model(v, wd):
     return (True, r.stdout.split('\n')[3]) if "the standard's" in r.stdout else 'cannot judge: the steps were not held to the RFC'
 
 
-def rate_case(c, wd):
-    if isinstance(c, Whole):
-        return rate_model(c, wd)
-    if c.source.endswith('.ivf') and not os.path.exists(os.path.join(VDIR, c.source)):
-        return 'skip: no %s (the section decode fetches it)' % c.source
-    made = coded(c, wd, ref.Tables(), {'libvpx': 0, 'ffmpeg': 0})
-    if isinstance(made, str):
-        return made
-    stream, recon, yuv, said, got = made
-    frames, s, sets = ref.ivf_frames(stream), ref.Stream(ref.Tables()), dict(c.sets)
-    shown = []
+def modes(sets, frames):
+    """the mode of rate control that each picture is coded in (0: the encoder's index), of a stream whose mode begins with one picture (from) and may change (at)"""
+    out, now = [], 0
+    for n in range(frames):
+        if sets.get('bps') and n == sets.get('from', 0):
+            now = sets.get('rc', VBR)
+        now = sets.get('at', {}).get(n, {}).get('rc', now)
+        out.append(now)
+    return out
+
+
+MODES = {0: rates.VBR, VBR: rates.VBR, CBR: rates.CBR, CQ: rates.CQ}   # (a fixed index leaves the controller in VBR)
+
+
+def change(ctl, x, inter):
+    """the controller, told what changes before a picture, in the order the drivers have it"""
+    if 'fpsn' in x:
+        ctl.set_target(ctl.bps, x['fpsn'], x['fpsd'])
+    if 'bps' in x:
+        ctl.set_target(x['bps'], ctl.fpsn, ctl.fpsd)
+    if 'buf' in x:
+        ctl.set_buffer(x['buf'], x['init'])
+    if 'qmin' in x:
+        ctl.qmin, ctl.qmax = x['qmin'], x['qmax']
+    if 'left' in x:
+        ctl.left = x['left']
+    if 'rc' in x:
+        ctl.set_mode(MODES[x['rc']])
+    if 'q' in x:
+        ctl.floor = x['q']
+    if 'keyint' in x:
+        ctl.as_encoder(x['keyint'] if inter else 1)
+
+
+class Buffer:
+    """VP8ENC_RC_CBR's, as who plays the stream counts it, and not as any controller does: what each picture leaves, and what comes in between"""
+    def __init__(self, sets, mode):
+        self.bps, self.num, self.den = sets.get('bps', 0), sets.get('fpsn', 30), sets.get('fpsd', 1)
+        self.size, self.init, self.mode, self.full, self.given = sets.get('buf', 6000), sets.get('init', 4000), mode, 0, 0
+        self.fill()
+
+    def fill(self):
+        self.full = min(self.full, self.bps * self.size // 1000) if self.given else self.bps * self.init // 1000
+
+    def change(self, x, mode):
+        self.bps, self.num, self.den = x.get('bps', self.bps), x.get('fpsn', self.num), x.get('fpsd', self.den)
+        self.size, self.init = x.get('buf', self.size), x.get('init', self.init)
+        if mode != self.mode:
+            self.given = 0
+        self.mode = mode
+        self.fill()
+
+    def take(self, bits):
+        """whether there was less in it than that"""
+        dry = bits > self.full
+        self.full, self.given = min(self.full - bits + self.bps * self.den // self.num, self.bps * self.size // 1000), self.given + 1
+        return dry
+
+
+def without(sets, names):
+    """the settings but some, also of those that change"""
+    return dict({x: v for x, v in sets.items() if x not in names + ('at',)}, at={n: {x: v for x, v in y.items() if x not in names} for n, y in sets.get('at', {}).items()})
+
+
+RATED = ('bps', 'rc', 'told', 'buf', 'init', 'from', 'left', 'q', 'qstep', 'qmin', 'qmax', 'fpsn', 'fpsd')   # what has no say where each picture's index is listed
+
+
+def followed(c, made, wd):
+    """a stream that has a target, all of it or from some picture to some other: the controller comes to every index, the trial and each attempt that was given up; the same
+    indices alone give the same bytes; no buffer runs dry; each header is as it was asked for and, where the clip is small enough, each choice the cheapest. What
+    there was of each thing, or what is wrong"""
+    stream, recon, yuv, said, _ = made
+    frames, s, sets = list(ref.ivf_frames(stream)), ref.Stream(ref.Tables()), dict(c.sets)
+    shown, mode, at = [], modes(sets, c.frames), sets.get('at', {})
     bares = [int(x) for x in re.findall(r'^BARE (\d+)$', said, re.M)]
     for k, f in enumerate(frames):
-        key, at = not f[0] & 1, 3 if f[0] & 1 else 10
+        key, where = not f[0] & 1, 3 if f[0] & 1 else 10
         s.version = f[0] >> 1 & 7
-        s.header(ref.Reader(f[at:at + (int.from_bytes(f[:3], 'little') >> 5)], 0), key)
+        s.header(ref.Reader(f[where:where + (int.from_bytes(f[:3], 'little') >> 5)], 0), key)
         shown.append((s.q, len(f) * 8, k in bares, key))
     trial = [tuple(map(int, x)) for x in re.findall(r'^TRIAL (\d+) (-?\d+) (\d+)$', said, re.M)]
     gave = {}
     for k, q, b in re.findall(r'^GAVE (\d+) (\d+) (\d+)$', said, re.M):
         gave.setdefault(int(k), []).append((int(q), int(b)))
-    first, mode = sets.get('from', 0), sets.get('rc', VBR)
-    if len(trial) != 1 or trial[0][0] != first or not set(gave) <= set(range(first, len(shown))):
-        return 'the trials are %s, with picture %d there is to be one; attempts at %s' % (trial, first, sorted(gave))
-    num, den = sets.get('fpsn', 30), sets.get('fpsd', 1)
-    ctl = rates.Vp8Controller(c.w, c.h, sets['bps'], num, den, sets.get('qmin', 0), sets.get('qmax', 127), left=c.frames if sets.get('told') else 0,
-                              mode={VBR: rates.VBR, CBR: rates.CBR, CQ: rates.CQ}[mode], buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 30)).as_encoder(
-                                  1 if not sets.get('decide', 63) & 16 else sets.get('keyint', 0))
-    for q, _, _, key in shown[:first]:               # (at the encoder's own index, before the target)
-        if q != sets['q']:
-            return 'a frame at %d before there is a target, not at %d' % (q, sets['q'])
-        ctl.count(rates.KEY if key else rates.INTER)
+    first = next(k for k, m in enumerate(mode) if m)
+    if len(trial) != 1 or trial[0][0] != first or not set(gave) | set(bares) <= {k for k, m in enumerate(mode) if m}:
+        return 'the trials are %s, with picture %d there is to be one; attempts at %s, bare %s' % (trial, first, sorted(gave), bares)
     once = [k for k, x in enumerate(shown) if k not in gave and (k != first or trial[0][1] == x[0])]
     try:
         more = scened(c, dict(sets, qs=[x[0] for x in shown], bares=bares, once=once), stream, recon, yuv, said)
@@ -682,40 +744,217 @@ def rate_case(c, wd):
         return str(x)
     # (those that were better key frames, and which of them are: of one that fitted nowhere there is nothing)
     scenes = {x[0]: x[3:] for x in (tuple(map(int, x)) for x in re.findall(r'^SCENE (\d+) [01] (-?\d+) (-?\d+) (\d+) (\d+)$', said, re.M)) if x[2] < x[1]}
-    why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key and k not in scenes else rates.INTER, q, bits, bare, gave.get(k, []), 0, scenes.get(k)) for k, (q, bits, bare, key) in
-                             enumerate(shown) if k >= first], trial[0][1:])
-    if why:
-        return 'the controller comes to something else: %s' % why
+    inter = sets.get('decide', 63) & 16
+    ctl = rates.Vp8Controller(c.w, c.h, sets['bps'], sets.get('fpsn', 30), sets.get('fpsd', 1), sets.get('qmin', 0), sets.get('qmax', 127), left=c.frames if sets.get('told') else 0,
+                              buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 30)).as_encoder(sets.get('keyint', 0) if inter else 1)
+    left, own, pending, dry = Buffer(sets, 0), choices.over(dict(choices.DEFAULTS, **sets), c.frames), trial[0][1:], 0
+    for k, (q, bits, bare, key) in enumerate(shown):
+        if k == sets.get('from', 0):
+            ctl.set_mode(MODES[sets.get('rc', VBR)])
+        change(ctl, at.get(k, {}), inter)
+        left.change(at.get(k, {}), mode[k])
+        if not mode[k]:                              # (at the encoder's own index)
+            want = (own[k]['q'] + k * own[k]['qstep']) % 128
+            if q != want:
+                return 'picture %d at %d without a target, and not at %d' % (k, q, want)
+            ctl.count(rates.KEY if key else rates.INTER)
+            continue
+        why = rates.replay(ctl, [('picture %d' % k, rates.KEY if key and k not in scenes else rates.INTER, q, bits, bare, gave.get(k, []), 0, scenes.get(k))], pending)
+        if why:
+            return 'the controller comes to something else: %s' % why
+        pending = None
+        # (a bare one is as small as any can be)
+        dry += left.take(bits) and mode[k] == CBR and not bare and (not key or k in scenes)
+    if dry:
+        return '%d frames took more than the buffer held' % dry
     # the same pictures at the same indices: the same bytes, where none is bare
     if not bares:
-        at = os.path.join(wd, 'enc')
-        with open(os.path.join(at, 'build', 'vp8-enc.q'), 'wb') as f:
+        there = os.path.join(wd, 'enc')
+        with open(os.path.join(there, 'build', 'vp8-enc.q'), 'wb') as f:
             f.write(bytes(x[0] + 128 * (k in scenes) for k, x in enumerate(shown)))
-        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from')}, listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
-        with open(os.path.join(at, 'build', 'vp8-enc.ivf'), 'rb') as f:
+        r, last, _ = driver(there, c, dict(without(sets, RATED), listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
+        with open(os.path.join(there, 'build', 'vp8-enc.ivf'), 'rb') as f:
             if r.returncode or f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     try:
         small = weighed(c, more, ref.Tables(), stream, recon, yuv, said)
     except choices.Wrong as x:
         return str(x)
-    bits = [x[1] for x in shown]
-    share = sets['bps'] * den / num
-    off = 100 * (sum(bits[first:]) / (share * len(bits[first:])) - 1)
+    return dict(shown=shown, first=first, gave=sum(map(len, gave.values())), bare=len(bares), judged=small, scenes=sum(k not in bares for k in scenes), nowhere=sum(k in bares for k in scenes),
+                modes=sum(1 << m for m in set(mode)))
+
+
+def rate_case(c, wd):
+    if isinstance(c, Whole):
+        return rate_model(c, wd)
+    if c.source.endswith('.ivf') and not os.path.exists(os.path.join(VDIR, c.source)):
+        return 'skip: no %s (the section decode fetches it)' % c.source
+    made = coded(c, wd, ref.Tables(), {'libvpx': 0, 'ffmpeg': 0})
+    had = made if isinstance(made, str) else followed(c, made, wd)
+    if isinstance(had, str):
+        return had
+    shown, first = had.pop('shown'), had.pop('first')
+    bits = [x[1] for x in shown[first:]]
+    off = 100 * (sum(bits) / (c.sets['bps'] * c.sets.get('fpsd', 1) / c.sets.get('fpsn', 30) * len(bits)) - 1)
     if c.within is not None and abs(off) > c.within:
         return '%+.2f%% off the target, and %s%% are allowed' % (off, c.within)
-    dry = 0
-    if mode == CBR:
-        full = sets['bps'] * sets.get('init', 4000) // 1000
-        for k, (q, b, bare, key) in enumerate(shown):
-            dry += b > full and not bare and (not key or k in scenes)    # (a bare one is as small as any can be)
-            full = min(full - b + sets['bps'] * den // num, sets['bps'] * sets.get('buf', 6000) // 1000)
-        if dry:
-            return '%d frames took more than the buffer held' % dry
     with open(os.path.join(WORK, 'had-' + c.name), 'w') as f:   # (for `all_rates`)
-        json.dump(dict(gave=sum(map(len, gave.values())), bare=len(bares), judged=small, scenes=len(scenes), modes=1 << mode), f)
+        json.dump(had, f)
     return True, '%d frames at %d to %d, %+.2f%% off the target, %d attempts given up, %d bare, %d scenes, %d macroblocks judged' % (
-        len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, sum(map(len, gave.values())), len(bares), len(scenes), small)
+        len(shown), min(x[0] for x in shown[first:]), max(x[0] for x in shown), off, had['gave'], had['bare'], had['scenes'], had['judged'])
+
+
+# ---- the matrix (0.11.9): every size, every setting, every two of them, and what changes between pictures
+
+def spread(cells, levels, seed):
+    """settings for each cell, a dict of what it has already: one of its values for each name of `levels`, so that any two values of any two names, the cells' own too, are
+    together in some cell. Each value is taken that still misses most of those that the cell has, the names in an order drawn anew, the best of a few tries; and
+    for what is missing then there are more cells. A value that is there more than once is drawn the more often where nothing is missing"""
+    rng, names = random.Random(seed), list(levels)
+    had = {n: list(dict.fromkeys(c[n] for c in cells)) for n in cells[0]}
+    had.update({a: list(dict.fromkeys(x)) for a, x in levels.items()})
+    missing = {((a, x), (b, y)) for a in had for b in had if a < b and not (a in cells[0] and b in cells[0]) for x in had[a] for y in had[b]}
+    pair = lambda a, x, b, y: ((a, x), (b, y)) if a < b else ((b, y), (a, x))
+    out = []
+    cells = list(cells)
+    while len(out) < len(cells) or missing:
+        if len(out) == len(cells):                   # (one more: a cell that has one of the two, or any, and the rest of them)
+            want = dict(min(missing, key=repr))
+            cells.append(dict(next(c for c in cells if all(c.get(a, x) == x for a, x in want.items() if a in cells[0])), **want))
+        cell, best = cells[len(out)], None
+        for _ in range(TRIES):
+            now, got = dict(cell), 0
+            for a in rng.sample([x for x in names if x not in cell], len(names) - sum(x in cell for x in names)):
+                n, _, x = max((sum(pair(a, x, b, y) in missing for b, y in now.items()), rng.random(), x) for x in map(Value, levels[a]))
+                now[a], got = x.it, got + n
+            if best is None or got > best[0]:
+                best = got, now
+        out.append(best[1])
+        missing -= {pair(a, x, b, y) for a, x in best[1].items() for b, y in best[1].items() if a != b}
+    return out
+
+
+class Value:
+    """a setting's value, of whatever kind, to be put in order with others: any order will do"""
+    def __init__(self, it):
+        self.it = it
+
+    def __lt__(self, other):
+        return repr(self.it) < repr(other.it)
+
+    def __hash__(self):
+        return hash(self.it)
+
+    def __eq__(self, other):
+        return self.it == getattr(other, 'it', other)
+
+
+def changing(rng, frames, draw):
+    """what changes before each picture, of the first what it was set to just before: nothing before two in five, else one or two of the settings that `draw` has by
+    name, each drawn anew"""
+    out = {}
+    for k in range(frames):
+        for name in rng.sample(sorted(draw), rng.choice((0, 0, 1, 1, 2))):
+            out.setdefault(k, {}).update(draw[name](rng))
+    return out
+
+
+def rate_changes(least, top):
+    """how rate control may change: its mode, target, pictures a second, buffer, range of indices, and how many pictures are said to come"""
+    def bounds(r):
+        a = r.randint(least, top)
+        return dict(qmin=a, qmax=r.choice((top, r.randint(a, top))))
+    return dict(rc=lambda r: dict(rc=r.randint(0, 3)), bps=lambda r: dict(bps=int(math.exp(r.uniform(math.log(4000), math.log(2000000))))), fps=lambda r: dict(zip(('fpsn', 'fpsd'), r.choice(FPS))),
+                buf=lambda r: dict(zip(('buf', 'init'), r.choice(BUFFERS))), range=bounds, left=lambda r: dict(left=r.choice((0, 1, 3, 9, 400))))
+
+
+TRIES = 40
+FPS = ((30, 1), (30000, 1001), (1, 2), (240, 1))
+BUFFERS = ((6000, 4000), (500, 250), (100, 100), (40, 0))
+MATRIX_RC = ((0, 0), (VBR, 1), (VBR, 0), (CBR, 1), (CBR, 0), (CQ, 0))   # the mode, and whether it is told how many pictures come
+MATRIX_W, MATRIX_H = (1, 2, 8, 15, 16, 17, 31, 33, 48, 100, 177, 354), (1, 7, 16, 17, 32, 50, 99, 290)
+MATRIX = dict(source=(0, 2, 5, 7, 'cuts', 'return'), q=(0, 4, 40, 90, 127), decide=(127, 63, 15, 0, 16, 119), filter=((-1, 0), (-1, 5), (0, 0), (18, 3), (63, 7)), parts=(1, 2, 4, 8), version=(0, 1, 2, 3),
+              refs=(1, 2, 3), keyint=(0, 1, 2, 5), rc=MATRIX_RC, fps=FPS, buf=BUFFERS, range=((0, 127), (30, 70)), frames=(3, 5, 8))
+
+
+MATRIX_LEAST = dict(judged=3000, scenes=3, gave=25, bare=6, changes=300)
+
+
+def rated_clip(x, rng, draw):
+    """a cell's settings as the drivers have them, but for what is one family's: a target of a fiftieth to two bits a sample, and what changes"""
+    w, h, (num, den) = x['w'], x['h'], x['fps']
+    frames = x['frames'] if w * h < 50000 else 3
+    sets = dict(q=x['q'], decide=x['decide'], level=x['filter'][0], sharp=x['filter'][1], refs=x['refs'], keyint=x['keyint'], rc=x['rc'][0], told=x['rc'][1], fpsn=num, fpsd=den, buf=x['buf'][0],
+                init=x['buf'][1], qmin=x['range'][0], qmax=x['range'][1], bps=max(4000, int(w * h * num / den * math.exp(rng.uniform(math.log(.02), math.log(2))))))
+    return frames, dict(sets, at=changing(rng, frames, draw))
+
+
+SOON = joined(2, 'gradients', 'testsrc', 'mandelbrot', 'zoneplate', 'smptebars')     # another scene every two pictures
+
+
+def matrix():
+    """twelve widths by eight heights, with settings in which any two values of any two are together somewhere"""
+    cells = spread([dict(w=w, h=h) for w in MATRIX_W for h in MATRIX_H], MATRIX, 1194)
+    rng, out = random.Random(1191), []
+    draw = dict(rate_changes(0, 127), q=lambda r: dict(q=r.randint(0, 127)), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)), parts=lambda r: dict(parts=r.choice((1, 2, 4, 8))),
+                refs=lambda r: dict(refs=r.randint(1, 3)), keyint=lambda r: dict(keyint=r.randint(0, 4)), key=lambda r: dict(key=1))
+    for n, x in enumerate(cells):
+        source = {'cuts': SOON, 'return': RETURN}.get(x['source']) or OWN_SOURCES[x['source']]
+        frames, sets = rated_clip(x, rng, draw)
+        out.append(Owns('m-%dx%d' % (x['w'], x['h']) + '-%d' % n * (n >= len(MATRIX_W) * len(MATRIX_H)), [Own(source.format(max(x['w'], 16), max(x['h'], 16)), x['w'], x['h'], frames, **dict(sets, parts=x['parts'], version=x['version']))]))
+    return out
+
+
+def sizes():
+    """a clip for each way in which a picture may end within a macroblock, across and down, of one to three macroblocks a side, and each with settings of its own"""
+    rng, out = random.Random(1192), []
+    for i in range(16):
+        out.append(Owns('sizes-%d' % (i + 1), [Own(rng.choice(OWN_SOURCES).format(w, h) if min(w, h) >= 16 else rng.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, 3, q=rng.choice((0, 10, 50, 127)), refs=rng.randint(1, 3),
+                                                   parts=rng.choice((1, 2, 4, 8)), version=rng.choice((0, 0, 1, 2, 3))) for j in range(16) for w, h in [(16 * rng.randint(0, 2) + i + 1, 16 * rng.randint(0, 2) + j + 1)]]))
+    return out
+
+
+def matrix_case(v, wd, how=None, work=None):
+    """each clip judged as rate's are where it has a target for some picture, and as enc's where it has none"""
+    tot = {}
+    for c in v.clips:
+        had = (how or judge_clip)(c, wd)
+        if isinstance(had, str):
+            return '%s: %s' % (c, had) if not had.startswith(str(c)) else had
+        for k, n in dict(had, frames=c.frames, changes=sum(map(len, c.sets.get('at', {}).values()))).items():
+            tot[k] = tot.get(k, 0) + n
+    with open(os.path.join(work or WORK, 'had-' + v.name), 'w') as f:   # (for `all_sizes`)
+        json.dump(tot, f)
+    return True, '%d pictures of %d clips, %s' % (tot['frames'], len(v.clips), ', '.join('%d %s' % (n, k) for k, n in tot.items() if n and k not in ('frames', 'modes')))
+
+
+def judge_clip(c, wd):
+    made = coded(c, wd, ref.Tables(), {'libvpx': 0, 'ffmpeg': 0})
+    if isinstance(made, str):
+        return made
+    if any(modes(c.sets, c.frames)):
+        had = followed(c, made, wd)
+        return had if isinstance(had, str) else {k: n for k, n in had.items() if k not in ('shown', 'first')}
+    stream, recon, yuv, said, _ = made
+    try:
+        sets = scened(c, c.sets, stream, recon, yuv, said)
+        return dict(judged=weighed(c, sets, ref.Tables(), stream, recon, yuv, said), scenes=len(sets.get('scenes', ())))
+    except choices.Wrong as x:
+        return str(x)
+
+
+def all_sizes(cases, least, work=None):
+    """whether the matrix had between its clips what settings can bring about"""
+    tot = {}
+    for v in cases:
+        path = os.path.join(work or WORK, 'had-' + v.name)
+        if not os.path.exists(path):
+            return 'matrix', 'matrix-all', 'REGRESSED', 'not all of them were judged'
+        with open(path) as f:
+            for k, n in json.load(f).items():
+                tot[k] = tot.get(k, 0) + n
+    few = ['%d %s, and %d are to be' % (tot.get(k, 0), k, n) for k, n in least.items() if tot.get(k, 0) < n]
+    return 'matrix', 'matrix-all', 'REGRESSED' if few else 'MATCHED', '; '.join(few) or ', '.join('%d %s' % (n, k) for k, n in tot.items() if k != 'modes')
 
 
 class Point:
@@ -945,9 +1184,9 @@ def tables_case(v, wd):
 
 
 RUN = {'tables': tables_case, 'decode': decode_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case,
-       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case, 'bd': bd_case}
+       'vpxenc': vpxenc_case, 'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case, 'matrix': matrix_case, 'bd': bd_case}
 NEED = {'bools': ('libvpx',), 'damaged': ('libvpx', 'ffmpeg', 'rfc'), 'random': ('libvpx', 'ffmpeg', 'rfc'), 'large': ('libvpx', 'ffmpeg', 'rfc'), 'tables': ('rfc',), 'decode': (),
-        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc'), 'rate': ('libvpx', 'ffmpeg', 'rfc'), 'bd': ('encoder', 'ffmpeg')}
+        'invalid': ('libvpx', 'ffmpeg', 'rfc'), 'joined': ('libvpx',), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'rfc'), 'rewrite': ('libvpx', 'rfc'), 'enc': ('libvpx', 'ffmpeg', 'rfc'), 'rate': ('libvpx', 'ffmpeg', 'rfc'), 'matrix': ('libvpx', 'ffmpeg', 'rfc'), 'bd': ('encoder', 'ffmpeg')}
 
 
 def case(v, sec):
@@ -992,9 +1231,9 @@ def main():
           'random': draws, 'damaged': [Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [Seeds('large', k, LARGE) for k in range(CASES['large'])],
           'invalid': invalid('vp8'), 'joined': [Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES], 'bd': points('vp8')}
+          'rewrite': manifest() + [Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + matrix(), 'bd': points('vp8')}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws + of['large'] + of['enc'] + of['rate'] + of['bd']:
+    for v in draws + of['large'] + of['enc'] + of['rate'] + of['matrix'] + of['bd']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     results = lib.run(jobs, int(os.environ.get('VP8_CONF_JOBS', str(os.cpu_count() or 4))))
@@ -1012,6 +1251,9 @@ def main():
     if 'rate' in sections and re.search(only, 'rate-all'):
         ran = [r for r in results if r[0] == 'rate']
         results.append(('rate', 'rate-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else all_rates(of['rate']))
+    if 'matrix' in sections and re.search(only, 'matrix-all'):
+        ran = [r for r in results if r[0] == 'matrix']
+        results.append(('matrix', 'matrix-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else all_sizes(of['matrix'], MATRIX_LEAST))
     if 'bd' in sections and re.search(only, 'bd-all'):
         ran = [r for r in results if r[0] == 'bd']
         results.append(('bd', 'bd-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else bar('vp8', of['bd']))

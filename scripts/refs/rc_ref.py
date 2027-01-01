@@ -307,6 +307,7 @@ class Controller:
         self.bps = bps
         self.keyint = keyint    # bite 6: a key frame every keyint pictures (0: none), which the plan counts
         self.since = 0          # ...and the next picture's distance from the last key frame
+        self.given = 0          # the pictures CBR's buffer has given since it was entered
 
     def buf_bits(self):
         return self.bps * self.buf_ms // 1000
@@ -316,6 +317,33 @@ class Controller:
 
     def fullness(self):
         return self.init_bits() + self.off
+
+    def set_target(self, bps, fps_num, fps_den):
+        """another target (0.11.8): CBR's buffer holds what it held, up to its new size, or its new start where no picture has left it yet; else two seconds of the
+        new target, twelve pictures at least, are the most that stays of what was spent too little or too much"""
+        held, was = self.fullness(), self.bpt
+        self.bps, self.fpsn, self.fpsd, self.bpt = bps, fps_num, fps_den, bps * fps_den // fps_num
+        assert 1 <= self.bpt <= 2**40
+        if self.mode == CBR:
+            self.refill(held)
+        elif self.bpt != was:
+            most = max(2 * fps_num // fps_den, WIN_MIN) * self.bpt
+            self.off = max(-most, min(most, self.off))
+
+    def set_buffer(self, buf_ms, init_ms):
+        """another buffer: as with another target"""
+        held, self.buf_ms, self.init_ms = self.fullness(), buf_ms, init_ms
+        if self.mode == CBR:
+            self.refill(held)
+
+    def refill(self, held):
+        self.off = (min(held, self.buf_bits()) if self.given else self.init_bits()) - self.init_bits()
+
+    def set_mode(self, mode):
+        """another mode: CBR entered from another one begins with its buffer as it starts"""
+        if mode == CBR != self.mode:
+            self.off = self.given = 0
+        self.mode = mode
 
     def model(self):
         """the family's: C, B (per frame type), S0, KI, the step an inter frame may take; AV1's here"""
@@ -533,6 +561,7 @@ class Controller:
         self.off += (self.bpt if t != AHEAD else 0) - bits
         self.off = max(-2**60, min(2**60, self.off))      # held within +-DRRC_OFF_MAX (0.8.12), so the budget cannot wrap
         if self.mode == CBR:
+            self.given += 1
             self.off = min(self.off, self.buf_bits() - self.init_bits())
         self.qprev = q
         if t == AHEAD:                                    # (beside the pictures: none of them is done by it)

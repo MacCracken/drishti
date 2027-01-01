@@ -64,6 +64,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -98,7 +99,7 @@ SEEDS_AT = os.path.join(ROOT, 'tests', 'vp9', 'seeds')
 PROG = os.path.join(ROOT, 'build', 'drishti-vp9-bools')
 PROG_AGAIN = os.path.join(ROOT, 'build', 'drishti-vp9-rewrite')
 PROG_ENC = os.path.join(ROOT, 'build', 'drishti-vp9-enc')
-CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'bd': 33}
+CASES = {'tables': 1, 'bools': 314, 'random': 41, 'damaged': 16, 'large': 10, 'invalid': 28, 'joined': 20, 'vpxenc': 133, 'rewrite': 327, 'enc': 66, 'rate': 21, 'matrix': 109, 'bd': 33}
 SEEDS = 50       # random streams a case, of all but the last
 HURT = 50        # damaged streams a case
 LARGE = 2        # large streams a case, of all but the last
@@ -727,8 +728,9 @@ def coded(c, wd):
     r, last, got = driver(at, c, c.sets)
     if r.returncode or not last.startswith('SUMMARY frames=%d ' % c.frames):
         return '%s: the encoder ended with exit %d: %s' % (c, r.returncode, last)
-    # what is kept is bounded by the picture, in whole superblocks, what a call works with by the frame it makes, and by those it made on the way there
-    most = KEPT[0] * 4096 * ((c.w + 63) // 64) * ((c.h + 63) // 64) + 10 * int(got['largest']) + KEPT[1]
+    # what is kept is bounded by the picture, in whole superblocks, and the copies that a lookahead holds; what a call works with by the frame it makes, and by those it
+    # made on the way there
+    most = KEPT[0] * 4096 * ((c.w + 63) // 64) * ((c.h + 63) // 64) + 10 * int(got['largest']) + KEPT[1] + c.sets.get('look', 0) * (3 * (c.w + 15 & ~15) * (c.h + 1) + 1024)
     if int(got['taken']) > most + sum(int(x.split()[-1]) for x in r.stdout.splitlines() if x.startswith(('TRIAL ', 'GAVE '))):
         return '%s: it took %s bytes of memory, and %d are the most' % (c, got['taken'], most)
     with open(files['.ivf'], 'rb') as f, open(files['-recon.yuv'], 'rb') as g:
@@ -753,7 +755,7 @@ def coded(c, wd):
 def driver(at, c, sets):
     """the encoder's driver over the clip that is there, set so: how it ended, its last line, and that line's fields"""
     with open(os.path.join(at, 'build', 'vp9-enc.cfg'), 'w') as f:
-        f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, ' '.join('%s=%d' % x for x in sets.items())))
+        f.write('w=%d h=%d frames=%d %s\n' % (c.w, c.h, c.frames, gate8.settings(sets)))
     r = subprocess.run([PROG_ENC], cwd=at, capture_output=True, text=True, errors='replace', stdin=subprocess.DEVNULL, timeout=TIMEOUT)
     last = (r.stdout.strip().splitlines() or [''])[-1]
     return r, last, dict(re.findall(r'(\w+)=([-\d,]+)', last))
@@ -866,69 +868,73 @@ def rate_model(v, wd):
     return (True, r.stdout.split('\n')[3]) if "the standard's" in r.stdout else "cannot judge: the steps were not held to the standard's text"
 
 
-def rate_case(c, wd):
-    if isinstance(c, gate8.Whole):
-        return rate_model(c, wd)
-    if c.source.endswith('.webm') and not os.path.exists(os.path.join(gate8.VDIR, c.source)):
-        return 'skip: no %s (the section bools fetches it)' % c.source
-    made = coded(c, wd)
-    if isinstance(made, str):
-        return made
+def followed(c, made, wd):
+    """a stream that has a target, all of it or from some picture to some other: as VP8's gate has it, and the frames ahead of their turn have indices, attempts and bits of
+    their own. What there was of each thing, or what is wrong"""
     stream, recon, yuv, said, _ = made
-    sets, s, frames, qs = dict(c.sets), ref.Stream(ref.Tables()), [], []
+    sets, s, qs, mode = dict(c.sets), ref.Stream(ref.Tables()), [], gate8.modes(c.sets, c.frames)
     listed = lambda what: [tuple(map(int, x.split()[1:])) for x in said.splitlines() if x.startswith(what + ' ')]
     bares, drops = ([x[0] for x in listed(what)] for what in ('BARE', 'DROP'))
-    trial, first, mode = listed('TRIAL'), sets.get('from', 0), sets.get('rc', VBR)
-    if len(trial) != 1 or trial[0][0] != first:
-        return 'the trials are %s, with picture %d there is to be one' % (trial, first)
+    trial, first, at = listed('TRIAL'), next(k for k, m in enumerate(mode) if m), sets.get('at', {})
+    if len(trial) != 1 or trial[0][0] != first or not {x[0] for x in listed('GAVE')} | set(bares + drops) <= {k for k, m in enumerate(mode) if m}:
+        return 'the trials are %s, with picture %d there is to be one; attempts at %s, bare %s, left out %s' % (trial, first, [x[:2] for x in listed('GAVE')], bares, drops)
     chunks = list(ref.chunks(stream))
     scenes = {x[0]: x[4:] for x in listed('SCENE') if x[3] < x[2]}     # (those that were better key frames,
     begins = [k for k in scenes if k not in bares]                    # and which of them are: of one that fitted nowhere there is nothing)
     plain = lit(c, sets, yuv)
-    behind = choices.early(dict(choices.DEFAULTS, **dict(plain, scenes=begins)), c.frames)
+    behind, inter = choices.early(dict(choices.DEFAULTS, **dict(plain, scenes=begins)), c.frames), sets.get('decide', 127) & choices.INTER
+    ctl = rates.Vp9Controller(c.w, c.h, sets['bps'], sets.get('fpsn', 30), sets.get('fpsd', 1), sets.get('qmin', 1), sets.get('qmax', 255), left=c.frames if sets.get('told') else 0,
+                              buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 60)).as_encoder(sets.get('keyint', 0) if inter else 1)
+    left, own, pending, dry, bits = gate8.Buffer(sets, 0), choices.over(dict(choices.DEFAULTS, **sets), c.frames), trial[0][1:], 0, [8 * len(x) for x in chunks]
     for k, chunk in enumerate(chunks):
-        gave = [[x[2:] for x in listed('GAVE') if x[:2] == (k, ahead)] for ahead in (0, 1)]
-        parts, had = ref.superframe(chunk), [0, -1]
+        gave, n = [[x[2:] for x in listed('GAVE') if x[:2] == (k, ahead)] for ahead in (0, 1)], 1 + behind.get(k, 0)
+        parts, had, frames, key = ref.superframe(chunk), [0, -1], [], False
         if k in drops:
-            frames.append(('the one ahead of picture %d' % k, rates.AHEAD, gave[1][-1][0], 0, True, gave[1], 1 + behind.get(k, 0), None))
-        for n, f in enumerate(parts):
-            early, again, bits = n + 1 < len(parts), k in bares and n + 1 == len(parts), 8 * len(f)
+            frames.append(('the one ahead of picture %d' % k, rates.AHEAD, gave[1][-1][0], 0, True, gave[1], n, None))
+        for i, f in enumerate(parts):
+            early, again, size = i + 1 < len(parts), k in bares and i + 1 == len(parts), 8 * len(f)
             if again:
                 had[0] = gave[0][-1][0]
             else:
                 s.uncompressed_header(ref.Bits(f))
-                for i in range(8):
-                    if s.refresh >> i & 1:
-                        s.slots[i] = ref.Slot(s.w, s.h, 1, 1, 8)
+                for x in range(8):
+                    if s.refresh >> x & 1:
+                        s.slots[x] = ref.Slot(s.w, s.h, 1, 1, 8)
                 had[early] = s.q
+                key = not early and s.frame_type == ref.KEY
             if not early:
-                bits = 8 * (len(chunk) - sum(map(len, parts[:-1])))
-            t = rates.AHEAD if early else rates.KEY if not again and s.frame_type == ref.KEY and k not in scenes else rates.INTER
-            frames.append(('the one ahead of picture %d' % k if early else 'picture %d' % k, t, had[early], bits, again, gave[early], 1 + behind.get(k, 0),
-                           None if early else scenes.get(k)))
+                size = 8 * (len(chunk) - sum(map(len, parts[:-1])))
+            t = rates.AHEAD if early else rates.KEY if key and k not in scenes else rates.INTER
+            frames.append(('the one ahead of picture %d' % k if early else 'picture %d' % k, t, had[early], size, again, gave[early], n, None if early else scenes.get(k)))
         qs.append(tuple(had))
-    begin = next(i for i, x in enumerate(frames) if x[0].endswith('picture %d' % first))
-    num, den = sets.get('fpsn', 30), sets.get('fpsd', 1)
-    ctl = rates.Vp9Controller(c.w, c.h, sets['bps'], num, den, sets.get('qmin', 1), sets.get('qmax', 255), left=c.frames if sets.get('told') else 0,
-                              mode={VBR: rates.VBR, CBR: rates.CBR, CQ: rates.CQ}[mode], buf_ms=sets.get('buf', 6000), init_ms=sets.get('init', 4000), floor=sets.get('q', 60)).as_encoder(
-                                  1 if not sets.get('decide', 127) & choices.INTER else sets.get('keyint', 0))
-    for name, t, q, _, _, _, n, _ in frames[:begin]:    # (at the encoder's own indices, before the target)
-        if q != (sets.get('aheadq', sets['q']) if t == rates.AHEAD else sets['q']):
-            return '%s at %d before there is a target' % (name, q)
-        if t == rates.AHEAD:
-            ctl.every = n
-        else:
-            ctl.count(t)
-    why = rates.replay(ctl, frames[begin:], trial[0][1:])
-    if why:
-        return 'the controller comes to something else: %s' % why
+        if k == sets.get('from', 0):
+            ctl.set_mode(gate8.MODES[sets.get('rc', VBR)])
+        gate8.change(ctl, at.get(k, {}), inter)
+        left.change(at.get(k, {}), mode[k])
+        if not mode[k]:                              # (at the encoder's own indices)
+            q = (own[k]['q'] + k * own[k]['qstep']) % 256
+            want = [q, (own[k]['aheadq'] if own[k]['aheadq'] >= 0 else q) if len(parts) > 1 else -1]
+            if had != want:
+                return 'picture %d at %s without a target, and not at %s' % (k, had, want)
+            if len(parts) > 1:
+                ctl.every = n
+            ctl.count(rates.KEY if key else rates.INTER)
+            continue
+        why = rates.replay(ctl, frames, pending)
+        if why:
+            return 'the controller comes to something else: %s' % why
+        pending = None
+        # (a byte alone shows a picture again, and nothing is smaller)
+        dry += left.take(bits[k]) and mode[k] == CBR and not (k in bares and bits[k] == 8) and not (key and k not in scenes)
+    if dry:
+        return '%d chunks took more than the buffer held' % dry
     # the same pictures at the same indices: the same bytes, where no picture is shown again and none left out
     if not bares and not drops:
-        at = os.path.join(wd, 'enc')
-        with open(os.path.join(at, 'build', 'vp9-enc.q'), 'wb') as f:
+        there = os.path.join(wd, 'enc')
+        with open(os.path.join(there, 'build', 'vp9-enc.q'), 'wb') as f:
             f.write(bytes(x for k, (q, early) in enumerate(qs) for x in (q, max(early, 0), k in begins, behind.get(k, 0))))
-        r, last, _ = driver(at, c, dict({k: v for k, v in sets.items() if k not in ('bps', 'rc', 'told', 'buf', 'init', 'from', 'ahead', 'look')}, listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
-        with open(os.path.join(at, 'build', 'vp9-enc.ivf'), 'rb') as f:
+        r, last, _ = driver(there, c, dict(gate8.without(sets, gate8.RATED + ('ahead', 'look', 'aheadq')), listed=1, decide=sets.get('decide', choices.ALL) & ~choices.SCENE))
+        with open(os.path.join(there, 'build', 'vp9-enc.ivf'), 'rb') as f:
             if r.returncode or f.read() != stream:
                 return 'coded at the same indices it is another stream: %s' % last
     once = [k for k in range(c.frames) if not any(x[:2] == (k, 0) for x in listed('GAVE')) and (k != first or trial[0][1] == qs[k][0])]
@@ -936,24 +942,92 @@ def rate_case(c, wd):
         small, _ = weighed(c, scened(c, dict(plain, qs=qs, bares=bares, drops=drops, once=once), stream, recon, yuv, said), ref.Tables(), stream, recon, yuv)
     except choices.Wrong as x:
         return str(x)
-    bits = [8 * len(x) for x in chunks]
-    share = sets['bps'] * den / num
-    off = 100 * (sum(bits[first:]) / (share * len(bits[first:])) - 1)
+    return dict(qs=qs, bits=bits, first=first, gave=len(listed('GAVE')), bare=len(bares), drops=len(drops), hidden=sum(len(ref.superframe(x)) > 1 for x in chunks), judged=small,
+                scenes=len(begins), nowhere=len(scenes) - len(begins), modes=sum(1 << m for m in set(mode)))
+
+
+def rate_case(c, wd):
+    if isinstance(c, gate8.Whole):
+        return rate_model(c, wd)
+    if c.source.endswith('.webm') and not os.path.exists(os.path.join(gate8.VDIR, c.source)):
+        return 'skip: no %s (the section bools fetches it)' % c.source
+    made = coded(c, wd)
+    had = made if isinstance(made, str) else followed(c, made, wd)
+    if isinstance(had, str):
+        return had
+    qs, bits, first = (had.pop(x) for x in ('qs', 'bits', 'first'))
+    off = 100 * (sum(bits[first:]) / (c.sets['bps'] * c.sets.get('fpsd', 1) / c.sets.get('fpsn', 30) * len(bits[first:])) - 1)
     if c.within is not None and abs(off) > c.within:
         return '%+.2f%% off the target, and %s%% are allowed' % (off, c.within)
-    if mode == CBR:
-        full, dry = sets['bps'] * sets.get('init', 4000) // 1000, 0
-        for k, b in enumerate(bits):                 # (a byte alone shows a picture again, and nothing is smaller)
-            dry += b > full and not (k in bares and b == 8) and not any(x[0] == 'picture %d' % k and x[1] == rates.KEY for x in frames)
-            full = min(full - b + sets['bps'] * den // num, sets['bps'] * sets.get('buf', 6000) // 1000)
-        if dry:
-            return '%d chunks took more than the buffer held' % dry
-    gave = len(listed('GAVE'))
-    hidden = sum(len(ref.superframe(x)) > 1 for x in chunks)
     with open(os.path.join(WORK, 'had-' + c.name), 'w') as f:   # (for `all_rates`)
-        json.dump(dict(gave=gave, bare=len(bares), drops=len(drops), hidden=hidden, judged=small, scenes=len(begins), nowhere=len(scenes) - len(begins), modes=1 << mode), f)
+        json.dump(had, f)
     return True, '%d pictures at %d to %d, %+.2f%% off the target, %d ahead of their turn, %d attempts given up, %d shown again, %d left out, %d scenes, %d blocks judged' % (
-        len(chunks), min(x[0] for x in qs[first:]), max(x[0] for x in qs), off, hidden, gave, len(bares), len(drops), len(begins), small)
+        len(bits), min(x[0] for x in qs[first:]), max(x[0] for x in qs), off, *(had[x] for x in ('hidden', 'gave', 'bare', 'drops', 'scenes', 'judged')))
+
+
+# ---- the matrix (0.11.9), as VP8's gate has it: widths and heights on both sides of a block of 8 and a superblock, and with room for one tile, two and four
+
+MATRIX_W, MATRIX_H = (1, 4, 8, 9, 63, 64, 66, 129, 200, 257, 520, 1030), (1, 8, 15, 64, 65, 72, 130, 290)
+MATRIX = dict(source=('test', 'life', 'grain', 'pan', 'cuts', 'return'), q=(0, 1, 40, 120, 200, 255), decide=(639, 639, 639, 127, 63, 0, 64, 895), filter=((-1, 0), (-1, 5), (0, 0), (18, 3), (63, 7)),
+              tiles=((0, 0), (1, 0), (2, 1), (6, 2)), refs=(1, 2, 3, 3, 3), keyint=(0, 0, 0, 1, 3, 7), order=((), ('ahead', 3), ('ahead', 5), ('look', 3), ('look', 8)), aheadq=(-1, 0, 30, 255),
+              rc=gate8.MATRIX_RC, fps=gate8.FPS, buf=gate8.BUFFERS, range=((1, 255), (80, 180)), frames=(3, 5, 9))
+DRAW = dict(gate8.rate_changes(1, 255), q=lambda r: dict(q=r.randint(0, 255)), filter=lambda r: dict(level=r.choice((-1, 0, r.randint(1, 63))), sharp=r.randint(0, 7)),
+            tiles=lambda r: dict(tiles=r.randint(0, 6), rows=r.randint(0, 2)), refs=lambda r: dict(refs=r.randint(1, 3)), keyint=lambda r: dict(keyint=r.randint(0, 5)), key=lambda r: dict(key=1),
+            aheadq=lambda r: dict(aheadq=r.randint(-1, 255)))     # what may change between pictures
+MATRIX_OF = {'test': gate8.OWN_SOURCES[0], 'life': gate8.OWN_SOURCES[2], 'grain': gate8.OWN_SOURCES[5], 'pan': SCENES[1], 'cuts': gate8.SOON, 'return': SCENES[0]}
+MATRIX_LEAST = dict(judged=400, scenes=2, hidden=60, gave=30, bare=8, drops=1, changes=500)
+
+
+def matrix():
+    """twelve widths by eight heights, with settings in which any two values of any two are together somewhere"""
+    cells = gate8.spread([dict(w=w, h=h) for w in MATRIX_W for h in MATRIX_H], MATRIX, 1219)
+    rng, out = random.Random(1196), []
+    for n, x in enumerate(cells):
+        frames, sets = gate8.rated_clip(x, rng, DRAW)
+        sets = dict(sets, tiles=x['tiles'][0], rows=x['tiles'][1], aheadq=x['aheadq'], **dict([x['order']] if x['order'] else []))
+        out.append(gate8.Owns('m-%dx%d' % (x['w'], x['h']) + '-%d' % n * (n >= len(MATRIX_W) * len(MATRIX_H)),
+                              [Own(MATRIX_OF[x['source']].format(max(x['w'], 16), max(x['h'], 16)), x['w'], x['h'], frames, **sets)]))
+    return out
+
+
+def sizes():
+    """64 clips: every number of blocks of 8 in the last superblock, across with down, and every way in which the last of these blocks may be cut, across with down; half of
+    them a superblock wider or higher"""
+    rng, out = random.Random(1197), []
+    for c in range(1, 9):
+        of = [(8 * c - (3 * c + 5 * r) % 8 + 64 * rng.randint(0, 1), 8 * r - (c + 2 * r) % 8 + 64 * rng.randint(0, 1)) for r in range(1, 9)]
+        out.append(gate8.Owns('sizes-%d' % c, [Own(rng.choice(OWN_SOURCES).format(max(w, 16), max(h, 16)), w, h, 4, q=rng.choice((0, 30, 120, 255)), refs=rng.randint(1, 3), **rng.choice((
+            {}, dict(ahead=3), dict(look=3), dict(look=4), dict(rows=1)))) for w, h in of]))
+    return out
+
+
+def ahead():
+    """24 clips of some length with pictures ahead of their turn, most by the encoder's own choice, and with whatever may change in between"""
+    rng, out = random.Random(1198), []
+    for n in range(4):
+        clips = []
+        for _ in range(6):
+            w, h, (num, den) = rng.randint(17, 90), rng.randint(17, 90), rng.choice(gate8.FPS)
+            sets = dict([rng.choice((('look', 3), ('look', 4), ('look', 8), ('look', 16), ('ahead', 4)))], q=rng.choice((20, 80, 160)), aheadq=rng.choice((-1, 15)), keyint=rng.choice((0, 0, 7)), rc=rng.randint(0, 3),
+                        fpsn=num, fpsd=den, bps=max(4000, int(w * h * num / den * math.exp(rng.uniform(math.log(.02), math.log(1))))), at=gate8.changing(rng, 18, DRAW))
+            clips.append(Own(MATRIX_OF[rng.choice(('test', 'pan', 'pan', 'grain', 'return'))].format(w, h), w, h, 18, **sets))
+        out.append(gate8.Owns('ahead-%d' % (n + 1), clips))
+    return out
+
+
+def judge_clip(c, wd):
+    made = coded(c, wd)
+    if isinstance(made, str):
+        return made
+    if any(gate8.modes(c.sets, c.frames)):
+        had = followed(c, made, wd)
+        return had if isinstance(had, str) else {k: n for k, n in had.items() if k not in ('qs', 'bits', 'first')}
+    stream, recon, yuv, said, _ = made
+    try:
+        sets = scened(c, lit(c, c.sets, yuv), stream, recon, yuv, said)
+        return dict(judged=weighed(c, sets, ref.Tables(), stream, recon, yuv)[0], scenes=len(sets.get('scenes', ())), hidden=sum(len(ref.superframe(x)) > 1 for x in ref.chunks(stream)))
+    except choices.Wrong as x:
+        return str(x)
 
 
 def all_rates(cases):
@@ -992,9 +1066,9 @@ def everything(cases):
 
 
 RUN = {'tables': tables_case, 'bools': bools_case, 'random': random_case, 'damaged': damaged_case, 'large': random_case, 'invalid': invalid_case, 'joined': joined_case, 'vpxenc': vpxenc_case,
-       'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case, 'bd': lambda v, wd: gate8.bd_case(v, wd, PROG_ENC, WORK)}
+       'rewrite': rewrite_case, 'enc': enc_case, 'rate': rate_case, 'matrix': lambda v, wd: gate8.matrix_case(v, wd, judge_clip, WORK), 'bd': lambda v, wd: gate8.bd_case(v, wd, PROG_ENC, WORK)}
 NEED = {'tables': ('text',), 'bools': ('libvpx',), 'random': ('libvpx', 'text'), 'damaged': ('libvpx', 'text'), 'large': ('libvpx', 'text'), 'invalid': ('libvpx', 'text'),
-        'joined': ('libvpx', 'text'), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'text'), 'rewrite': ('libvpx', 'text'), 'enc': ('libvpx', 'ffmpeg', 'text'), 'rate': ('libvpx', 'ffmpeg', 'text'), 'bd': ('encoder', 'ffmpeg')}
+        'joined': ('libvpx', 'text'), 'vpxenc': ('libvpx', 'encoder', 'ffmpeg', 'text'), 'rewrite': ('libvpx', 'text'), 'enc': ('libvpx', 'ffmpeg', 'text'), 'rate': ('libvpx', 'ffmpeg', 'text'), 'matrix': ('libvpx', 'ffmpeg', 'text'), 'bd': ('encoder', 'ffmpeg')}
 
 
 def case(v, sec):
@@ -1023,7 +1097,7 @@ def weight(v, sec):
     at = os.path.join(gate8.VDIR, v.name)
     if sec in ('bools', 'rewrite') and hasattr(v, 'pictures'):
         return (os.path.getsize(at) if os.path.exists(at) else 0) + (v.pictures > LONG) * 10000000
-    if sec == 'enc':
+    if sec in ('enc', 'matrix'):
         if v.name.startswith('moving'):
             return 40000000
         return max(3000000, sum(c.w * c.h * c.frames * (1 + 9 * ((c.sets.get('decide', 63) & 5) == 5)) for c in v.clips))
@@ -1055,9 +1129,9 @@ def main():
           'damaged': [gate8.Whole(n[:-4]) for n in sorted(os.listdir(SEEDS_AT)) if n.endswith('.ivf')],
           'large': [gate8.Seeds('large', k, LARGE) for k in range(CASES['large'] - 1)],
           'invalid': gate8.invalid('vp9'), 'joined': [gate8.Joined(k) for k in range(JOINED)], 'vpxenc': clips(),
-          'rewrite': [v for v in manifest() if v.name.startswith(('vp90', 'vp91'))] + [gate8.Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [gate8.Whole('rate-model')] + [Rate(*x) for x in RATES], 'bd': gate8.points('vp9')}
+          'rewrite': [v for v in manifest() if v.name.startswith(('vp90', 'vp91'))] + [gate8.Seeds('drawn', k, SEEDS) for k in range(REDRAWN)], 'enc': owns(), 'rate': [gate8.Whole('rate-model')] + [Rate(*x) for x in RATES], 'matrix': sizes() + ahead() + matrix(), 'bd': gate8.points('vp9')}
     jobs = [(case, (v, s)) for s in CASES if s in sections for v in of[s] if re.search(only, v.name)]
-    for v in draws + of['large'] + of['enc'] + of['rate'] + of['bd']:
+    for v in draws + of['large'] + of['enc'] + of['rate'] + of['matrix'] + of['bd']:
         if os.path.exists(os.path.join(WORK, 'had-' + v.name)):
             os.remove(os.path.join(WORK, 'had-' + v.name))
     # (the longest streams first, for the last of them alone would keep one processor; told in the list's order)
@@ -1077,6 +1151,9 @@ def main():
     if 'rate' in sections and re.search(only, 'rate-all'):
         ran = [r for r in results if r[0] == 'rate']
         results.append(('rate', 'rate-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else all_rates(of['rate']))
+    if 'matrix' in sections and re.search(only, 'matrix-all'):
+        ran = [r for r in results if r[0] == 'matrix']
+        results.append(('matrix', 'matrix-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else gate8.all_sizes(of['matrix'], MATRIX_LEAST, WORK))
     if 'bd' in sections and re.search(only, 'bd-all'):
         ran = [r for r in results if r[0] == 'bd']
         results.append(('bd', 'bd-all', 'SKIPPED', 'they were') if ran and all(r[2] == 'SKIPPED' for r in ran) else gate8.bar('vp9', of['bd'], WORK))

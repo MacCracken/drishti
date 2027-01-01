@@ -12,7 +12,9 @@
 #                                 target); fpsn fpsd (30 1); told: 1, and it is told how many pictures come; buf init
 #                                 (vp8_encoder_set_buffer; 6000 4000); qmin qmax (0 127); from: the picture that the
 #                                 mode begins with (0); listed: 1, and picture k's index is byte k of build/vp8-enc.q,
-#                                 128 more where it is to be a key frame
+#                                 128 more where it is to be a key frame. Behind them, each as often as need be: "@k"
+#                                 and settings that change before picture k: q, level sharp, parts, refs, keyint,
+#                                 key (1: it is a key frame), rc, bps, fpsn fpsd, buf init, qmin qmax, left
 #   IN   build/vp8-enc.yuv        the pictures: planes Y U V, one byte a sample
 #   OUT  build/vp8-enc.ivf        the stream
 #   OUT  build/vp8-enc-recon.yuv  the reconstructions, as the pictures
@@ -34,6 +36,8 @@ enum Vp8ePConst {
     VP8EP_MAX_YUV = 2147483648;   # bytes: the largest input
 }
 var Cfg = 0;
+var Cfg_at = 0;   # the part of it that is read: where it begins and ends
+var Cfg_to = 0;
 var Cfg_n = 0;
 
 fn ep_puts(s: cstring): i64 { return print(s, strlen(s)); }
@@ -48,12 +52,31 @@ fn ep_putn(n): i64 {
 }
 fn ep_field(name: cstring, v): i64 { ep_puts(name); return ep_putn(v); }
 
+# The settings that ep_cfg reads from here on: those behind "@k ", up to the next "@", or with k below 0 those before
+# the first. 0 where there are none
+fn ep_part(k): i64 {
+    Cfg_at = 0;
+    var i = 0;
+    while (i < Cfg_n) {
+        if (load8(Cfg + i) == 64) {                # "@"
+            Cfg_to = i;
+            if (k < 0) { return 1; }
+            var v = 0;
+            i = i + 1;
+            while (load8(Cfg + i) > 32) { v = (v * 10) + load8(Cfg + i) - 48; i = i + 1; }
+            Cfg_at = i;
+            if (v == k) { k = 0 - 1; }
+        } else { i = i + 1; }
+    }
+    Cfg_to = Cfg_n;
+    return k < 0;
+}
 # the number of the setting `name`, dflt without it
 fn ep_cfg(name: cstring, dflt): i64 {
     var n = strlen(name);
-    var i = 0;
-    while (i < Cfg_n) {
-        while ((i < Cfg_n) && (load8(Cfg + i) <= 32)) { i = i + 1; }
+    var i = Cfg_at;
+    while (i < Cfg_to) {
+        while ((i < Cfg_to) && (load8(Cfg + i) <= 32)) { i = i + 1; }
         if (memeq(Cfg + i, name, n) && (load8(Cfg + i + n) == 61)) {
             i = i + n + 1;
             var minus = load8(Cfg + i) == 45;
@@ -63,7 +86,7 @@ fn ep_cfg(name: cstring, dflt): i64 {
             if (minus) { return 0 - v; }
             return v;
         }
-        while ((i < Cfg_n) && (load8(Cfg + i) > 32)) { i = i + 1; }
+        while ((i < Cfg_to) && (load8(Cfg + i) > 32)) { i = i + 1; }
     }
     return dflt;
 }
@@ -120,6 +143,27 @@ fn ep_three(name: cstring, k, q, b): i64 {
     ep_field(" ", b);
     return ep_puts("\n");
 }
+# what changes before picture k: each setting that is named is set again. What the encoder answered, all together
+fn ep_change(e, k): i64 {
+    if (ep_part(k) == 0) { ep_part(0 - 1); return DR_OK; }
+    var no = 0 - (1 << 40);
+    var err = DR_OK;
+    if (ep_cfg("fpsn", no) != no) { err = err | vp8_encoder_set_frame_rate(e, ep_cfg("fpsn", no), ep_cfg("fpsd", no)); }
+    if (ep_cfg("bps", no) != no) { err = err | vp8_encoder_set_bitrate(e, ep_cfg("bps", no)); }
+    if (ep_cfg("buf", no) != no) { err = err | vp8_encoder_set_buffer(e, ep_cfg("buf", no), ep_cfg("init", no)); }
+    if (ep_cfg("qmin", no) != no) { err = err | vp8_encoder_set_q_range(e, ep_cfg("qmin", no), ep_cfg("qmax", no)); }
+    if (ep_cfg("left", no) != no) { err = err | vp8_encoder_set_frames_left(e, ep_cfg("left", no)); }
+    if (ep_cfg("rc", no) != no) { err = err | vp8_encoder_set_rc(e, ep_cfg("rc", no)); }
+    if (ep_cfg("q", no) != no) { err = err | vp8_encoder_set_q(e, ep_cfg("q", no)); }
+    var level = ep_cfg("level", no);
+    if (level != no) { err = err | vp8_encoder_set_loop_filter(e, level, ep_cfg("sharp", no)); }
+    if (ep_cfg("refs", no) != no) { err = err | vp8_encoder_set_refs(e, ep_cfg("refs", no)); }
+    if (ep_cfg("keyint", no) != no) { err = err | vp8_encoder_set_key_interval(e, ep_cfg("keyint", no)); }
+    if (ep_cfg("parts", no) != no) { err = err | vp8_encoder_set_partitions(e, ep_cfg("parts", no)); }
+    if (ep_cfg("key", 0) != 0) { vp8_encoder_force_key(e); }
+    ep_part(0 - 1);
+    return err;
+}
 fn ep_stop(why: cstring, err): i64 {
     ep_puts("SUMMARY stopped: ");
     ep_field(why, err);
@@ -130,9 +174,10 @@ fn ep_stop(why: cstring, err): i64 {
 fn main(): i64 {
     alloc_init();
     dr_alloc_set_poison(1);   # what a call returned is dead at the next: a stale pointer reads garbage
-    Cfg = alloc(4096);
-    dr_fill(Cfg, 0, 4096);
-    Cfg_n = file_read_all("build/vp8-enc.cfg", Cfg, 4000);
+    Cfg = alloc(16384);
+    dr_fill(Cfg, 0, 16384);
+    Cfg_n = file_read_all("build/vp8-enc.cfg", Cfg, 16000);
+    ep_part(0 - 1);
     var w = ep_cfg("w", 0);
     var h = ep_cfg("h", 0);
     var frames = ep_cfg("frames", 1);
@@ -195,6 +240,8 @@ fn main(): i64 {
             err = vp8_encoder_set_rc(e, ep_cfg("rc", VP8ENC_RC_VBR));
             if (err != DR_OK) { return ep_stop("mode ", err); }
         }
+        err = ep_change(e, k);
+        if (err != DR_OK) { return ep_stop("a change ", err); }
         var len = 0;
         var rec = 0;
         before = dr_alloc_global_bytes();

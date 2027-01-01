@@ -709,15 +709,31 @@ def padded(yuv, w, h, n):
 DEFAULTS = dict(q=30, qstep=0, decide=ALL, level=-1, sharp=0, parts=1, version=0, keyint=0, force=0, refs=3, made=-1, first=0)
 
 
+def over(k, pictures):
+    """the settings that each picture is coded with: k, and what changes before it and those before it (k['at']: by picture; its key is the picture's alone)"""
+    out, now = [], {x: v for x, v in k.items() if x != 'at'}
+    for n in range(pictures):
+        now = dict(now, **{x: v for x, v in k.get('at', {}).get(n, {}).items() if x != 'key'})
+        out.append(now)
+    return out
+
+
+def forced(k):
+    """the pictures that are key frames because they are asked for"""
+    return {k['force']} - {0} | {n for n, x in k.get('at', {}).items() if x.get('key')}
+
+
 def headers(stream, w, h, sets, tables=None):
     """how many frames there are, the header of each being what the settings ask for; or Wrong"""
     k, s, since, n = dict(DEFAULTS, **sets), ref.Stream(tables or ref.Tables()), 0, 0
+    by, keys = over(k, sum(1 for _ in ref.ivf_frames(stream))), forced(k)
     for n, f in enumerate(ref.ivf_frames(stream), 1):
+        k = by[n - 1]
         tag = int.from_bytes(f[:3], 'little')
         key, at = not tag & 1, 3 if tag & 1 else 10
         s.version = tag >> 1 & 7
         s.header(ref.Reader(f[at:at + (tag >> 5)], 0), key)
-        due = n == 1 or not k['decide'] & P or k['force'] and n == k['force'] + 1 or k['keyint'] and since >= k['keyint'] or n - 1 in k.get('scenes', ())
+        due = n == 1 or not k['decide'] & P or n - 1 in keys or k['keyint'] and since >= k['keyint'] or n - 1 in k.get('scenes', ())
         since = 0 if key else since
         golden = not key and k['refs'] > 1 and since % GOLDEN == 0
         since += 1
@@ -744,8 +760,10 @@ def judge(stream, yuv, sets, recon=None, tables=None, told=None, prices=None):
     """how many macroblocks were weighed, each as the stream has it; or Wrong. sets: the driver's settings; recon: what the encoder says the pictures
     are; prices: of each frame that was coded again"""
     k, s = dict(DEFAULTS, **sets), ref.Stream(tables or ref.Tables())
-    g, n = Judge(s.t, k['decide'], k['refs']), 0
+    g, n, by = Judge(s.t, k['decide'], k['refs']), 0, over(k, sum(1 for _ in ref.ivf_frames(stream)))
     for f in ref.ivf_frames(stream):
+        k = by[n]
+        g.many = k['refs']
         tag = int.from_bytes(f[:3], 'little')
         key = not tag & 1
         w, h = (int.from_bytes(f[i:i + 2], 'little') & 0x3fff for i in (6, 8)) if key else (s.w, s.h)

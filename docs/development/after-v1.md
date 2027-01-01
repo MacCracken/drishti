@@ -1,14 +1,15 @@
 # drishti — what the closed families leave out
 
 The inventory behind [the roadmap's § After v1.0](roadmap.md#after-v10--what-the-closed-families-leave-out): every
-feature of AV1 and H.264, and of the library around them, that drishti does not have at 0.9.7, and of H.265 at 0.10.7.
+feature of AV1 and H.264, and of the library around them, that drishti does not have at 0.9.7, of H.265 at 0.10.7, and of VP8 and VP9
+at 0.11.9.
 Made on 2026-12-27 by
 two readers of the code and the specs and a third who checked them. Nothing here is a bug, and nothing here is
 promised: it is the list to choose from. An item is small, medium or large by the shape of the code today, a
 judgement. File and line numbers are 0.9.7's (`0893f28`); 0.9.8's audit changed what some items say and added one, and
-0.10.7's added H.265's.
+0.10.7's added H.265's, 0.11.9 VP8's and VP9's.
 
-145 items: 51 AV1, 57 H.264, 15 H.265, 22 of all and the library.
+176 items: 51 AV1, 57 H.264, 15 H.265, 31 VP8 and VP9, 22 of all and the library.
 
 ## AV1
 
@@ -905,6 +906,158 @@ file and line numbers are 0.10.7's. An encoder is out of the family's charter (A
 - **Streams of hardware encoders and of devices in the gate, and a part of the gate in CI** (medium).
   Today: The gate has the published streams, x265's and the port's; 0.10.7's audit gave the decoder more than 750
   streams of one GPU's encoder once, by hand. CI has the suites and the fuzzers alone.
+  Worth: Other makers' encoders are where other habits show.
+  Defined by: No clause
+
+## VP8 and VP9
+
+Added by 0.11.9 (2027-01-01), against libvpx 1.17.0, which this family replaces: every control of its `vp8cx.h` and `vp8dx.h`, every
+field of its encoder's configuration and every option of `vpxenc` and `vpxdec` was gone through; file and line numbers are 0.11.9's.
+All of both formats decodes, so the decoders' list is of conveniences; the encoders' is of quality, speed and uses.
+
+### Decoder
+
+- **Fewer layers than a stream has: up to a spatial layer, or up to a temporal one** (small).
+  Today: Every frame of a chunk is decoded and the last one shown comes out (vp9_decoder_decode, src/vp9_dec.cyr:468); the
+  caller can leave chunks out, and the frames of a superframe's index, by its own reading.
+  Worth: Video calls: one stream sent once, and decoded at the size a window has.
+  Defined by: libvpx's VP9_DECODE_SVC_SPATIAL_LAYER; `vpxdec --svc-decode-layer`
+- **Making up what is missing: a lost or damaged frame hidden by what was before it** (medium).
+  Today: The first error stops the decoder; the caller goes on at the next key frame (vp8_decoder_reset, vp9_decoder_reset).
+  Worth: Video calls over networks that lose packets. A policy choice, and may be refused for good.
+  Defined by: No clause; libvpx's VPX_CODEC_USE_ERROR_CONCEALMENT (VP8 alone), VP8D_GET_FRAME_CORRUPTED
+- **VP8's post-processing: deblocking, blocks of a macroblock, noise added, quality taken from the picture before** (medium).
+  Today: None; the picture is the format's own.
+  Worth: Old streams at very low rates look better; no reference, and no MD5, has it.
+  Defined by: No clause; libvpx's VP8_SET_POSTPROC; `vpxdec --postproc`, `--mfqe`
+- **Decoding less on purpose: no loop filter, key frames alone** (small).
+  Today: Every frame that is decoded is filtered; vp8_decoder_key_frame says which chunks a caller may begin at.
+  Worth: Thumbnails, scrubbing, slow machines.
+  Defined by: libvpx's VP9_SET_SKIP_LOOP_FILTER
+- **Pictures at the size the stream asks for** (medium).
+  Today: The caller is told (vp8_decoder_scale_x and _y, vp9_decoder_render_width and _height) and scales.
+  Worth: Streams of calls that lower their size for a while. libvpx's decoder does not do it either; `vpxdec --scale` does.
+  Defined by: RFC 6386, 9.1; VP9, 7.2.6
+- **A VP8 frame in pieces: its partitions one by one; frames whose partitions are encrypted** (small).
+  Today: A frame is one buffer.
+  Worth: Packets as RTP brings them; old protected streams. The second may be refused for good.
+  Defined by: libvpx's VPX_CODEC_USE_INPUT_FRAGMENTS, VPXD_SET_DECRYPTOR
+- **The pictures a decoder refers to, read and set by the caller** (small).
+  Today: They are the decoder's own.
+  Worth: Tests, and repair of a call's state by another way than a key frame.
+  Defined by: libvpx's VP8_SET_REFERENCE, VP8_COPY_REFERENCE, VP9_GET_REFERENCE
+
+### Encoder
+
+- **VP8: pictures coded ahead of their turn, hidden, out of what is to come** (medium).
+  Today: altref is the golden picture before the last golden one (src/vp8_enc.cyr:64); the encoder looks at nothing ahead.
+  Worth: The largest loss against vpxenc: 21.7% more bits on `calendar`, 14.7% on `square` (docs/benchmarks.md). VP9's
+  lookahead (src/vp9_look.cyr) is the model: there it saves 12%.
+  Defined by: RFC 6386, 9.7 (show_frame); libvpx's VP8E_SET_ENABLEAUTOALTREF
+- **Hidden and key pictures filtered over time before they are coded** (medium).
+  Today: They are the source's own samples.
+  Worth: Noise is not coded into what every later picture refers to; some percent on noisy footage.
+  Defined by: Encoder's choice; libvpx's ARNR settings, VP9E_SET_KEY_FRAME_FILTERING
+- **VP9: hidden pictures within hidden ones, groups as long as their content allows, how much each block is worth to those
+  that refer to it** (medium).
+  Today: One hidden picture a group, groups of one length set by the caller, none in a fade (src/vp9_look.cyr:96).
+  Worth: libvpx gains some percent by each. In three of eight clips the first group behind a key frame would be better without.
+  Defined by: Encoder's choice; `vpxenc --auto-alt-ref=2` and above, `--min-gf-interval`, `--enable-tpl`
+- **Two passes, or rate control that looks ahead** (medium).
+  Today: One pass that learns of a picture when it is coded (ADR 0004); a scene's key frame is not foreseen, and a long clip with a
+  scene every 12 pictures ends 4% over its target.
+  Worth: Bits where they are needed before they are needed. The common list has the same of all families.
+  Defined by: Encoder's choice; `vpxenc --passes=2`, `--bias-pct`, `--minsection-pct`, `--maxsection-pct`
+- **A quantizer that changes within a frame: segments by detail, by motion, for a region the caller names, or refreshed in
+  turn** (medium).
+  Today: Neither encoder writes segments; a frame has one index. Both decoders read them.
+  Worth: Better looking pictures at the same bits, faces and flat areas above all; calls without large key frames.
+  Defined by: RFC 6386, 9.3; VP9, 6.2.11; libvpx's aq-mode 1 to 3, VP8E_SET_ROI_MAP, VP9E_SET_ROI_MAP, active maps
+- **Coefficients chosen by what they cost (a trellis)** (medium).
+  Today: Each is rounded by itself (vp8_quant, src/vp8_ftx.cyr:109; vp9_quant, src/vp9_ftx.cyr:606). AV1's encoder here has one.
+  Worth: Some percent in every encoder that does it.
+  Defined by: Encoder's choice
+- **A frame decided twice, the second time by the probabilities that the first came to** (small).
+  Today: Once, by those of the frame before.
+  Worth: 1.0% fewer bits for twice the time in VP9, 3 to 4% of a page of text (measured at 0.11.7).
+  Defined by: Encoder's choice
+- **Speeds: from the best there is to real time** (large).
+  Today: One speed, near vpxenc's slowest; what is decided can be switched off (VP8ENC_DECIDE_*, VP9ENC_DECIDE_*), not searched less.
+  Worth: Calls, live streams, long films. Needs threads and SIMD too.
+  Defined by: Encoder's choice; `vpxenc --cpu-used`, `--rt`, VP8E_SET_STATIC_THRESHOLD
+- **Other goals than squared error: SSIM, screens, film grain; noise taken out first** (medium).
+  Today: Squared error alone.
+  Worth: How pictures look at low rates. A perceptual measure has to come first.
+  Defined by: Encoder's choice; libvpx's tune, tune-content, screen-content-mode, noise-sensitivity
+- **The offsets of the other quantizers: of DC, of chroma, of VP8's Y2** (small).
+  Today: All 0; both decoders read them.
+  Worth: Chroma at low rates.
+  Defined by: RFC 6386, 9.6; VP9, 6.2.9; libvpx's VP9E_SET_DELTA_Q_UV
+- **Pictures left out, or coded smaller, to keep a rate** (medium).
+  Today: CBR shows the last picture again where none fits; the size of a stream's pictures is the first one's. VP9 predicts from
+  references of another size, which the decoder has (src/vp9_inter.cyr) and the encoder does not use; VP8 changes size at key frames.
+  Worth: Calls over a line that gets worse.
+  Defined by: VP9, 6.2.5, 8.5.2.3; libvpx's rc_dropframe_thresh, rc_resize_allowed; the common list has a change of size
+- **Bounds on one picture: how far over or under, a key frame's most, an inter frame's most** (small).
+  Today: CBR's buffer alone, and a key frame that has to be one may go past it.
+  Worth: Lines with little delay.
+  Defined by: libvpx's undershoot and overshoot, VP8E_SET_MAX_INTRA_BITRATE_PCT, VP9E_SET_MAX_INTER_BITRATE_PCT
+- **What a frame refers to and what it replaces, chosen by the caller; temporal and spatial layers** (large).
+  Today: The encoder's own order (src/vp9_enc_p.cyr:40, src/vp8_enc.cyr:64). Layers need it, and references of another size.
+  Worth: Video calls of many, recovery from loss without a key frame.
+  Defined by: libvpx's frame flags (VP8_EFLAG_*), temporal layers, VP9E_SET_SVC
+- **Streams that survive loss: no context from the frame before, no adaptation behind it** (small).
+  Today: error_resilient_mode 0, frame_parallel_decoding_mode 0, every frame's contexts kept (vp9_enc_header, src/vp9_enc.cyr:1299).
+  Worth: A lost frame costs its picture and not all that follow; decoders may begin a frame before the last is done.
+  Defined by: VP9, 7.2; RFC 6386, 9.11; `vpxenc --error-resilient`, `--frame-parallel`
+- **VP9's other profiles: 4:2:2, 4:4:0, 4:4:4, 10 and 12 bits** (medium).
+  Today: Profile 0 (vp9_enc_takes, src/vp9_enc.cyr:1813). The decoder has all four. The user's decision for this arc (2026-12-29).
+  Worth: HDR, and editing.
+  Defined by: VP9, 7.2; `vpxenc --profile`, `--bit-depth`
+- **What the stream says of its pictures: colours, range, the size to show them at** (small).
+  Today: VP9's color_space 0, color_range 0 and render_size the frame's own; VP8's colour bit 0, no scaling asked for.
+  Worth: A player that shows BT.709 as BT.709. The caller's container can say it meanwhile.
+  Defined by: VP9, 7.2.2, 7.2.6; RFC 6386, 9.1, 9.2
+- **VP9's levels: held to one, or told which one a stream needs** (small).
+  Today: Neither; drishti's H.264 encoder has them.
+  Worth: Hardware decoders.
+  Defined by: VP9, Annex A; `vpxenc --target-level`, VP9E_GET_LEVEL
+- **Key frames not too close together; VP9's intra-only frames** (small).
+  Today: An interval at which one comes at the latest, and scenes at any distance. No intra-only frame is written.
+  Worth: Flashes that are no scenes; a place to begin that costs a viewer nothing who is there already.
+  Defined by: `vpxenc --kf-min-dist`; VP9, 7.2
+- **A rate controller of the caller's** (small).
+  Today: The caller can set each picture's index (vp8_encoder_set_q, vp9_encoder_set_q and _set_ahead_q); not within a picture, nor be asked.
+  Worth: Services with a model of their own.
+  Defined by: libvpx's VP9E_SET_EXTERNAL_RATE_CONTROL, VP8E_SET_RTC_EXTERNAL_RATECTRL
+
+### What a caller is offered
+
+- **What a decoded frame was: its index, which references it used and replaced** (small).
+  Today: Whether it was a key frame.
+  Worth: Analysis, and calls that repair themselves.
+  Defined by: libvpx's VPXD_GET_LAST_QUANTIZER, VP8D_GET_LAST_REF_USED, VP8D_GET_LAST_REF_UPDATES
+- **WebM and Matroska, read and written** (medium).
+  Today: IVF; the caller takes frames out of a container and puts them in.
+  Worth: Nearly every VP8 and VP9 file there is. tarang's work, if it has a container library by then.
+  Defined by: The Matroska specification (RFC 9559); `vpxenc`'s and `vpxdec`'s default
+- **A VP8 frame's partitions as they are written** (small).
+  Today: A frame is one buffer.
+  Worth: Packets that end where a partition does.
+  Defined by: libvpx's VPX_CODEC_USE_OUTPUT_PARTITION
+
+### Speed
+
+- **SIMD kernels, and threads: VP8's token partitions, VP9's tiles and rows of superblocks** (large).
+  Today: None. Decoding takes 1.42 and 1.20 times the CPU time of libvpx without its SIMD; encoding 4 times the instructions of vpxenc
+  without SIMD for VP8, as many for VP9 (docs/benchmarks.md).
+  Worth: Larger pictures in real time, and encoding at all at their size.
+  Defined by: RFC 6386, 9.5; VP9, 6.4; libvpx's row-mt
+
+### Evidence
+
+- **Streams of other makers' encoders: of hardware, of browsers' calls** (small).
+  Today: libvpx's own test streams, vpxenc's of every setting, drawn ones and drishti's.
   Worth: Other makers' encoders are where other habits show.
   Defined by: No clause
 
