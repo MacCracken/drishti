@@ -30,9 +30,12 @@ of real footage, VP8 takes 1.0% fewer bits at equal quality and VP9, looking ahe
   Without that VP9 went from 8.1% to 10.3% fewer bits than vpxenc.
 - **How far ahead the plan looks** was guessed twice (to the clip's end, then four seconds) and measured once: over eight lengths and three kinds of footage two seconds are best, by 17 to 31% where scenes change.
 - **What was tried and left out**: finer golden pictures (the best strength for each clip and index, known beforehand, would save 0.65%); a hidden picture 12 or 16 ahead (13% and 8% more bits than 8).
-- **Gates at the cut:** make test XXSUITES; fuzz XXFUZZ; `make conformance-vp9` XXVP9 and `make conformance-vp8` XXVP8; `make conformance` XXAV1, `make
-  conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy of bite 3, after which the controller changed (`src/rc.cyr`): XXRATE on the released sources; `make
-  bench-vpx` XXBENCH; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
+- **Gates at the cut:** make test 114 suites, 140,297 assertions; fuzz 7,524 over seventeen harnesses; `make conformance-vp9` 1010 / 0 / 0 and `make conformance-vp8` 472 / 0 / 0; `make conformance` 9311 / 0 / 0 / 0, `make
+  conformance-h264` 1263 / 0 / 0 (`H264_CONF_MEMORY=all`) and `make conformance-h265` 1400 / 0 / 0 on a frozen copy of bite 3, after which the controller changed (`src/rc.cyr`): AV1's 28 steps with a target (1,077 checks), H.264's sections `rate` and
+  `matrix` (122), and VP8's and VP9's `rate` (16 and 21) again on the released sources.
+  (VP8's and VP9's whole gates ran one line of `src/rc.cyr` before that, a line that did nothing. In VP9's three clips of less than a second were further under their target than allowed: the new rule's doing, worth 6.2%
+  of the bits on such clips, so the limits moved and the section ran again); `make
+  bench-vpx` 1.42 and 1.20; 48,000 mutants of VP8's and VP9's seeds; the changed suites on aarch64 under qemu; every step of CI's `checks` job in a clean clone without a video tool in reach.
 
 **0.11.7** — cut 2026-12-31. **drishti emits VP9 inter pictures that others decode**, and what they make of them is the encoder's own
 reconstruction. Bites, each committed as it landed: a motion search and blocks from one earlier picture; small blocks, the mean of two

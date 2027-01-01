@@ -31,9 +31,10 @@ takes 1.0% fewer bits at equal quality, and VP9, which can look ahead now (`vp9_
 
 - **The controller of all four encoders, AV1's and H.264's among them.** Where the target changes in the middle of a clip, VBR and CQ keep of what was spent too little or too much two seconds' worth of the new
   one at most: until now a clip that had been given 2 Mb/s and could not use them went on at the finest index when it was asked for 20 kb/s, and spent twenty times that. And a clip whose length is told is planned for two seconds
-  ahead at most, not to its end: a clip of 20,000 pictures with a scene every 12 took 37% more than its target, and takes 4% more. Clips of up to two seconds come out as they did.
+  ahead at most, not to its end: a clip of 20,000 pictures with a scene every 12 took 37% more than its target, and takes 4% more (VP8's encoder). Clips of up to two seconds come out as they did.
 - `VP8ENC_DECIDE_ALL` is 127 and `VP9ENC_DECIDE_ALL` 639: with the new bit for scenes. At a fixed index, and without that bit, both encoders' streams are byte for byte what
   they were.
+- The clips that the gates of VP8's and VP9's encoders make are the same at every run. Seven of their 25 sources were not (since 0.11.5), so that a case could fail in one run and pass in the next.
 
 ## [0.11.7] - 2026-12-31
 

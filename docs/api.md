@@ -791,6 +791,7 @@ while (err == DR_OK) {
 The last picture of every group of `n` is coded first, hidden. Eight is best of eight, twelve and sixteen; against none it saved 11.9% of the bits over eight clips, at the same targets. A group ends sooner before a picture that is to be a
 key frame, and with the last picture there is, and begins anew behind a key frame, also one that a scene makes; of fewer than three pictures, and where the light changes over the group, as in
 a fade, none is coded ahead. `vp9_encoder_force_key` is for the picture handed in next; what else is set, for the one coded next. `vp9_encoder_encode_ahead` is refused (`DR_ERR_BOUNDS`).
+With a target a clip of a second or less may then end an eighth under it: none of the last pictures is made finer than the hidden one it refers to only because bits are left.
 
 | function | |
 |---|---|
