@@ -234,8 +234,13 @@ Three rules were changed by the P(-1) pass (0.11.10), for these two families alo
 
 - **The scale has no momentum** (`dr_rc_lesson`). The follower is of the second order: after its input turns it goes on for some frames the way it went. Where a picture's bits fall much faster with the index than the model says,
   that and the plan drove each other on: of a still picture with a sensor's noise at 30 kb/s (64x64) one picture had 200 bits and another 3,000, the index between 16 and 32 in VP8, every nine pictures, for as long as 1,200 pictures were
-  looked at. Now the scale ends between what it was and what the frame measures. The index moves a fifth as much there and a fifth less over footage, for the same bits at equal quality (`scripts/vpx-bd.py`: VP8 0.1% more, VP9 0.2% fewer).
-- **The index of the hidden picture holds those before it only as long as the target is the same.** A target raised twentyfold in the middle of a group changed nothing until its end.
+  looked at. Now the follower's last two outputs are made one before each frame, and nothing stays of the way it went. In four such stills of 800 pictures the index moves 0.4 to 0.9 a picture behind the 400th, where it moved 1.8 to 3.6.
+  The release's first repair, to hold the scale between what it was and what the last frame measures, is as steady, but it follows what most frames measure and not their mean: where a picture stays for three to ten pictures (an
+  animation, a screen; 24 clips of 240 pictures, each at three targets, the length told) the one that has bits was hardly heard, and the debt fell due at the end: 0.9 dB less at equal rate than before it, 1.3 dB in the last second. Without
+  momentum those clips are as they were. What that costs: a clip that gets harder picture by picture is followed later (VP8, eight clips of 120 pictures: 0.4% more bits at equal quality, 2.1% in the worst).
+  (A clip of steady noise whose length is told still ends a little over its target, 0.35% at 240 pictures and 1.2% at 60: its last picture alone has one share left, goes far finer by the model's slope, and takes 2.5 to 4.7.)
+- **The index of the hidden picture holds those before it only as long as the plan is the same.** A target raised twentyfold in the middle of a group changed nothing until its end; nor did another mode, a wider range or
+  a lower floor. A target with up to an eighth more bits is the same plan: who sets another before every picture, by 2%, ended up to 11% of the target above who sets one.
 - **Nothing is measured by a picture that is there already, and nothing is coded ahead before there is a measure.** A target that came just before such a showing had 128 bits for its trial, and 37 pictures' bits went into one frame.
 
 And one that was noted at 0.11.9: a hidden picture that is left out is no frame, so the next one's step is counted from the one before it. Tried and left: to learn nothing of the showings of hidden pictures, which are a

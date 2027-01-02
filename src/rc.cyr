@@ -56,8 +56,8 @@
 #   - CQ (DRRC_CQ) is VBR with a FLOOR, libaom's AOM_CQ: no index below it (held within the range). The target is
 #     a ceiling then: where the floor binds, the clip spends less.
 #
-# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr and src/frame.cyr (dr_clip3). Every
-# symbol carries the core prefix (dr_rc_*, DRRC_*).
+# FLAT module (no includes) — wiring in src/main.cyr. Depends on src/drishti.cyr. Every symbol carries the core prefix
+# (dr_rc_*, DRRC_*).
 
 # ================================================================
 # FIXED POINT: the rate model works in base-2 logarithms in Q16 (65536 = 1.0), integers only.
@@ -178,8 +178,9 @@ enum DrRcOff {
     DRRC_BEHIND = 2696; # and the next picture's distance from that which was the first behind the last one
     DRRC_SPARE  = 2704; # the bits that it leaves of CBR's buffer, for what comes with it (dr_rc_set_spare),
     DRRC_HIDQ   = 2712; # and the index of the last one, where no key frame came behind it; 0 where there is none
-    DRRC_FREE   = 2720; # 1 where the pictures before it is shown may be finer than that: it was not this plan's index
-    DRRC_SIZE   = 2728;
+    DRRC_HELD   = 2720; # and what plan that came of, which the pictures before it is shown are held to (dr_rc_holds):
+    DRRC_HELDBY = 2728; # the target's bits a picture, 0 for nobody's, and the other settings (dr_rc_ways)
+    DRRC_SIZE   = 2736;
 }
 enum DrRcConst {
     DRRC_KEY       = 0;         # frame types: a key frame
@@ -387,8 +388,8 @@ fn dr_rc_set_step(r, q, l): i64 { return store64(r + DRRC_LQ + (q * 8), l); }
 # than before counts from the next picture on, and of what the last one was over or under two seconds' worth of the new
 # one stays at most, twelve pictures' at least; CBR's buffer keeps what it holds. (Until 0.11.8 all of it stayed: a clip
 # that had no use for 2 Mb/s went on at the finest index when it was asked for 20 kb/s. With none of it, who sets a
-# target before every picture would never pay a debt: five times the target.) Nor are the pictures before a hidden one
-# is shown held to its index any more. DR_OK, or DR_ERR_BOUNDS leaving the controller as it was.
+# target before every picture would never pay a debt: five times the target.) DR_OK, or DR_ERR_BOUNDS leaving the
+# controller as it was.
 fn dr_rc_set_target(r, bps, fps_num, fps_den): i64 {
     if ((r == 0) || (bps < 1) || (bps > DRRC_BPS_MAX) || (fps_num < 1) || (fps_num > DRRC_FPS_MAX)
       || (fps_den < 1) || (fps_den > DRRC_FPS_MAX)) {
@@ -403,7 +404,6 @@ fn dr_rc_set_target(r, bps, fps_num, fps_den): i64 {
     if (bpt != load64(r + DRRC_BPT)) {       # (CBR's: dr_rc_rebuffer)
         if (load64(r + DRRC_OFF) > most) { store64(r + DRRC_OFF, most); }
         if (load64(r + DRRC_OFF) < (0 - most)) { store64(r + DRRC_OFF, 0 - most); }
-        store64(r + DRRC_FREE, 1);           # (the index of a hidden frame is another plan's, and holds nobody back)
     }
     store64(r + DRRC_BPS, bps);
     store64(r + DRRC_FPSN, fps_num);
@@ -566,6 +566,18 @@ fn dr_rc_shown(r, t): i64 {
     return load64(r + DRRC_BEHIND) == (load64(r + DRRC_EVERY) - 1);
 }
 
+# The settings beside the target that a plan goes by: the range, the mode, and the floor where it has one
+fn dr_rc_ways(r): i64 {
+    var mode = load64(r + DRRC_MODE);
+    var ways = (load64(r + DRRC_FLOOR) * (mode == DRRC_CQ)) + (mode << 8);
+    return (((ways << 8) + load64(r + DRRC_QMAX)) << 8) + load64(r + DRRC_QMIN);
+}
+# Whether the index of the frame ahead of its turn is still the plan's: nothing was set since, or a target with no more
+# than an eighth more bits a picture. (One that is another before every picture, by a little, is the same plan)
+fn dr_rc_holds(r): i64 {
+    return ((load64(r + DRRC_BPT) * 8) <= (load64(r + DRRC_HELD) * 9)) && (load64(r + DRRC_HELDBY) == dr_rc_ways(r));
+}
+
 # THE CHOICE: the plan's index for the next frame, of type t, npix pixels (luma): an inter frame's, and that of a frame
 # of any other type where no DRRC_FINE is set for it (dr_rc_own).
 fn dr_rc_pick(r, t, npix): i64 {
@@ -596,7 +608,7 @@ fn dr_rc_pick(r, t, npix): i64 {
     # than they can add. (At a clip's end, a few small frames before it, the plan had bits left for an index far finer:
     # one of them took 30,000, and two seconds were 18% over their target.) Nor is its own showing, where nothing was
     # measured yet: it costs a few bytes then
-    var held = (load64(r + DRRC_FREE) == 0) || (dr_rc_blind(r) && dr_rc_shown(r, t));
+    var held = dr_rc_holds(r) || (dr_rc_blind(r) && dr_rc_shown(r, t));
     if ((t == DRRC_INTER) && held && (load64(r + DRRC_EVERY) != 0) && (lo < load64(r + DRRC_HIDQ))) {
         lo = load64(r + DRRC_HIDQ);
         if (lo > hi) { lo = hi; }
@@ -731,7 +743,7 @@ fn dr_rc_count(r, t): i64 {
 # ...and a frame ahead of its turn, at the encoder's own index q (0, which loses nothing, counts as 1)
 fn dr_rc_hidden(r, q): i64 {
     store64(r + DRRC_BEHIND, 0);
-    store64(r + DRRC_FREE, 1);
+    store64(r + DRRC_HELD, 0);
     return store64(r + DRRC_HIDQ, q + (q == 0));
 }
 
@@ -790,21 +802,16 @@ fn dr_rc_scene(r, q, bits): i64 {
     dr_rc_follow(r);
     return dr_rc_choose(r);
 }
-# What a frame of type t teaches (dr_rc_learn), but that an inter frame's leaves the scale between what it was and what
-# this frame measures. The follower alone goes on for some frames the way it went before, and where the bits fall faster
-# with the index than the model says it never came to rest: of a still picture with a sensor's noise one had 200 bits
-# and another 3000, for as long as it lasted (0.11.10). AV1's and H.264's encoders have it as it was measured with them
+# What a frame of type t teaches (dr_rc_learn), but that the follower has no momentum: its last two outputs are made
+# one, and the scale goes from where it is towards what the last three frames measured. With momentum it goes on for
+# some frames the way it went before, and where the bits fall faster with the index than the model says it never came
+# to rest: of a still picture with a sensor's noise one had 200 bits and another 3000, for as long as it lasted
+# (0.11.10). (To hold it between what it was and what the last frame measures steadies the index as well, but where a
+# picture stays for several, as in an animation, the one in four that has bits is hardly heard, and the debt is due at
+# the clip's end.) AV1's and H.264's encoders have it as it was measured with them
 fn dr_rc_lesson(r, t, q, npix, bits): i64 {
-    var more = (t == DRRC_INTER) && (load64(r + DRRC_N + 8) > 0);
-    dr_rc_learn(r, t, q, npix, bits);
-    if (more == 0) { return 0; }
-    var lo = load64(r + DRRC_BY + 8);      # what it was,
-    var hi = load64(r + DRRC_BX);          # and what is measured
-    if (lo > hi) { lo = hi; hi = load64(r + DRRC_BY + 8); }
-    var s = dr_clip3(lo, hi, load64(r + DRRC_BY));
-    store64(r + DRRC_BY, s);
-    store64(r + DRRC_S + 8, s >>> 8);
-    return dr_rc_follow(r);
+    store64(r + DRRC_BY + 8, load64(r + DRRC_BY));
+    return dr_rc_learn(r, t, q, npix, bits);
 }
 # ...and was coded at it in so many bits: DRRC_KEPT, and it is learned and accounted for; or the index to code it at
 # again; or DRRC_BARE
@@ -852,7 +859,8 @@ fn dr_rc_again(r, bits): i64 {
     var last = load64(r + DRRC_BASE);
     if (t == DRRC_AHEAD) {
         store64(r + DRRC_HIDQ, load64(r + DRRC_Q));
-        store64(r + DRRC_FREE, 0);
+        store64(r + DRRC_HELD, load64(r + DRRC_BPT));
+        store64(r + DRRC_HELDBY, dr_rc_ways(r));
         if (load64(r + DRRC_STAGE) == DRRC_EMPTY) {            # (it is left out: the last frame is the one before it)
             store64(r + DRRC_HIDQ, 0);
             last = load64(r + DRRC_QPREV);
