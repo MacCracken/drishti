@@ -120,10 +120,10 @@ ahead of their turn and hidden, which ones it chooses itself where it may look a
 reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves. Against two
 passes of `vpxenc --good --cpu-used=0` at the same targets it takes 10.8% fewer bits at equal quality, over the same eight clips, where it looks ahead by groups of eight (`vp9_encoder_set_lookahead`).
 
-**Gates at 0.11.10:** `make test` XXSUITES; `make fuzz` XXFUZZ; `make
+**Gates at 0.11.10:** `make test` 114 suites, 140,702 assertions; `make fuzz` 7,546 assertions over nineteen harnesses; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
-skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` XXVP8;
-`make conformance-vp9` XXVP9; `make bench-vpx` 1.45 times libvpx's CPU time without SIMD for VP8
+skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 600 matched / 0 regressed / 0 skipped;
+`make conformance-vp9` 1126 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.45 times libvpx's CPU time without SIMD for VP8
 and 1.12 for VP9, of the 1.5 there may be.
 
 What each family leaves out is listed in [`after-v1.md`](docs/development/after-v1.md); what the audit of each found, in [`docs/audit`](docs/audit/).
