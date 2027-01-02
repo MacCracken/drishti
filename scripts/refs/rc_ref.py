@@ -522,7 +522,7 @@ class Controller:
         frame behind its first attempt, says None, or how many bits the key frame has that it is better coded as, at the same index: the scales are
         set by that as by a trial, no frame has been coded yet, and it is chosen for anew. What is learned is the first attempt that could stay. While a
         picture has more bits than it may have, it is coded again, coarser: a key frame up to the range's last index as far as
-        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index. An inter frame between one ahead of its turn and its turn is no finer than that.
+        the buffer goes, every other up to the last there is, and then bare; the ninth one at once at the last index. An inter frame between one ahead of its turn and its turn is no finer than that, as long as `holds` says so.
         The picture that was coded ahead of its turn is no trial when it is shown, nor learned of before there was one. An inter frame's follower has no
         momentum. Of a frame ahead of its turn that was left out the accounts keep nothing but that."""
         if t != AHEAD and self.behind >= self.every:

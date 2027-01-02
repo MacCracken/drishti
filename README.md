@@ -22,7 +22,7 @@ Shared core (`src/drishti.cyr`, `src/bits.cyr`, `src/nal.cyr`, `src/trace.cyr`, 
 MSB-first bit reader and writer with leb128, uvlc and exp-Golomb (the VLCs of AV1, H.264 and H.265), the IVF container,
 the shared YUV frame buffer, and the encoders' distances and rate controller.
 
-## Status — 0.11.9: AV1, H.264 and H.265 closed and audited, VP8 and VP9 complete
+## Status — 0.11.10: AV1, H.264, H.265, VP8 and VP9 closed and audited
 
 **Decode.** Every profile, bit depth (8, 10, 12) and chroma format (4:2:0, 4:2:2, 4:4:4, monochrome); every coding
 tool, film grain, superres, scaled references, scalable streams at every operating point, and large-scale tile; GOPs
@@ -103,7 +103,7 @@ streams, and 92 clips of vpxenc's, at each of its speeds and with each of its to
 **VP8, encode.** Since 0.11.5, and since 0.11.8 at a target bitrate (VBR, CBR, CQ) with key frames where scenes begin: key frames with every intra mode, inter frames with a motion search to quarter samples in up to
 three pictures and macroblocks in up to sixteen pieces, each choice by rate and distortion (`vp8_encoder_*`). libvpx, ffmpeg and drishti decode
 what it writes to its own reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the RFC, judges the
-choices themselves. Against two passes of `vpxenc --good --cpu-used=0` at the same targets it takes 0.9% fewer bits at equal quality, over eight clips of real footage.
+choices themselves. Against two passes of `vpxenc --good --cpu-used=0` at the same targets it takes 1.1% fewer bits at equal quality, over eight clips of real footage.
 
 **VP9, decode.** All four profiles, 8 to 12 bits, every chroma format: superframes with hidden and repeated pictures, one or
 two references, also of another size, segments, tiles, lossless blocks, layered streams; through a streaming decoder
@@ -118,21 +118,21 @@ of vpxenc's, in every profile, are judged by the port, libvpx and ffmpeg.
 to 4x4, transforms of every size, every intra mode, a motion search to eighths of a sample in up to three pictures, the mean of two of them, pictures coded
 ahead of their turn and hidden, which ones it chooses itself where it may look ahead, tiles, each choice by rate and distortion (`vp9_encoder_*`). libvpx, ffmpeg and drishti decode what it writes to its own
 reconstruction, over clips of every size and setting; a second encoder in Python, over the port of the standard, judges the choices themselves. Against two
-passes of `vpxenc --good --cpu-used=0` at the same targets it takes 10.5% fewer bits at equal quality, over the same eight clips, where it looks ahead by groups of eight (`vp9_encoder_set_lookahead`).
+passes of `vpxenc --good --cpu-used=0` at the same targets it takes 10.8% fewer bits at equal quality, over the same eight clips, where it looks ahead by groups of eight (`vp9_encoder_set_lookahead`).
 
-**Gates at 0.11.9:** `make test` 114 suites, 140,350 assertions; `make fuzz` 7,546 assertions over nineteen harnesses; `make
+**Gates at 0.11.10:** `make test` XXSUITES; `make fuzz` XXFUZZ; `make
 conformance` 9311 matched / 0 known-gap / 0 regressed / 0 skipped; `make conformance-h264` 1263 matched / 0 regressed / 0
-skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` 598 matched / 0 regressed / 0
-skipped; `make conformance-vp9` 1123 matched / 0 regressed / 0 skipped; `make bench-vpx` 1.41 times libvpx's CPU time without SIMD for VP8
-and 1.19 for VP9, of the 1.5 there may be.
+skipped; `make conformance-h265` 1400 matched / 0 regressed / 0 skipped; `make conformance-vp8` XXVP8;
+`make conformance-vp9` XXVP9; `make bench-vpx` 1.45 times libvpx's CPU time without SIMD for VP8
+and 1.12 for VP9, of the 1.5 there may be.
 
-What is not done of the last family is its audit (0.11.10). What it leaves out is listed, as the others' is, in [`after-v1.md`](docs/development/after-v1.md).
+What each family leaves out is listed in [`after-v1.md`](docs/development/after-v1.md); what the audit of each found, in [`docs/audit`](docs/audit/).
 
 The road to 1.0 is **one minor arc per codec**, in batched releases. AV1 ran **0.7.x** (a conformance-clean decoder)
 and closed in **0.8.x** (0.8.0 to 0.8.11: decode conformance-clean, encode round-trip-clean; then 0.8.12, the P(-1)
 audit and optimization pass). **0.9.x** is H.264 (0.9.0 to 0.9.7: first pictures, Constrained Baseline, Main and
 High, which finished the decoder, then the encoder's intra pictures, its P pictures, a toolchain and memory repair, and
-rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes; 0.11.6: VP9 encodes key frames; 0.11.7: VP9 encodes; 0.11.8: both hit a target bitrate; 0.11.9: the family complete), a
+rate control, which closed it; then 0.9.8, its P(-1) audit and optimization pass), then **0.10.x** H.265 (0.10.0: every header; 0.10.1: the I slices' data; 0.10.2: their pictures; 0.10.3: P and B slices, and all of Main and Main 10; 0.10.4: temporal sub-layers by choice, and x265's streams; 0.10.5: hardened; 0.10.6: twice as fast; 0.10.7: its P(-1) audit and optimization pass, which closed it), then **0.11.x** VP8/VP9 (0.11.0: VP8 decodes; 0.11.1: VP9 is read; 0.11.2: its key and intra-only pictures; 0.11.3: VP9 decodes; 0.11.4: both decoders hardened and fast; 0.11.5: VP8 encodes; 0.11.6: VP9 encodes key frames; 0.11.7: VP9 encodes; 0.11.8: both hit a target bitrate; 0.11.9: the family complete; 0.11.10: its P(-1) audit and optimization pass, which closed it), a
 cross-family **audit** arc (0.12.x) and a **freeze/documentation** arc (0.13.x) before the 1.0.0 close-out. Full
 plan: [`docs/development/roadmap.md`](docs/development/roadmap.md).
 

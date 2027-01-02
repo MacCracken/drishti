@@ -952,7 +952,7 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
 
 - **VP8: pictures coded ahead of their turn, hidden, out of what is to come** (medium).
   Today: altref is the golden picture before the last golden one (src/vp8_enc.cyr:64); the encoder looks at nothing ahead.
-  Worth: The largest loss against vpxenc: 21.7% more bits on `calendar`, 14.7% on `square` (docs/benchmarks.md). VP9's
+  Worth: The largest loss against vpxenc: 21.1% more bits on `calendar`, 15.5% on `square` (docs/benchmarks.md). VP9's
   lookahead (src/vp9_look.cyr) is the model: there it saves 12%.
   Defined by: RFC 6386, 9.7 (show_frame); libvpx's VP8E_SET_ENABLEAUTOALTREF
 - **Hidden and key pictures filtered over time before they are coded** (medium).
@@ -1060,8 +1060,8 @@ All of both formats decodes, so the decoders' list is of conveniences; the encod
 ### Speed
 
 - **SIMD kernels, and threads: VP8's token partitions, VP9's tiles and rows of superblocks** (large).
-  Today: None. Decoding takes 1.42 and 1.20 times the CPU time of libvpx without its SIMD; encoding 4 times the instructions of vpxenc
-  without SIMD for VP8, as many for VP9 (docs/benchmarks.md).
+  Today: None. Decoding takes 1.45 and 1.12 times the CPU time of libvpx without its SIMD; encoding 2.3 times the instructions of
+  vpxenc without SIMD for VP8, 0.8 to 0.9 times for VP9 (docs/benchmarks.md).
   Worth: Larger pictures in real time, and encoding at all at their size.
   Defined by: RFC 6386, 9.5; VP9, 6.4; libvpx's row-mt
 

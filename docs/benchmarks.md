@@ -1,6 +1,6 @@
 # drishti — benchmarks
 
-AV1's come first, then [H.264's](#h264-098) and [H.265's](#h265-0107).
+AV1's come first, then [H.264's](#h264-098), [H.265's](#h265-0107) and [VP8's and VP9's](#vp8-and-vp9-0114).
 
 ## AV1 (0.8.12)
 
@@ -263,37 +263,37 @@ Measured by [`scripts/vpx-bench.py`](../scripts/vpx-bench.py) (`make bench-vpx`)
 `scripts/refs/vpx_ref.py build` makes it, and the streams that `make conformance-vp8` and `-vp9` fetch. The program it times is
 [`programs/bench-vpx.cyr`](../programs/bench-vpx.cyr). Their encoders are measured [below](#the-encoders-of-vp8-and-vp9-against-vpxenc-0118).
 
-**The short version:** over all of libvpx's own test streams drishti takes 1.43 times the CPU time of libvpx without its SIMD for VP8, and 1.22 times
-for VP9, one thread each. Beside ffmpeg's decoders, which have SIMD, it takes 0.45 and 1.42 times theirs; VP8's streams are so small that much of ffmpeg's
+**The short version:** over all of libvpx's own test streams drishti takes 1.45 times the CPU time of libvpx without its SIMD for VP8, and 1.12 times
+for VP9, one thread each. Beside ffmpeg's decoders, which have SIMD, it takes 0.45 and 1.26 times theirs; VP8's streams are so small that much of ffmpeg's
 time is its start.
 
 | VP8 stream | bytes | pictures | drishti | libvpx, no SIMD | ffmpeg | drishti over the first | over ffmpeg |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| vp80-00-comprehensive-008.ivf (1432x888) | 47,323 | 2 | 0.03 s (72/s) | 0.02 s | 0.06 s | 1.38x | 0.44x |
-| vp80-05-sharpness-1438.ivf (176x144) | 30,573 | 11 | 0.02 s (527/s) | 0.02 s | 0.05 s | 1.32x | 0.39x |
-| vp80-02-inter-1418.ivf (176x144) | 110,907 | 108 | 0.09 s (1212/s) | 0.06 s | 0.09 s | 1.38x | 0.98x |
-| vp80-00-comprehensive-014.ivf (175x143, high rate) | 196,808 | 49 | 0.04 s (1185/s) | 0.03 s | 0.06 s | 1.52x | 0.64x |
-| all 62 | 3,562,037 | 1932 | 1.86 s (1036/s) | 1.31 s | 4.18 s | 1.43x | 0.45x |
+| vp80-00-comprehensive-008.ivf (1432x888) | 47,323 | 2 | 0.02 s (83/s) | 0.02 s | 0.07 s | 1.29x | 0.37x |
+| vp80-05-sharpness-1438.ivf (176x144) | 30,573 | 11 | 0.02 s (457/s) | 0.02 s | 0.08 s | 1.25x | 0.30x |
+| vp80-02-inter-1418.ivf (176x144) | 110,907 | 108 | 0.11 s (943/s) | 0.08 s | 0.08 s | 1.47x | 1.37x |
+| vp80-00-comprehensive-014.ivf (175x143, high rate) | 196,808 | 49 | 0.05 s (1049/s) | 0.03 s | 0.08 s | 1.45x | 0.58x |
+| all 62 | 3,562,037 | 1932 | 2.03 s (949/s) | 1.41 s | 4.50 s | 1.45x | 0.45x |
 
 | VP9 stream | bytes | pictures | drishti | libvpx, no SIMD | ffmpeg | drishti over the first | over ffmpeg |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| vp90-2-00-quantizer-00.webm (352x288, the finest quantizer) | 148,198 | 2 | 0.03 s (68/s) | 0.01 s | 0.07 s | 2.22x | 0.44x |
-| vp90-2-00-quantizer-32.webm (352x288) | 17,194 | 2 | 0.01 s (176/s) | 0.01 s | 0.06 s | 1.32x | 0.19x |
-| vp90-2-09-aq2.webm (352x288, segments) | 129,312 | 100 | 0.24 s (421/s) | 0.21 s | 0.11 s | 1.16x | 2.12x |
-| vp90-2-08-tile-4x4.webm (1440x1080, sixteen tiles) | 159,992 | 5 | 0.26 s (19/s) | 0.17 s | 0.11 s | 1.55x | 2.31x |
-| vp91-2-04-yuv444.webm (4:4:4) | 16,114 | 10 | 0.04 s (235/s) | 0.04 s | 0.07 s | 1.06x | 0.62x |
-| vp92-2-20-10bit-yuv420.webm (10 bits) | 12,690 | 10 | 0.01 s (860/s) | 0.01 s | 0.06 s | 1.57x | 0.18x |
-| all 314 | 25,668,127 | 4876 | 53.25 s (92/s) | 43.55 s | 37.60 s | 1.22x | 1.42x |
+| vp90-2-00-quantizer-00.webm (352x288, the finest quantizer) | 148,198 | 2 | 0.03 s (61/s) | 0.02 s | 0.08 s | 2.14x | 0.42x |
+| vp90-2-00-quantizer-32.webm (352x288) | 17,194 | 2 | 0.01 s (196/s) | 0.01 s | 0.07 s | 1.36x | 0.15x |
+| vp90-2-09-aq2.webm (352x288, segments) | 129,312 | 100 | 0.24 s (417/s) | 0.21 s | 0.11 s | 1.14x | 2.11x |
+| vp90-2-08-tile-4x4.webm (1440x1080, sixteen tiles) | 159,992 | 5 | 0.22 s (23/s) | 0.19 s | 0.12 s | 1.19x | 1.82x |
+| vp91-2-04-yuv444.webm (4:4:4) | 16,114 | 10 | 0.07 s (144/s) | 0.07 s | 0.09 s | 1.02x | 0.76x |
+| vp92-2-20-10bit-yuv420.webm (10 bits) | 12,690 | 10 | 0.02 s (574/s) | 0.01 s | 0.09 s | 1.60x | 0.19x |
+| all 314 | 25,668,127 | 4876 | 49.73 s (98/s) | 44.36 s | 39.51 s | 1.12x | 1.26x |
 
-Measured 2026-12-31 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with libvpx 1.17.0 and ffmpeg 9.1, the least of two runs each, four streams at a time
-beside other work (a load of 6 on 16 threads). A ratio moves with that by some hundredths, up to 0.05 at a load of 25: a picture's samples are
+Measured 2027-01-01 on an AMD Ryzen 7 5800H (8 cores, 16 threads) with libvpx 1.17.0 and ffmpeg 9.1, the least of two runs each, four streams at a time
+beside other work (a load of 9 on 16 threads). A ratio moves with that by some hundredths, up to 0.1 at a load of 14: a picture's samples are
 16 bits wide here, and what else is in the caches counts.
 
 **The bar.** `make bench-vpx` fails when drishti takes more than 1.5 times libvpx's time without SIMD over all the streams of either codec. 0.11.3 took
-about twice what 0.11.4 does. By instructions, which no load changes, it is 1.47 times libvpx's for VP8 and 1.11 for VP9.
+about twice what 0.11.4 does. By instructions, which no load changes, it is 1.45 times libvpx's for VP8 and 1.06 for VP9 (0.11.9: 1.47 and 1.12).
 
 **Where it is slowest:** at very high rates, where nearly all of the time goes into reading coefficients bool by bool, and no two at once: VP9's
-`vp90-2-09-subpixel-00.ivf` takes 2.35 times libvpx's. The filters and predictions take four samples to a word already; what is left to gain there is SIMD's, which is planned
+`vp90-2-09-subpixel-00.ivf` takes 1.97 times libvpx's. The filters and predictions take four samples to a word already; what is left to gain there is SIMD's, which is planned
 for after v1.0.
 
 ## The encoders of VP8 and VP9 against vpxenc (0.11.8)
@@ -305,29 +305,29 @@ The Bjontegaard difference in bits at equal luma PSNR, on ffmpeg's decode of bot
 
 | clip | VP8's targets, kb/s | VP8 | VP9's targets, kb/s | VP9 |
 |---|---|---:|---|---:|
-| foreman (352x288): a man who talks, a camera held in the hand | 532, 402, 251, 121 | -23.8% | 493, 311, 129, 53 | -12.7% |
-| calendar (352x288): a toy train before a calendar | 1730, 1173, 658, 283 | +21.2% | 1464, 780, 323, 121 | -12.2% |
-| horses (416x240): riders, a camera that follows | 1347, 947, 543, 261 | -8.2% | 1126, 652, 293, 126 | -12.3% |
-| bubbles (416x240): children and soap bubbles | 1109, 798, 471, 219 | -3.0% | 818, 524, 249, 94 | -8.1% |
-| basket (416x240): a basketball game | 593, 411, 234, 109 | -8.8% | 498, 285, 123, 51 | -13.5% |
-| square (416x240): tables on a square, from above | 1358, 905, 464, 172 | +15.8% | 921, 472, 171, 70 | -11.2% |
-| fade (416x240): a hillside that goes dark | 190, 139, 93, 53 | -9.3% | 117, 71, 36, 18 | -14.1% |
-| cuts (416x240): five pieces of these, one after another | 1064, 762, 446, 209 | +8.5% | 849, 510, 238, 101 | +0.1% |
-| **on average** | | **-0.9%** | | **-10.5%** |
+| foreman (352x288): a man who talks, a camera held in the hand | 532, 402, 251, 121 | -23.7% | 493, 311, 129, 53 | -13.4% |
+| calendar (352x288): a toy train before a calendar | 1730, 1173, 658, 283 | +21.1% | 1464, 780, 323, 121 | -12.8% |
+| horses (416x240): riders, a camera that follows | 1347, 947, 543, 261 | -8.2% | 1126, 652, 293, 126 | -11.7% |
+| bubbles (416x240): children and soap bubbles | 1109, 798, 471, 219 | -3.0% | 818, 524, 249, 94 | -8.5% |
+| basket (416x240): a basketball game | 593, 411, 234, 109 | -9.1% | 498, 285, 123, 51 | -13.4% |
+| square (416x240): tables on a square, from above | 1358, 905, 464, 172 | +15.5% | 921, 472, 171, 70 | -11.5% |
+| fade (416x240): a hillside that goes dark | 190, 139, 93, 53 | -9.8% | 117, 71, 36, 18 | -14.3% |
+| cuts (416x240): five pieces of these, one after another | 1064, 762, 446, 209 | +8.9% | 849, 510, 238, 101 | -0.2% |
+| **on average** | | **-1.1%** | | **-10.8%** |
 
 **The bar** (0.11.8): on average no more bits than vpxenc, and for no clip a quarter more. vpxenc sees all of a clip before it codes any of it; drishti goes through it once.
 Where VP8 loses, `calendar` and `square`, little moves and there is much detail: altref pictures out of what is to come, which drishti's VP8 encoder does not have, pay there. VP9 without its
 lookahead takes 4.6% more bits than vpxenc on average, and 39% more on `square`.
 
 **What it costs** (`make bench-vpx-encode`, some three minutes), at the second target of `foreman` and of `basket`, beside both passes of the same vpxenc built without its SIMD. Instructions
-do not change with what else the machine does; times do (a load of 12 on 16 threads here):
+do not change with what else the machine does; times do (a load of 13 on 16 threads here):
 
 | | drishti, a picture | pictures a second | over vpxenc, no SIMD: instructions | CPU time |
 |---|---:|---:|---:|---:|
-| VP8, foreman at 402 kb/s | 1.76 billion instructions | 6.8 | 4.24x | 3.94x |
-| VP8, basket at 411 kb/s | 1.45 billion instructions | 8.3 | 4.29x | 3.76x |
-| VP9, foreman at 311 kb/s | 9.91 billion instructions | 0.8 | 1.24x | 1.39x |
-| VP9, basket at 285 kb/s | 6.45 billion instructions | 1.1 | 1.01x | 1.12x |
+| VP8, foreman at 402 kb/s | 0.92 billion instructions | 10.27 | 2.23x | 2.29x |
+| VP8, basket at 411 kb/s | 0.80 billion instructions | 12.53 | 2.35x | 1.93x |
+| VP9, foreman at 311 kb/s | 7.48 billion instructions | 1.35 | 0.94x | 0.80x |
+| VP9, basket at 285 kb/s | 4.91 billion instructions | 2.15 | 0.77x | 0.67x |
 
-There is one speed: every decision weighed by what it costs and what it loses. `--cpu-used=0` is vpxenc's slowest and best but for `--best`. Its SIMD, which drishti has none of before v1.0, makes VP9's
+There is no scale of speeds: with every decision asked for, each is weighed by what it costs and what it loses ([fewer take less](api.md#encoding-vp8-srcvp8_enccyr)). `--cpu-used=0` is vpxenc's slowest and best but for `--best`. Its SIMD, which drishti has none of before v1.0, makes VP9's
 five times as fast and VP8's twice (one clip, the same bytes).

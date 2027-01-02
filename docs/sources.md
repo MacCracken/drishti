@@ -387,7 +387,7 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
   - the transforms' numbers are 16 bits wide and wrap.
 - **libvpx 1.17.0** (BSD, https://chromium.googlesource.com/webm/libvpx) — the arc's judge, built from a pinned commit
   in the gitignored `ref/` by `scripts/refs/vpx_ref.py`: once without SIMD, with its encoder, and once with a trace, of
-  every bool with its probability and, for VP8, of every frame's pictures whole. Nothing of it is in this
+  every bool with its probability and of every frame's pictures whole (VP9's: below). Nothing of it is in this
   repository. Its test streams (62 of VP8, `tests/vp8/vectors.tsv`) have an MD5 for every picture. Where it is no judge:
   in version 3 it leaves chroma as it was where a vector, rounded, points just outside its border, so that samples of an
   older picture stay. It reads zeros behind the end of a token partition, shows the picture and calls it corrupted;
@@ -419,8 +419,8 @@ checking against it, [`NOTICE.md`](../NOTICE.md) lists it with that project's li
 - **VP8's encoder** (0.11.5). The RFC has the decoder's half alone; what an encoder does is its own. The forward transforms are derived from
   the inverse ones of 14.3 (`scripts/refs/vp8_fwd_ref.py --check`), the cost of a choice is squared error and bits as in every encoder here, the
   weight between them the theory's for a high rate, corrected by measurement (`src/vp8_enc.cyr`). libvpx's encoder was run, to compare with, and not read.
-  An encoder keeps clear of what decoders read in different ways (above): no segments, no filter deltas, no vector longer than 4,095 samples or
-  further out than a macroblock's own size, no empty partition, never golden to altref and altref to golden in one frame.
+  An encoder keeps clear of what decoders read in different ways (above): no segments, no filter deltas, no vector longer than 4,095 samples, no new
+  one further out than a macroblock's own size (a piece may have its neighbour's, which may lead further), no empty partition, never golden to altref and altref to golden in one frame.
 - **VP8's and VP9's rate control** (0.11.8) — neither standard says how an encoder chooses its indices. The controller is drishti's own design
   ([ADR 0004](adr/0004-rate-control-reservoir-plan-over-drishtis-own-rate-curves.md) and its amendment), fitted to curves of these encoders (`scripts/refs/vpx_rate_ref.py`). That a picture is
   shown again by `show_existing_frame` (VP9, 6.2), and changes nothing of what comes behind it, was held to libvpx and ffmpeg: also right behind a hidden frame in the same chunk, where the

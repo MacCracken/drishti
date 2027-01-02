@@ -41,7 +41,7 @@ item. These rules exist so no arc does that again.
 | **0.8.x** | **AV1** | decode + encode → 100% — **closed** | replaces dav1d + rav1e | 0.8.0–0.8.11, then 0.8.12 (the P(-1) pass, the user's decision) |
 | **0.9.x** | **H.264/AVC** | decode + encode → openh264 parity (progressive 8-bit 4:2:0, Constrained Baseline / Main / High) — **closed** | replaces openh264 | 0.9.0–0.9.7, then 0.9.8 (the P(-1) pass, the user's decision) |
 | **0.10.x** | **H.265/HEVC** | decode → 100% (Main and Main 10) — **closed** | replaces libde265 (encode out of charter) | 0.10.0–0.10.7, the last the P(-1) pass |
-| **0.11.x** | **VP8/VP9** | decode + encode → 100% | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes), 0.11.4 (both decoders hardened and fast), 0.11.5 (VP8 encodes), 0.11.6 (VP9 encodes key frames), 0.11.7 (VP9 encodes), 0.11.8 (both hit a target bitrate) and 0.11.9 (the family closes) done; 0.11.10 planned, the P(-1) pass |
+| **0.11.x** | **VP8/VP9** | decode + encode → 100% — **closed** | replaces libvpx | 0.11.0 (VP8 decodes), 0.11.1 (VP9 is read), 0.11.2 (its key and intra-only pictures), 0.11.3 (VP9 decodes), 0.11.4 (both decoders hardened and fast), 0.11.5 (VP8 encodes), 0.11.6 (VP9 encodes key frames), 0.11.7 (VP9 encodes), 0.11.8 (both hit a target bitrate), 0.11.9 (the family is complete) and 0.11.10, the P(-1) pass |
 | **0.12.x** | **Audit** | cross-family security + correctness | find → adversarially verify → harden | — |
 | **0.13.x** | **Freeze + docs** | API freeze, benchmarks, consumer | no behavior change | — |
 | **1.0.0** | **Close-out** | clean cut, all criteria green | — | one |
@@ -63,9 +63,11 @@ Every arc after AV1 moved one minor later when AV1's close-out moved into 0.8.x 
 - [ ] Security audit pass (`docs/audit/YYYY-MM-DD-audit.md`) — arc 0.12.x
 - [ ] Public API frozen — `docs/api.md`, every exported symbol
       documented and tested — arc 0.13.x (AV1's surface documented
-      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.2)
+      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.2, VP8's
+      and VP9's since 0.11.9)
 - [ ] Benchmarks captured (`docs/benchmarks.md`) — arc 0.13.x (AV1's
-      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.6)
+      since 0.8.11, H.264's since 0.9.7, H.265's since 0.10.6, VP8's
+      and VP9's since 0.11.9)
 - [ ] At least one downstream consumer green (tarang / tazama / jalwa /
       aethersafta) — arc 0.13.x
 - [ ] CHANGELOG complete from 0.7.0 onward
@@ -413,7 +415,7 @@ gitignored `build/`. The judges, probed 2026-12-29, not estimated:
 | **0.11.7** (cut 2026-12-31) | **VP9 inter pictures that others decode**, to drishti's reconstruction. | Motion search over its 13 block sizes, to eighths of a sample; three references, and the mean of two; pictures coded ahead of their turn, hidden, in superframes; all of it judged by the second encoder. |
 | **0.11.8** (released 2027-01-01) | **Both hit a target bitrate, and are measured against vpxenc**: VP8 1.0% fewer bits than its two passes, VP9 10.3%. | Rate control on `src/rc.cyr`, whose second user H.264 was; key frames where scenes begin; VP9 chooses by itself which pictures to code ahead of their turn; the bar for quality, in the gates. |
 | **0.11.9** (cut 2027-01-01) | **The family closes**: round-trip clean over every geometry and setting, documented, benchmarked. | The matrix: every way a picture may end, any two values of any two settings together, settings that change in mid-stream; both encoders fuzzed; `docs/api.md` names every call, `docs/benchmarks.md` measures the encoders, `after-v1.md` lists what is left out. |
-| **0.11.10** | **The P(-1) pass over both lines.** | As 0.8.12, 0.9.8 and 0.10.7 were. |
+| **0.11.10** (cut 2027-01-01) | **The P(-1) pass over both lines, which closes the arc.** | As 0.8.12, 0.9.8 and 0.10.7 were: nine audits, three fresh reviews, every finding repaired or answered ([report](../audit/2027-01-01-vp8-vp9-p1-audit.md)); both encoders for 24 to 48% fewer instructions; rate control that comes to rest. |
 
 **Why in this order.** Both decoders come before both encoders, so that players have them by the middle of the arc, and so that
 hardening and speed are done once for the two. VP8 comes first: it is the smaller, and VP9 stands on the same coder.
@@ -430,7 +432,7 @@ adversarially verify reachability → harden):
   a stream-derived size, every table index.
 - Fuzz-corpus expansion to the decode paths (0.7.0 fuzzed the header
   layer; now the full decoders get corpora).
-- A null buffer with a length: `av1_decoder_decode` and `vp8_decoder_decode` say `DR_ERR_BOUNDS`,
+- A null buffer with a length: `av1_decoder_decode`, `vp8_decoder_decode` and `vp9_decoder_decode` say `DR_ERR_BOUNDS`,
   `h264_decoder_push_annexb` and `h265_decoder_push_annexb` read it (0.11.0's review). One rule for all.
 - Allocation audit — allocation confined to `*_init` / one-shot setup;
   hot decode/encode paths allocation-free.

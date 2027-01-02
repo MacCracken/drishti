@@ -19,7 +19,7 @@ Consumers pull the single-file bundle from a tag:
 ```toml
 [deps.drishti]
 git = "https://github.com/MacCracken/drishti.git"
-tag = "0.11.9"   # track the latest release tag
+tag = "0.11.10"   # track the latest release tag
 modules = ["dist/drishti.cyr"]
 ```
 
@@ -27,10 +27,10 @@ modules = ["dist/drishti.cyr"]
 bundle needs (`dist/drishti.deps` names them: `alloc`, `freelist`, `string`); your own `[deps].stdlib` lists what your
 program uses besides. The bundle carries all four families. It needs cyrius 6.7.19 or newer: drishti calls the
 allocation scopes that release added (since 0.9.6), and an older compiler refuses it for an undefined `alloc_pop`.
-6.7.23 or newer is better: an older one warns that it ignores some thirty `#inline` marks, and what it builds decodes the
+6.7.23 or newer is better: an older one warns that it ignores some ninety `#inline` marks, and what it builds decodes the
 same pictures in more instructions (2% to 9% more with 6.7.22, about 60% to 70% with 6.7.19).
 
-**[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1 and H.264, and decode H.265, each
+**[`docs/api.md`](../api.md) is the contract**: the calls that decode and encode AV1, H.264, VP8 and VP9, and decode H.265, each
 with its loop, the frames and errors they give, and how long what they return is valid. Call `alloc_init()` once before any of them. What
 follows here is a few small jobs around those loops. Every block of Cyrius below, and every one of api.md, is compiled
 and run by `tests/docs.tcyr`, which reads it out of the page: change both together.

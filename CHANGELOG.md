@@ -2,6 +2,38 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.10] - 2027-01-01
+
+**VP8 and VP9 are audited, and the arc is closed.** Nine auditors went through both decoders, both encoders, rate control, a caller's use, the evidence and the pages, and three fresh reviewers through what was repaired
+([the report](docs/audit/2027-01-01-vp8-vp9-p1-audit.md)). No wrong picture of a sound stream, no illegal stream, no crash and no access out of bounds was found in what 0.11.9 shipped. Both encoders are much faster: at a fixed index for the same bytes; with a target bitrate nearly every VP8 and VP9 stream is another one (not where CQ stays at its floor), and the index comes to rest.
+
+### Fixed
+
+- **A recording in IVF that reached 1 GiB, or ran out of memory, was lost whole.** `dr_ivf_writer_finish` gives the file up to the frame that failed. Who asked only whether it gave 0 has to ask `dr_ivf_write_frame`'s answer or `dr_ivf_writer_err` now.
+- **`dr_frame_clone` refused VP9's pictures of more than 16,384 samples a side**, which the decoder gives.
+- **VP8 and VP9, rate control.** The index never came to rest where the bits fall faster with it than the model says, as on a still picture with a sensor's noise (36 to 39 dB, back and forth, for as long as it lasted). With a lookahead a raised target, another mode, range or floor changed nothing until the end of the group (a target with up to an eighth more bits still does not), and one that came just before a
+  hidden picture was shown measured the clip by that showing's few bytes: one chunk took 37 pictures' bits. A hidden picture is not coded any more at an index that nothing was measured for, and one that is left out does not count as the last frame.
+- **VP9: a decode that began at an intra-only frame** ended in `VP9_ERR_NO_REF` or `VP9_ERR_NO_PROBS` where a later frame of a sound stream asked for what was before it. Such a frame is passed over (`VP9_ERR_NO_KEY_FRAME`), as what came before the beginning is; those two codes do not reach a caller any more.
+- **VP8: key frames of more than some 950,000 macroblocks** (243 megapixels), many of them without coefficients, were `DR_ERR_OVERSIZE` for good. They are coded without the flags that say so, and every size can be coded.
+- **A picture that came out intra, and was no better as a key frame, was coded three times** by both encoders, and is now coded twice: such pictures took 1.6 to 2.4 times the work of an encoder that does not try a key frame (noise 2.3, and 1.4 now).
+- `programs/vp8-enc.cyr` and `vp9-enc.cyr` wrote the IVF file's time base upside down: a player held each picture for 30 seconds.
+
+### Changed
+
+- **VP8's encoder takes 45 to 48% fewer instructions, VP9's 24 to 25%** (two clips of 60 pictures at a target; at a fixed index, for the same bytes, 42 to 47% and 20 to 23%): hardly a vector is measured twice, vectors around a centre share the filter along the rows, parts of a macroblock take their measure from the whole's, a transform whose result is known is not made, what cannot win is left early. VP9's encoder keeps 184 KiB more; both keep one
+  picture more from the first scene that they try (ADR 0003).
+- **Both decoders take less**: VP8 1.7% fewer instructions over libvpx's streams, VP9 5.1%; lossless VP9 11 to 21%.
+- At equal quality VP8 takes 1.05% fewer bits than two passes of `vpxenc --good --cpu-used=0` (1.02% before), VP9 10.75% (10.32%), and fewer on each of the eight clips, looking ahead by groups of eight (`vp9_encoder_set_lookahead`); without, which is the default, 4.6% more.
+- `docs/api.md` says what a caller had to find out: that neither format tells a frame that never came, with figures; which picture a frame of an encoder that looks ahead belongs to; that the scene accessors write 32 bytes; how a key frame of VP9 is told by its first byte; what layers without an index
+  are; what a very small CBR buffer lets through; and how fast the encoders are.
+
+### Added
+
+- **VP9's gate runs the decoder as it is shipped**, where it had run only builds with the trace in them; `make conformance-vp8` and `-vp9` make the generated known answers anew and compare, and count for themselves what they believed their drivers.
+- **`scripts/heads-check.py`** (in `make lint` and `make dup-check`): what a module's head says it depends on, for VP8, VP9 and the shared modules.
+- A test for each of 13 planted faults that no suite and no fuzzer had noticed.
+- `dr_copy_block`, one copy of a block of samples where there were four, and `dr_alloc_room`, one room that grows where there were two.
+
 ## [0.11.9] - 2027-01-01
 
 **The VP8 and VP9 family is complete.** What both encoders write is decoded by libvpx, ffmpeg and drishti to the encoder's own pictures at every kind of size, under every setting, with any two of them together, and
